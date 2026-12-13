@@ -1,10 +1,16 @@
-# XPlayer
-
-面向 HarmonyOS 平板的开源视频播放器。选一个本地文件夹就能开始播放，也可以把家里的 NAS、网络共享和本地视频放在同一个界面里浏览。
-
-**HarmonyOS 6.1 · API 26 · arm64-v8a**　|　版本 `1.0.0`　|　[GPL-3.0](LICENSE)
-
-[快速上手](#快速上手) · [订阅源与版权](#订阅源与版权) · [网络与隐私](#网络与隐私) · [从源码构建](#从源码构建) · [参与贡献](#参与贡献)
+<div align="center">
+  <img src="AppScope/resources/base/media/app_icon.png" alt="XPlayer" width="108" height="108" />
+  <h1>XPlayer</h1>
+  <p>面向 HarmonyOS 平板的开源视频播放器。选一个本地文件夹就能开始播放，也可以把家里的 NAS、网络共享和本地视频放在同一个界面里浏览。</p>
+  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.0.0</code>　|　<a href="LICENSE">GPL-3.0</a></p>
+  <p>
+    <a href="#快速上手">快速上手</a> ·
+    <a href="#订阅源与版权">订阅源与版权</a> ·
+    <a href="#网络与隐私">网络与隐私</a> ·
+    <a href="#从源码构建">从源码构建</a> ·
+    <a href="#参与贡献">参与贡献</a>
+  </p>
+</div>
 
 ## 快速上手
 
