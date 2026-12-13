@@ -1,0 +1,1259 @@
+import { BusinessError } from '@kit.BasicServicesKit';
+import { PlaybackHistoryStore } from '../data/PlaybackHistory';
+import { common } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
+import { fileIo as fs, fileUri, statfs } from '@kit.CoreFileKit';
+import torrentNapi from 'libxplayer_torrent.so';
+import type { TorrentFileInfo, TorrentMetadata, TorrentStatus } from 'libxplayer_torrent.so';
+import { DEFAULT_TRACKER_LIST_URL } from './TrackerListModel';
+import { TrackerListService } from './TrackerListService';
+import { formatBtErrorMessage } from './BtStreamModel';
+import { planBtSavePaths, splitBtRelativePath } from './BtFileTreeModel';
+import { BtResourceLocation } from './BtRssModel';
+import { MikanClient } from './MikanClient';
+import { CopyNotifier } from './CopyNotifier';
+import { RateMeter } from './CopyRate';
+import { LocalFolderRepository } from './LocalFolderRepository';
+import { isBtTransferActive } from './TransferCenterModel';
+
+type BtDownloadState = 'queued' | 'downloading' | 'copying' | 'paused' | 'completed' | 'error';
+
+export interface BtDownloadInput {
+  readonly magnet?: string;
+  readonly torrentBytes?: ArrayBuffer;
+  readonly alternativeLocations?: Array<BtResourceLocation>;
+  readonly selectedFiles?: Array<TorrentFileInfo>;
+  readonly infoHash?: string;
+  readonly title: string;
+  readonly fileIndices: Array<number>;
+  readonly targetDirUri: string;
+  readonly targetFolderName: string;
+  readonly trackerUrl?: string;
+}
+
+export class BtMoveResult {
+  moved: number = 0;
+  skipped: number = 0;
+  failed: Array<string> = [];
+  pending: number = 0;
+  remainingUris: Array<string> = [];
+  cancelled: boolean = false;
+  error: string = '';
+}
+
+export interface BtMoveProgress {
+  readonly cancelling: boolean;
+  readonly remainingSeconds: number;
+  readonly name: string;
+  readonly index: number;
+  readonly count: number;
+  readonly bytes: number;
+  readonly total: number;
+  readonly rate: string;
+}
+
+export interface BtDownloadTaskView {
+  readonly move?: BtMoveProgress;
+  readonly taskId: string;
+  readonly title: string;
+  readonly targetFolderName: string;
+  readonly state: BtDownloadState;
+  readonly progress: number;
+  readonly downloadRate: number;
+  readonly numPeers: number;
+  readonly savedLocalPath?: string;
+  readonly savedLocalPaths: Array<string>;
+  readonly errorMessage?: string;
+}
+
+export interface BtDownloadTaskDetail {
+  readonly task: BtDownloadTaskView;
+  readonly path: string;
+  readonly targetDirUri: string;
+  readonly fileBytes?: Array<number>;
+  readonly canChangeTarget: boolean;
+  readonly moving: boolean;
+  readonly savedFiles: Array<BtSavedDownloadFile>;
+  readonly savedBytes: number;
+  readonly files: Array<TorrentFileInfo>;
+  readonly infoHash: string;
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
+  readonly uploadRate: number;
+  readonly numSeeds: number;
+  readonly numTrackers: number;
+  readonly workingTrackers: number;
+}
+
+export interface BtSavedDownloadFile {
+  readonly verified: boolean;
+  readonly fileIndex: number;
+  readonly uri: string;
+  readonly path: string;
+  readonly directoryPath: string;
+  readonly relativePath: string;
+}
+
+interface PersistedDownloadJob {
+  readonly taskId: string;
+  readonly title: string;
+  readonly targetDirUri: string;
+  readonly targetFolderName: string;
+  readonly targetPath: string;
+  readonly state: BtDownloadState;
+  readonly progress: number;
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
+  readonly savedLocalPaths: Array<string>;
+  readonly movedFileDirs?: Array<BtMovedFileDir>;
+  readonly savedFiles?: Array<BtSavedFile>;
+  readonly infoHash: string;
+  readonly files: Array<TorrentFileInfo>;
+  readonly fileIndices: Array<number>;
+  readonly magnet?: string;
+  readonly torrentFile?: string;
+  readonly trackerUrl?: string;
+  readonly errorMessage?: string;
+}
+
+interface BtMovedFileDir {
+  readonly uri: string;
+  readonly folderUri: string;
+}
+
+interface BtSavedFile extends BtMovedFileDir {
+  identity?: string;
+  readonly torrentPath: string;
+  readonly relativePath: string;
+}
+
+interface PublishedFile {
+  path: string;
+  identity: string;
+}
+
+interface MoveItem {
+  file: BtSavedFile;
+  parts: Array<string>;
+  name: string;
+  size: number;
+}
+
+class DownloadJob {
+  move?: BtMoveProgress;
+  readonly taskId: string;
+  readonly title: string;
+  targetDirUri: string;
+  targetFolderName: string;
+  input: BtDownloadInput | undefined;
+  state: BtDownloadState = 'queued';
+  progress: number = 0;
+  downloadRate: number = 0;
+  numPeers: number = 0;
+  downloadedBytes: number = 0;
+  totalBytes: number = 0;
+  savedFiles: Array<BtSavedFile> = [];
+  copyingBytes: number = 0;
+  targetChange: Promise<boolean> | undefined;
+  torrentFileCount: number = 0;
+  nativeId: string = '';
+  hasSlot: boolean = false;
+  runPromise: Promise<void> | undefined;
+  slotVersion: number = 0;
+  wake: (() => void) | undefined;
+  cancelled: boolean = false;
+  errorMessage: string | undefined;
+  targetPath: string = '';
+  infoHash: string = '';
+  files: Array<TorrentFileInfo> = [];
+  fileIndices: Array<number> = [];
+  magnet: string | undefined;
+  torrentFile: string | undefined;
+  trackerUrl: string | undefined;
+  lastStatus: TorrentStatus | undefined;
+
+  get savedLocalPaths(): Array<string> {
+    return this.savedFiles.map((file: BtSavedFile): string => file.uri);
+  }
+
+  get savedBytes(): number {
+    const paths: Set<string> = new Set(this.savedFiles.map((file: BtSavedFile): string => file.torrentPath));
+    return this.copyingBytes + this.files.reduce((sum: number, file: TorrentFileInfo): number =>
+      sum + (paths.has(file.path) ? file.size : 0), 0);
+  }
+
+  constructor(input: BtDownloadInput, taskId?: string) {
+    this.taskId = taskId ?? util.generateRandomUUID();
+    this.input = input;
+    this.title = input.title;
+    this.targetDirUri = input.targetDirUri;
+    this.targetFolderName = input.targetFolderName;
+    this.infoHash = input.infoHash ?? '';
+    this.files = input.selectedFiles ?? [];
+    this.fileIndices = input.fileIndices.slice();
+    this.magnet = input.magnet;
+    this.trackerUrl = input.trackerUrl;
+    this.totalBytes = this.files.reduce((total: number, file: TorrentFileInfo): number => total + file.size, 0);
+  }
+
+  toPersisted(): PersistedDownloadJob {
+    return {
+      taskId: this.taskId,
+      title: this.title,
+      targetDirUri: this.targetDirUri,
+      targetFolderName: this.targetFolderName,
+      targetPath: this.targetPath,
+      state: this.state,
+      progress: this.progress,
+      downloadedBytes: this.downloadedBytes,
+      totalBytes: this.totalBytes,
+      savedLocalPaths: this.savedLocalPaths,
+      savedFiles: this.savedFiles.slice(),
+      infoHash: this.infoHash,
+      files: this.files.slice(),
+      fileIndices: this.fileIndices.slice(),
+      magnet: this.magnet,
+      torrentFile: this.torrentFile,
+      trackerUrl: this.trackerUrl,
+      errorMessage: this.errorMessage
+    };
+  }
+
+  view(): BtDownloadTaskView {
+    return {
+      move: this.move,
+      taskId: this.taskId, title: this.title, targetFolderName: this.targetFolderName,
+      state: this.state, progress: this.progress, downloadRate: this.downloadRate, numPeers: this.numPeers,
+      savedLocalPath: this.savedFiles[0]?.uri, savedLocalPaths: this.savedLocalPaths, errorMessage: this.errorMessage
+    };
+  }
+}
+
+const PARALLEL_DOWNLOADS: number = 2;
+const POLL_INTERVAL_MS: number = 500;
+const METADATA_TIMEOUT_MS: number = 30_000;
+const FILE_IDLE_TIMEOUT_MS: number = 60_000;
+const COPY_CHUNK_BYTES: number = 1024 * 1024;
+const PERSIST_PROGRESS_MS: number = 3_000;
+let startupCleanup: Promise<void> | undefined;
+
+export function cleanBtDownloadCache(cacheDir: string): Promise<void> {
+  if (startupCleanup === undefined) {
+    const dir: string = cacheDir + '/bt-download';
+    const keepFile: string = cacheDir + '/bt-download-keep.json';
+    startupCleanup = fs.access(dir).then(async (exists: boolean): Promise<void> => {
+      if (!exists) return;
+      let keep: Set<string> = new Set();
+      try {
+        if (await fs.access(keepFile)) {
+          const parsed: Array<string> = JSON.parse(await fs.readText(keepFile)) as Array<string>;
+          if (Array.isArray(parsed)) {
+            keep = new Set(parsed.filter((id: string): boolean => typeof id === 'string' && id.length > 0));
+          }
+        }
+      } catch (_) {}
+      if (keep.size === 0) {
+        await fs.rmdir(dir);
+        return;
+      }
+      const entries: Array<string> = await fs.listFile(dir).catch((): Array<string> => []);
+      for (const name of entries) {
+        if (!keep.has(name)) {
+          await fs.rmdir(dir + '/' + name).catch((): void => {});
+        }
+      }
+    }).catch((): void => {});
+  }
+  return startupCleanup;
+}
+
+export class BtDownloadManager {
+  private static instance: BtDownloadManager | undefined;
+  private readonly context: common.UIAbilityContext;
+  private readonly notifier: CopyNotifier;
+  private readonly folders: LocalFolderRepository = new LocalFolderRepository();
+  private readonly jobs: Map<string, DownloadJob> = new Map();
+  private readonly editingCompletedJobs: Set<string> = new Set();
+  private readonly listeners: Set<() => void> = new Set();
+  private running: number = 0;
+  private concurrency: number = PARALLEL_DOWNLOADS;
+  private notifying: boolean = false;
+  private notificationTail: Promise<void> = Promise.resolve();
+  private persistTail: Promise<void> = Promise.resolve();
+  private lastPersistMs: number = 0;
+  private didFail: boolean = false;
+
+  static get(context: common.UIAbilityContext): BtDownloadManager {
+    if (BtDownloadManager.instance === undefined) BtDownloadManager.instance = new BtDownloadManager(context);
+    return BtDownloadManager.instance;
+  }
+
+  private constructor(context: common.UIAbilityContext) {
+    this.context = context;
+    this.notifier = new CopyNotifier(context, (): void => {
+      for (const job of Array.from(this.jobs.values())) {
+        if (job.hasSlot) void this.cancel(job.taskId);
+      }
+    }, true);
+    void this.restore();
+  }
+
+  private stateFilePath(): string | undefined {
+    const dir: string | undefined = this.context.filesDir;
+    return typeof dir === 'string' && dir.length > 0 ? dir + '/bt-downloads-state.json' : undefined;
+  }
+
+  private torrentFileDir(): string | undefined {
+    const dir: string | undefined = this.context.filesDir;
+    return typeof dir === 'string' && dir.length > 0 ? dir + '/bt-torrents' : undefined;
+  }
+
+  private async saveTorrentBytes(taskId: string, bytes: ArrayBuffer): Promise<string | undefined> {
+    const dir: string | undefined = this.torrentFileDir();
+    if (dir === undefined) return undefined;
+    try {
+      if (!(await fs.access(dir))) await fs.mkdir(dir);
+      const path: string = dir + '/' + taskId + '.torrent';
+      const file: fs.File = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        await fs.write(file.fd, bytes);
+      } finally {
+        await fs.close(file);
+      }
+      return path;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private async readTorrentBytes(path: string): Promise<ArrayBuffer | undefined> {
+    try {
+      const stat: fs.Stat = await fs.stat(path);
+      if (stat.size <= 0 || stat.size > 8 * 1024 * 1024) return undefined;
+      const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
+      try {
+        const buffer: ArrayBuffer = new ArrayBuffer(stat.size);
+        const count: number = await fs.read(file.fd, buffer);
+        return count === stat.size ? buffer : undefined;
+      } finally {
+        await fs.close(file);
+      }
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private deleteTorrentFile(path: string | undefined): void {
+    if (path !== undefined && path.length > 0) void fs.unlink(path).catch((): void => {});
+  }
+
+  private schedulePersist(): Promise<void> {
+    const statePath: string | undefined = this.stateFilePath();
+    if (statePath === undefined) return Promise.resolve();
+    const payload: string = JSON.stringify(Array.from(this.jobs.values()).map((job: DownloadJob): PersistedDownloadJob =>
+      job.toPersisted()));
+    const keepIds: Array<string> = Array.from(this.jobs.values())
+      .filter((job: DownloadJob): boolean => job.state !== 'completed' && job.state !== 'error')
+      .map((job: DownloadJob): string => job.taskId);
+    const keepPath: string = this.context.cacheDir + '/bt-download-keep.json';
+    this.lastPersistMs = Date.now();
+    const writeState: Promise<void> = this.persistTail.then(async (): Promise<void> => {
+      const temp: string = statePath + '.tmp';
+      const file: fs.File = await fs.open(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        await fs.write(file.fd, payload);
+      } finally {
+        await fs.close(file);
+      }
+      await fs.rename(temp, statePath);
+    });
+    this.persistTail = writeState.catch((): void => {}).then(async (): Promise<void> => {
+      try {
+        const keepTemp: string = keepPath + '.tmp';
+        const kf: fs.File = await fs.open(keepTemp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          await fs.write(kf.fd, JSON.stringify(keepIds));
+        } finally {
+          await fs.close(kf);
+        }
+        await fs.rename(keepTemp, keepPath);
+      } catch (_) {}
+    });
+    return writeState;
+  }
+
+  private async restore(): Promise<void> {
+    const statePath: string | undefined = this.stateFilePath();
+    if (statePath === undefined) return;
+    try {
+      if (!(await fs.access(statePath))) return;
+      const raw: Array<PersistedDownloadJob> = JSON.parse(await fs.readText(statePath)) as Array<PersistedDownloadJob>;
+      if (!Array.isArray(raw)) return;
+      let restored: boolean = false;
+      for (const item of raw) {
+        if (typeof item?.taskId !== 'string' || item.taskId.length === 0 || this.jobs.has(item.taskId)) continue;
+        if (typeof item.title !== 'string' || typeof item.targetDirUri !== 'string' || typeof item.targetFolderName !== 'string') continue;
+        const files: Array<TorrentFileInfo> = Array.isArray(item.files) ? item.files : [];
+        const fileIndices: Array<number> = Array.isArray(item.fileIndices) ? item.fileIndices : [];
+        const input: BtDownloadInput = {
+          magnet: typeof item.magnet === 'string' ? item.magnet : undefined,
+          title: item.title,
+          fileIndices,
+          selectedFiles: files,
+          infoHash: typeof item.infoHash === 'string' ? item.infoHash : undefined,
+          targetDirUri: item.targetDirUri,
+          targetFolderName: item.targetFolderName,
+          trackerUrl: typeof item.trackerUrl === 'string' ? item.trackerUrl : undefined
+        };
+        const job: DownloadJob = new DownloadJob(input, item.taskId);
+        job.targetPath = typeof item.targetPath === 'string' ? item.targetPath : '';
+        job.progress = typeof item.progress === 'number' && Number.isFinite(item.progress) ? item.progress : 0;
+        job.downloadedBytes = typeof item.downloadedBytes === 'number' && Number.isFinite(item.downloadedBytes) ? item.downloadedBytes : 0;
+        job.totalBytes = typeof item.totalBytes === 'number' && Number.isFinite(item.totalBytes) ? item.totalBytes : job.totalBytes;
+        job.savedFiles = this.restoreSavedFiles(item, files);
+        job.torrentFile = typeof item.torrentFile === 'string' ? item.torrentFile : undefined;
+        job.errorMessage = typeof item.errorMessage === 'string' ? item.errorMessage : undefined;
+        if (item.state === 'completed') {
+          job.state = 'completed';
+          job.progress = 1;
+          job.input = undefined;
+        } else if (item.state === 'error') {
+          job.state = 'error';
+        } else {
+          // Previously active or paused tasks restore as paused so user can resume from partial files.
+          job.state = 'paused';
+        }
+        this.jobs.set(job.taskId, job);
+        restored = true;
+      }
+      if (restored) this.emit();
+    } catch (_) {}
+  }
+
+  private restoreSavedFiles(item: PersistedDownloadJob, files: Array<TorrentFileInfo>): Array<BtSavedFile> {
+    if (Array.isArray(item.savedFiles)) return item.savedFiles.filter((file: BtSavedFile): boolean =>
+      typeof file?.uri === 'string' && typeof file.folderUri === 'string' &&
+      typeof file.torrentPath === 'string' && typeof file.relativePath === 'string');
+    const moved: Array<BtMovedFileDir> = Array.isArray(item.movedFileDirs) ? item.movedFileDirs : [];
+    const uris: Array<string> = Array.isArray(item.savedLocalPaths) ? item.savedLocalPaths : [];
+    return uris.filter((uri: string): boolean => typeof uri === 'string' && uri.length > 0)
+      .map((uri: string, index: number): BtSavedFile => {
+        const path: string = new fileUri.FileUri(uri).path;
+        const name: string = path.slice(path.lastIndexOf('/') + 1);
+        const folderUri: string = moved.find((entry: BtMovedFileDir): boolean =>
+          entry?.uri === uri && typeof entry.folderUri === 'string')?.folderUri ?? item.targetDirUri;
+        // Old incomplete jobs saved a prefix in file order. Completed lists may have had rows removed.
+        const torrentPath: string = item.state === 'completed' ? files.find((file: TorrentFileInfo): boolean =>
+          file.path.slice(file.path.lastIndexOf('/') + 1) === name)?.path ?? '' : files[index]?.path ?? '';
+        return { uri, folderUri, relativePath: name, torrentPath };
+      });
+  }
+
+  enqueue(input: BtDownloadInput): Promise<string> {
+    const job: DownloadJob = new DownloadJob(input);
+    if (input.torrentBytes !== undefined) {
+      void this.saveTorrentBytes(job.taskId, input.torrentBytes).then((path: string | undefined): void => {
+        if (path !== undefined && this.jobs.has(job.taskId) && job.state !== 'completed') {
+          job.torrentFile = path;
+          this.schedulePersist();
+        } else {
+          this.deleteTorrentFile(path);
+        }
+      });
+    }
+    this.jobs.set(job.taskId, job);
+    this.pump();
+    this.emit();
+    this.schedulePersist();
+    return Promise.resolve(job.taskId);
+  }
+
+  setConcurrency(limit: number): void {
+    if (this.concurrency === limit) return;
+    this.concurrency = limit;
+    this.pump();
+    this.emit();
+  }
+
+  pause(taskId: string): void {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined || job.cancelled || (job.state !== 'queued' && job.state !== 'downloading')) return;
+    job.state = 'paused';
+    job.downloadRate = 0;
+    if (job.nativeId.length > 0) torrentNapi.pauseTask(job.nativeId);
+    this.releaseSlot(job);
+    this.pump();
+    this.emit();
+    this.schedulePersist();
+  }
+
+  resume(taskId: string): void {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined || job.state !== 'paused' || job.cancelled) return;
+    job.state = 'queued';
+    this.pump();
+    this.emit();
+    this.schedulePersist();
+  }
+
+  retry(taskId: string): Promise<boolean> {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined || job.state !== 'error' || job.cancelled || job.runPromise !== undefined) {
+      return Promise.resolve(false);
+    }
+    if (!this.hasDownloadSource(job)) return Promise.resolve(false);
+    job.state = 'queued';
+    job.progress = 0;
+    job.downloadedBytes = 0;
+    job.downloadRate = 0;
+    job.numPeers = 0;
+    job.lastStatus = undefined;
+    job.errorMessage = undefined;
+    this.pump();
+    this.emit();
+    this.schedulePersist();
+    return Promise.resolve(true);
+  }
+
+  private canChangeTarget(job: DownloadJob): boolean {
+    return !job.cancelled && (job.state === 'queued' || job.state === 'downloading' || job.state === 'paused' ||
+      (job.state === 'error' && this.hasDownloadSource(job)));
+  }
+
+  private hasDownloadSource(job: DownloadJob): boolean {
+    const input: BtDownloadInput | undefined = job.input;
+    return input !== undefined && (input.magnet !== undefined || input.torrentBytes !== undefined || job.torrentFile !== undefined);
+  }
+
+  async changeTargetDirectory(taskId: string, targetDirUri: string, targetFolderName: string): Promise<boolean> {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined || !this.canChangeTarget(job) || job.targetChange !== undefined) return false;
+    const change: Promise<boolean> = this.updateTargetDirectory(job, targetDirUri, targetFolderName);
+    job.targetChange = change;
+    try {
+      return await change;
+    } finally {
+      job.targetChange = undefined;
+    }
+  }
+
+  private async updateTargetDirectory(job: DownloadJob, targetDirUri: string, targetFolderName: string): Promise<boolean> {
+    const path: string = await this.folders.writablePath(targetDirUri);
+    if (!this.canChangeTarget(job)) return false;
+    const oldUri: string = job.targetDirUri;
+    const oldName: string = job.targetFolderName;
+    const oldPath: string = job.targetPath;
+    job.targetDirUri = targetDirUri;
+    job.targetFolderName = targetFolderName;
+    job.targetPath = path;
+    try {
+      await this.schedulePersist();
+    } catch (error) {
+      job.targetDirUri = oldUri;
+      job.targetFolderName = oldName;
+      job.targetPath = oldPath;
+      throw error as Error;
+    }
+    this.emit();
+    return true;
+  }
+
+  async cancel(taskId: string, deleteFiles: boolean = false): Promise<void> {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined || job.state === 'completed' || job.cancelled) return;
+    job.cancelled = true;
+    if (!deleteFiles) this.jobs.delete(taskId);
+    if (job.state !== 'copying') this.releaseTorrent(job);
+    job.wake?.();
+    this.emit();
+    this.schedulePersist();
+    if (job.runPromise !== undefined) {
+      await job.runPromise;
+    } else {
+      await fs.rmdir(this.context.cacheDir + '/bt-download/' + job.taskId).catch((): void => {});
+    }
+    if (deleteFiles && job.savedFiles.length > 0) {
+      try {
+        while (job.savedFiles.length > 0) {
+          const file: BtSavedFile = job.savedFiles[job.savedFiles.length - 1];
+          await this.deleteSavedFile(file);
+          job.savedFiles.pop();
+          await this.clearFileHistory(file.uri);
+        }
+      } catch (error) {
+        job.cancelled = false;
+        job.state = 'error';
+        job.errorMessage = '无法删除已保存文件，请检查目录权限';
+        this.emit();
+        this.schedulePersist();
+        throw error as Error;
+      }
+    }
+    this.deleteTorrentFile(job.torrentFile);
+    if (deleteFiles) {
+      this.jobs.delete(taskId);
+      this.emit();
+      this.schedulePersist();
+    }
+  }
+
+  clearCompleted(taskId?: string): boolean {
+    if (taskId === undefined ? this.editingCompletedJobs.size > 0 : this.editingCompletedJobs.has(taskId)) return false;
+    for (const job of this.jobs.values()) {
+      if (job.state === 'completed' && (taskId === undefined || job.taskId === taskId)) {
+        this.deleteTorrentFile(job.torrentFile);
+        this.jobs.delete(job.taskId);
+      }
+    }
+    this.emit();
+    this.schedulePersist();
+    return true;
+  }
+
+  async confirmLegacyFile(taskId: string, uri: string): Promise<void> {
+    const job = this.jobs.get(taskId);
+    const file = job?.savedFiles.find((item: BtSavedFile): boolean => item.uri === uri);
+    if (job?.state !== 'completed' || !file || file.identity !== undefined || this.editingCompletedJobs.has(taskId)) {
+      throw new Error('BT_INVALID_FILE');
+    }
+    this.editingCompletedJobs.add(taskId);
+    try {
+      const expected = job.files.find((item: TorrentFileInfo): boolean => item.path === file.torrentPath);
+      const stat = fs.lstatSync(await this.checkedSavedPath(file));
+      if (!expected || stat.size !== expected.size) throw new Error('BT_FILE_CHANGED');
+      file.identity = this.fileIdentity(stat);
+      await this.schedulePersist();
+    } catch (error) {
+      file.identity = undefined;
+      throw error as Error;
+    } finally {
+      this.editingCompletedJobs.delete(taskId);
+      this.emit();
+    }
+  }
+
+  private async deleteSavedFile(file: BtSavedFile): Promise<'deleted' | 'missing'> {
+    try {
+      await this.unlinkVerified(file);
+      return 'deleted';
+    } catch (error) {
+      if ((error as BusinessError).code === 13900002) return 'missing';
+      throw error as Error;
+    }
+  }
+
+  private async clearFileHistory(uri: string): Promise<void> {
+    const result = await new PlaybackHistoryStore(this.context).remove(uri);
+    this.notifyLibrary();
+    if (result.status === 'error') throw new Error('BT_HISTORY_FAILED');
+  }
+
+  async removeCompletedFile(taskId: string, fileUriStr: string, deleteLocalFile: boolean):
+    Promise<'deleted' | 'missing' | 'record'> {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    const file: BtSavedFile | undefined = job?.savedFiles.find((item: BtSavedFile): boolean => item.uri === fileUriStr);
+    if (job?.state !== 'completed' || file === undefined || this.editingCompletedJobs.has(taskId)) {
+      throw new Error('BT_INVALID_FILE');
+    }
+    this.editingCompletedJobs.add(taskId);
+    try {
+      const result = deleteLocalFile ? await this.deleteSavedFile(file) : 'record';
+      job.savedFiles = job.savedFiles.filter((item: BtSavedFile): boolean => item !== file);
+      if (job.savedFiles.length === 0) {
+        this.deleteTorrentFile(job.torrentFile);
+        this.jobs.delete(taskId);
+      }
+      this.emit();
+      await this.schedulePersist();
+      if (deleteLocalFile) await this.clearFileHistory(file.uri);
+      return result;
+    } finally {
+      this.editingCompletedJobs.delete(taskId);
+      this.emit();
+    }
+  }
+
+  async moveCompletedFile(taskId: string, fileUriStr: string, targetDirUri: string): Promise<string> {
+    const paths: Array<string> = await this.moveSavedFiles(taskId, [fileUriStr], targetDirUri);
+    return paths[0];
+  }
+
+  async moveCompletedFiles(taskId: string, fileUris: Array<string>, targetDirUri: string): Promise<void> {
+    await this.moveSavedFiles(taskId, fileUris, targetDirUri);
+  }
+
+  cancelMove(taskId: string): void {
+    const job = this.jobs.get(taskId);
+    const progress = job?.move;
+    if (job === undefined || progress === undefined || progress.cancelling) return;
+    job.move = { name: progress.name, index: progress.index, count: progress.count, bytes: progress.bytes,
+      total: progress.total, rate: progress.rate, remainingSeconds: progress.remainingSeconds, cancelling: true };
+    this.emit();
+  }
+
+  async moveFilesWithResult(taskId: string, fileUris: Array<string>, targetDirUri: string): Promise<BtMoveResult> {
+    const result = new BtMoveResult();
+    try {
+      await this.moveSavedFiles(taskId, fileUris, targetDirUri, result);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (message === 'BT_MOVE_CANCELLED') result.cancelled = true;
+      else result.error = message || 'BT_MOVE_FAILED';
+    }
+    result.pending = result.remainingUris.length - result.failed.length;
+    return result;
+  }
+
+  private async moveSavedFiles(taskId: string, fileUris: Array<string>, targetDirUri: string,
+    result: BtMoveResult = new BtMoveResult()): Promise<Array<string>> {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    const uris: Array<string> = Array.from(new Set(fileUris));
+    result.remainingUris = uris;
+    const selected: Array<BtSavedFile> = job?.savedFiles.filter((file: BtSavedFile): boolean => uris.includes(file.uri)) ?? [];
+    if (job?.state !== 'completed' || selected.length === 0 || selected.length !== uris.length ||
+      this.editingCompletedJobs.has(taskId)) {
+      throw new Error('BT_INVALID_FILE');
+    }
+    this.editingCompletedJobs.add(taskId);
+    job.move = { name: '', index: 0, count: selected.length, bytes: 0, total: 0, rate: '',
+      remainingSeconds: -1, cancelling: false };
+    this.emit();
+    const checkMove = (): void => {
+      if (job.move?.cancelling) throw new Error('BT_MOVE_CANCELLED');
+    };
+    let current: BtSavedFile | undefined = undefined;
+    const moved: Array<string> = [];
+    let changed: boolean = false;
+    try {
+      const destDir: string = await this.folders.writablePath(targetDirUri);
+      const plan: Array<MoveItem> = [];
+      let total: number = 0;
+      for (const file of selected) {
+        checkMove();
+        current = file;
+        const sourcePath: string = await this.savedSourcePath(file);
+        const parts: Array<string> = splitBtRelativePath(file.relativePath);
+        const name: string = parts.pop() ?? '';
+        const dir: string = [destDir.replace(/\/+$/, ''), ...this.destinationParts(destDir, parts)].join('/');
+        if (sourcePath.slice(0, sourcePath.lastIndexOf('/')) === dir) {
+          moved.push(file.uri);
+          result.skipped++;
+          uris.splice(uris.indexOf(file.uri), 1);
+          continue;
+        }
+        const stat: fs.Stat = await fs.lstat(sourcePath);
+        plan.push({ file, parts, name, size: stat.size });
+        total += stat.size;
+      }
+      const meter = new RateMeter();
+      const start = Date.now();
+      let done: number = 0;
+      for (let i = 0; i < plan.length; i++) {
+        const item = plan[i];
+        const file = item.file;
+        checkMove();
+        current = file;
+        if (await statfs.getFreeSize(destDir) < item.size) throw new Error('BT_NO_SPACE');
+        const sourcePath = await this.savedSourcePath(file);
+        const dir = await this.checkedDirectory(destDir, item.parts, true);
+        const report = (written: number): void => {
+          checkMove();
+          const bytes = done + written;
+          const elapsed = Date.now() - start;
+          job.move = { name: item.name, index: i + 1, count: plan.length, bytes, total,
+            rate: meter.push(Date.now(), bytes), cancelling: false,
+            remainingSeconds: bytes > 0 && elapsed >= 1000 ? Math.ceil((total - bytes) * elapsed / bytes / 1000) : -1 };
+          this.emit();
+        };
+        report(0);
+        const copy = await this.copyFile(sourcePath, dir, item.name, item.size, undefined, report, checkMove, file);
+        const finalPath = copy.path;
+        const index: number = job.savedFiles.indexOf(file);
+        const newUri: string = fileUri.getUriFromPath(finalPath);
+        const destination: BtSavedFile = { uri: newUri, folderUri: targetDirUri, torrentPath: file.torrentPath,
+          relativePath: file.relativePath, identity: copy.identity };
+        try {
+          job.savedFiles[index] = destination;
+          // Keep the original until the new location is durable.
+          await this.schedulePersist();
+          await this.unlinkVerified(file, destination);
+          moved.push(newUri);
+          done += item.size;
+        } catch (error) {
+          job.savedFiles[index] = file;
+          // If recording the rollback fails, either persisted location must still exist.
+          await this.schedulePersist();
+          await this.unlinkVerified(destination);
+          throw error as Error;
+        }
+        changed = true;
+        result.moved++;
+        uris.splice(uris.indexOf(file.uri), 1);
+        current = undefined;
+        const history = await new PlaybackHistoryStore(this.context).relocate(file.uri, job.savedFiles[index].uri,
+          finalPath.slice(finalPath.lastIndexOf('/') + 1));
+        if (history.status === 'error') throw new Error('BT_HISTORY_FAILED');
+        this.emit();
+      }
+      return moved;
+    } catch (error) {
+      if (current !== undefined && (error as Error).message !== 'BT_MOVE_CANCELLED') {
+        result.failed.push(current.relativePath);
+      }
+      throw error as Error;
+    } finally {
+      job.move = undefined;
+      if (changed) this.notifyLibrary();
+      this.editingCompletedJobs.delete(taskId);
+      this.emit();
+    }
+  }
+
+  private notifyLibrary(): void {
+    AppStorage.setOrCreate('btDownloadCompletedRevision', (AppStorage.get<number>('btDownloadCompletedRevision') ?? 0) + 1);
+  }
+
+  private destinationParts(base: string, parts: Array<string>): Array<string> {
+    const path = base.replace(/\/+$/, '');
+    for (let count: number = parts.length; count > 0; count--) {
+      if (path.endsWith('/' + parts.slice(0, count).join('/'))) return parts.slice(count);
+    }
+    return parts;
+  }
+
+  private async checkedDirectory(base: string, parts: Array<string>, create: boolean): Promise<string> {
+    let path: string = base.replace(/\/+$/, '');
+    if (create) parts = this.destinationParts(path, parts);
+    for (const part of parts) {
+      path += '/' + part;
+      if (create && !(await fs.access(path))) {
+        try {
+          await fs.mkdir(path);
+        } catch (error) {
+          if (!(await fs.access(path))) throw error as Error;
+        }
+      }
+      const stat: fs.Stat = await fs.lstat(path);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('BT_INVALID_FILE');
+    }
+    return path;
+  }
+
+  private fileIdentity(stat: fs.Stat): string {
+    if (!stat.isFile()) throw new Error('BT_FILE_CHANGED');
+    return `${stat.ino}:${stat.size}:${stat.mtimeNs ?? stat.mtime}:${stat.ctimeNs ?? stat.ctime}`;
+  }
+
+  private verifyIdentity(file: BtSavedFile, stat: fs.Stat): void {
+    if (file.identity === undefined) throw new Error('BT_FILE_UNVERIFIED');
+    if (this.fileIdentity(stat) !== file.identity) throw new Error('BT_FILE_CHANGED');
+  }
+
+  private async unlinkVerified(file: BtSavedFile, destination?: BtSavedFile): Promise<void> {
+    const path = await this.checkedSavedPath(file);
+    if (destination) this.verifyIdentity(destination, fs.lstatSync(await this.checkedSavedPath(destination)));
+    this.verifyIdentity(file, fs.lstatSync(path));
+    fs.unlinkSync(path);
+  }
+
+  private async savedSourcePath(file: BtSavedFile): Promise<string> {
+    const path = await this.checkedSavedPath(file);
+    this.verifyIdentity(file, await fs.lstat(path));
+    return path;
+  }
+
+  private async checkedSavedPath(file: BtSavedFile): Promise<string> {
+    const base: string = (await this.folders.writablePath(file.folderUri)).replace(/\/+$/, '');
+    const path: string = new fileUri.FileUri(file.uri).path;
+    if (!path.startsWith(base + '/')) throw new Error('BT_INVALID_FILE');
+    const parts: Array<string> = splitBtRelativePath(path.slice(base.length + 1));
+    parts.pop();
+    await this.checkedDirectory(base, parts, false);
+    return path;
+  }
+
+  private async copyFile(sourcePath: string, destDir: string, name: string, size: number, job?: DownloadJob,
+    reportMove?: (written: number) => void, checkMove?: () => void, movingFile?: BtSavedFile): Promise<PublishedFile> {
+    const stat = await fs.lstat(sourcePath);
+    if (!stat.isFile() || (reportMove !== undefined && stat.size !== size)) throw new Error('BT_INVALID_FILE');
+    const alreadySaved: number = job?.savedBytes ?? 0;
+    const part: string = destDir + '/.' + util.generateRandomUUID() + '.xplayer.part';
+    const output: number = torrentNapi.createDownloadPart(part);
+    let outputStat: fs.Stat | undefined;
+    let saved: boolean = false;
+    try {
+      try {
+        const source: fs.File = await fs.open(sourcePath, fs.OpenMode.READ_ONLY);
+        try {
+          if (movingFile) this.verifyIdentity(movingFile, fs.statSync(source.fd));
+          const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_BYTES);
+          let lastReport: number = Date.now();
+          for (let bytes: number = 0; bytes < size;) {
+            if (job !== undefined) this.check(job);
+            checkMove?.();
+            const count: number = await fs.read(source.fd, buffer, { length: Math.min(buffer.byteLength, size - bytes) });
+            if (count <= 0) throw new Error('BT_COPY_READ_FAILED');
+            for (let written: number = 0; written < count;) {
+              const result: number = await fs.write(output, buffer.slice(written, count));
+              if (result <= 0) throw new Error('BT_COPY_WRITE_FAILED');
+              written += result;
+            }
+            bytes += count;
+            if (job !== undefined) {
+              job.copyingBytes = bytes;
+              job.progress = (alreadySaved + bytes) / job.totalBytes;
+            }
+            if (Date.now() - lastReport >= POLL_INTERVAL_MS || (reportMove !== undefined && bytes === size)) {
+              lastReport = Date.now();
+              if (reportMove !== undefined) reportMove(bytes);
+              else this.emit();
+            }
+          }
+          await fs.fsync(output);
+          if (movingFile) this.verifyIdentity(movingFile, fs.statSync(source.fd));
+        } finally {
+          await fs.close(source);
+        }
+      } finally {
+        try {
+          outputStat = fs.statSync(output);
+        } finally {
+          await fs.close(output);
+        }
+      }
+      if (outputStat.size !== size) throw new Error('BT_COPY_WRITE_FAILED');
+      const dot: number = name.lastIndexOf('.');
+      const stem: string = dot > 0 ? name.slice(0, dot) : name;
+      const extension: string = dot > 0 ? name.slice(dot) : '';
+      for (let i: number = 0;; i++) {
+        if (job !== undefined) this.check(job);
+        checkMove?.();
+        const target: string = destDir + '/' + (i === 0 ? name : `${stem} (${i})${extension}`);
+        if (this.fileIdentity(fs.lstatSync(part)) !== this.fileIdentity(outputStat)) throw new Error('BT_FILE_CHANGED');
+        if (torrentNapi.finishDownloadPart(part, target)) {
+          saved = true;
+          const published = fs.lstatSync(target);
+          if (published.ino !== outputStat.ino || published.size !== size) throw new Error('BT_FILE_CHANGED');
+          return { path: target, identity: this.fileIdentity(published) };
+        }
+      }
+    } finally {
+      if (job !== undefined) job.copyingBytes = 0;
+      if (!saved && outputStat !== undefined) {
+        try {
+          if (this.fileIdentity(fs.lstatSync(part)) === this.fileIdentity(outputStat)) fs.unlinkSync(part);
+        } catch (error) {
+          if ((error as BusinessError).code !== 13900002) throw error as Error;
+        }
+      }
+    }
+  }
+
+  list(): Array<BtDownloadTaskView> {
+    return Array.from(this.jobs.values()).map((job: DownloadJob): BtDownloadTaskView => job.view());
+  }
+
+  detail(taskId: string): BtDownloadTaskDetail | undefined {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined) return undefined;
+    const connected: boolean = job.state === 'downloading' && job.nativeId.length > 0;
+    const status: TorrentStatus | undefined = job.lastStatus;
+    const view: BtDownloadTaskView = connected && status !== undefined ? {
+      taskId: job.taskId, title: job.title, targetFolderName: job.targetFolderName,
+      state: job.state, progress: status.progress, downloadRate: status.downloadRate, numPeers: status.numPeers,
+      savedLocalPath: job.savedFiles[0]?.uri, savedLocalPaths: job.savedLocalPaths, errorMessage: job.errorMessage
+    } : job.view();
+    const savedFiles: Array<BtSavedDownloadFile> = job.savedFiles.map((file: BtSavedFile): BtSavedDownloadFile => {
+      const path: string = new fileUri.FileUri(file.uri).path;
+      const directoryPath: string = path.slice(0, path.lastIndexOf('/'));
+      const fileIndex: number = job.files.find((item: TorrentFileInfo): boolean => item.path === file.torrentPath)?.index ?? -1;
+      return { fileIndex, verified: file.identity !== undefined, uri: file.uri, path, directoryPath, relativePath: file.relativePath };
+    });
+    let path: string = job.targetPath;
+    if (job.state === 'completed' && savedFiles.length > 0) {
+      path = savedFiles[0].directoryPath;
+      const folderUri: string = job.savedFiles[0].folderUri;
+      for (let i: number = 1; i < savedFiles.length; i++) {
+        if (job.savedFiles[i].folderUri !== folderUri) {
+          path = '';
+          break;
+        }
+        const file: BtSavedDownloadFile = savedFiles[i];
+        while (path.length > 0 && file.directoryPath !== path && !file.directoryPath.startsWith(path + '/')) {
+          path = path.slice(0, path.lastIndexOf('/'));
+        }
+      }
+    }
+    return { task: view, path, fileBytes: status?.fileBytes, targetDirUri: job.targetDirUri, canChangeTarget: this.canChangeTarget(job),
+      moving: this.editingCompletedJobs.has(taskId), savedFiles, savedBytes: job.savedBytes,
+      files: job.files.slice(), infoHash: job.infoHash,
+      downloadedBytes: connected && status !== undefined ? status.downloadedBytes : job.downloadedBytes,
+      totalBytes: connected && status !== undefined && status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
+      uploadRate: connected ? status?.uploadRate ?? 0 : 0,
+      numSeeds: connected ? status?.numSeeds ?? 0 : 0, numTrackers: status?.numTrackers ?? 0,
+      workingTrackers: connected ? status?.workingTrackers ?? 0 : 0 };
+  }
+
+  activeCount(): number {
+    return Array.from(this.jobs.values()).filter((job: DownloadJob): boolean =>
+      job.move !== undefined || isBtTransferActive(job.state)).length;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return (): void => { this.listeners.delete(listener); };
+  }
+
+  private emit(): void {
+    AppStorage.setOrCreate('btActiveDownloads', this.activeCount());
+    for (const listener of this.listeners) listener();
+  }
+
+  private pump(): void {
+    for (const job of this.jobs.values()) {
+      if (this.running >= this.concurrency) break;
+      if (job.state !== 'queued' || job.cancelled) continue;
+      job.state = 'downloading';
+      job.hasSlot = true;
+      job.slotVersion += 1;
+      this.running += 1;
+      if (job.runPromise !== undefined) {
+        if (job.nativeId.length > 0) torrentNapi.resumeTask(job.nativeId);
+        job.wake?.();
+      } else {
+        job.runPromise = this.run(job).finally((): void => {
+          job.runPromise = undefined;
+          this.releaseSlot(job);
+          this.pump();
+          this.emit();
+        });
+      }
+    }
+    this.notificationTail = this.notificationTail.then(async (): Promise<void> => {
+      if (this.running > 0 && !this.notifying) {
+        this.notifying = true;
+        this.didFail = false;
+        await this.notifier.start('BT 下载');
+        if (this.running > 0) await this.notifier.keepAlive();
+      } else if (this.running === 0 && this.notifying) {
+        this.notifying = false;
+        const paused: boolean = Array.from(this.jobs.values()).some((job: DownloadJob): boolean => job.state === 'paused');
+        await this.notifier.finish(this.didFail ? '有下载未完成' : paused ? '下载已暂停' : '下载任务已结束');
+      }
+    });
+  }
+
+  private async run(job: DownloadJob): Promise<void> {
+    let input: BtDownloadInput | undefined = job.input;
+    if (input === undefined) return;
+    if (input.torrentBytes === undefined && input.magnet === undefined && job.torrentFile !== undefined) {
+      const loaded: ArrayBuffer | undefined = await this.readTorrentBytes(job.torrentFile);
+      if (loaded !== undefined) {
+        input = {
+          torrentBytes: loaded, title: input.title, fileIndices: input.fileIndices, alternativeLocations: input.alternativeLocations,
+          selectedFiles: input.selectedFiles, infoHash: input.infoHash,
+          targetDirUri: input.targetDirUri, targetFolderName: input.targetFolderName, trackerUrl: input.trackerUrl
+        };
+      }
+    }
+    const base: string = this.context.cacheDir + '/bt-download/';
+    let root: string = base + job.taskId;
+    try {
+      const initialUri: string = job.targetDirUri;
+      const initialPath: string = await this.folders.writablePath(initialUri).catch((): string => '');
+      if (job.targetDirUri === initialUri) job.targetPath = initialPath;
+      await cleanBtDownloadCache(this.context.cacheDir);
+      const trackers: Array<string> = await TrackerListService.forCache(this.context.cacheDir)
+        .getTrackers(input.trackerUrl ?? DEFAULT_TRACKER_LIST_URL);
+      await this.waitForSlot(job);
+      torrentNapi.initSession(this.context.cacheDir);
+      let files: Array<TorrentFileInfo> = [];
+      for (let attempt: number = 0; ; attempt++) {
+        const alternate: BtResourceLocation | undefined = input.alternativeLocations?.[attempt - 1];
+        try {
+          files = await this.receive(job, input, root, trackers, alternate);
+          break;
+        } catch (error) {
+          this.check(job);
+          if (attempt >= (input.alternativeLocations?.length ?? 0)) throw error as Error;
+          this.releaseTorrent(job);
+          await fs.rmdir(root).catch((): void => {});
+          root = base + util.generateRandomUUID();
+          job.progress = 0;
+          job.downloadRate = 0;
+          job.numPeers = 0;
+          job.downloadedBytes = 0;
+          job.totalBytes = 0;
+          job.lastStatus = undefined;
+          this.emit();
+        }
+      }
+      do {
+        await job.targetChange?.catch((): boolean => false);
+        await this.waitForSlot(job);
+      } while (job.targetChange !== undefined || !job.hasSlot);
+      job.state = 'copying';
+      job.downloadRate = 0;
+      job.numPeers = 0;
+      job.totalBytes = files.reduce((total: number, file: TorrentFileInfo): number => total + file.size, 0);
+      job.progress = job.savedBytes / job.totalBytes;
+      torrentNapi.pauseTask(job.nativeId);
+      this.emit();
+      const destination: string = await this.folders.writablePath(job.targetDirUri);
+      job.targetPath = destination;
+      const paths: Array<string> = planBtSavePaths(files.map((file: TorrentFileInfo): string => file.path),
+        job.title, job.torrentFileCount);
+      const savedPaths: Set<string> = new Set(job.savedFiles.map((file: BtSavedFile): string => file.torrentPath));
+      for (let i: number = 0; i < files.length; i++) {
+        const file: TorrentFileInfo = files[i];
+        if (savedPaths.has(file.path)) continue;
+        this.check(job);
+        const parts: Array<string> = splitBtRelativePath(paths[i]);
+        const name: string = parts.pop() ?? '';
+        const dir: string = await this.checkedDirectory(destination, parts, true);
+        const sourceParts: Array<string> = splitBtRelativePath(file.path);
+        sourceParts.pop();
+        await this.checkedDirectory(root, sourceParts, false);
+        const copy = await this.copyFile(root + '/' + file.path, dir, name, file.size, job);
+        job.savedFiles.push({ uri: fileUri.getUriFromPath(copy.path), folderUri: job.targetDirUri, torrentPath: file.path,
+          relativePath: paths[i], identity: copy.identity });
+        savedPaths.add(file.path);
+        this.emit();
+        await this.schedulePersist();
+      }
+      this.check(job);
+      job.progress = 1;
+      job.state = 'completed';
+      this.notifyLibrary();
+      job.input = undefined;
+      this.deleteTorrentFile(job.torrentFile);
+      job.torrentFile = undefined;
+      this.schedulePersist();
+    } catch (error) {
+      if (!job.cancelled) {
+        if (job.state === 'copying' && job.totalBytes > 0) job.progress = job.savedBytes / job.totalBytes;
+        job.state = 'error';
+        job.downloadRate = 0;
+        job.errorMessage = formatBtErrorMessage(error as Error);
+        this.didFail = true;
+        this.schedulePersist();
+      }
+    } finally {
+      this.releaseTorrent(job);
+      await fs.rmdir(root).catch((): void => {});
+    }
+  }
+
+  private async receive(job: DownloadJob, input: BtDownloadInput, root: string, trackers: Array<string>,
+    alternate: BtResourceLocation | undefined): Promise<Array<TorrentFileInfo>> {
+    await this.waitForSlot(job);
+    const torrentBytes: ArrayBuffer | undefined = alternate === undefined ? input.torrentBytes :
+      (alternate.torrent ? await MikanClient.downloadTorrent(alternate.url) : undefined);
+    const magnet: string | undefined = alternate === undefined ? input.magnet : (alternate.torrent ? undefined : alternate.url);
+    await this.waitForSlot(job);
+    job.nativeId = torrentNapi.addSource({ magnet, torrentBytes, saveDir: root, trackers, sequential: false });
+    const metadata: TorrentMetadata = await this.waitForMetadata(job);
+    await this.waitForSlot(job);
+    const selectedFiles: Array<TorrentFileInfo> = input.selectedFiles ?? [];
+    const files: Array<TorrentFileInfo> = selectedFiles.length > 0 ? selectedFiles.map((selected: TorrentFileInfo): TorrentFileInfo => {
+      const match: TorrentFileInfo | undefined = metadata.files.find((file: TorrentFileInfo): boolean =>
+        file.path === selected.path && file.size === selected.size && file.isVideo === selected.isVideo);
+      if (match === undefined) throw new Error('BT_INVALID_FILE');
+      return match;
+    }) : metadata.files.filter((file: TorrentFileInfo): boolean =>
+      file.isVideo && file.size > 0 && input.fileIndices.includes(file.index));
+    if (files.length === 0) throw new Error('BT_INVALID_FILE');
+    for (const file of files) splitBtRelativePath(file.path);
+    job.infoHash = metadata.infoHash;
+    job.files = files;
+    job.torrentFileCount = metadata.files.length;
+    torrentNapi.selectFiles(job.nativeId, files.map((file: TorrentFileInfo): number => file.index), false);
+    await this.waitForFiles(job);
+    return files;
+  }
+
+  private async waitForMetadata(job: DownloadJob): Promise<TorrentMetadata> {
+    let version: number = 0;
+    let deadline: number = 0;
+    for (;;) {
+      await this.waitForSlot(job);
+      if (version !== job.slotVersion) {
+        version = job.slotVersion;
+        deadline = Date.now() + METADATA_TIMEOUT_MS;
+      }
+      const polledVersion = job.slotVersion;
+      const status: TorrentStatus = await torrentNapi.getDownloadStatus(job.nativeId, false);
+      this.check(job);
+      if (!job.hasSlot || job.slotVersion !== polledVersion) continue;
+      if (status === undefined || status.state === 'error') throw new Error('BT_DOWNLOAD_FAILED');
+      job.lastStatus = status;
+      if (status.state !== 'metadata' && status.state !== 'paused') {
+        return torrentNapi.getMetadata(job.nativeId, METADATA_TIMEOUT_MS);
+      }
+      if (Date.now() >= deadline) throw new Error('BT_TIMEOUT');
+      await this.delay();
+    }
+  }
+
+  private async waitForFiles(job: DownloadJob): Promise<void> {
+    let slotVersion: number = 0;
+    let idleDeadline: number = 0;
+    for (;;) {
+      await this.waitForSlot(job);
+      const polledVersion = job.slotVersion;
+      const status: TorrentStatus = await torrentNapi.getDownloadStatus(job.nativeId, true);
+      this.check(job);
+      if (!job.hasSlot || job.slotVersion !== polledVersion) continue;
+      if (status === undefined || status.state === 'error') throw new Error('BT_DOWNLOAD_FAILED');
+      if (slotVersion !== job.slotVersion || status.downloadedBytes > job.downloadedBytes) {
+        slotVersion = job.slotVersion;
+        idleDeadline = Date.now() + FILE_IDLE_TIMEOUT_MS;
+      } else if (status.numPeers === 0 && Date.now() >= idleDeadline) {
+        throw new Error('BT_NO_PEERS');
+      }
+      job.lastStatus = status;
+      job.progress = status.progress;
+      job.downloadRate = status.downloadRate;
+      job.numPeers = status.numPeers;
+      job.downloadedBytes = status.downloadedBytes;
+      job.totalBytes = status.totalBytes;
+      const running: Array<DownloadJob> = Array.from(this.jobs.values()).filter((item: DownloadJob): boolean => item.hasSlot);
+      this.notifier.update({ name: 'BT 下载', index: 1, count: running.length,
+        bytes: running.reduce((sum: number, item: DownloadJob): number => sum + item.downloadedBytes, 0),
+        total: running.reduce((sum: number, item: DownloadJob): number => sum + item.totalBytes, 0) });
+      this.emit();
+      if (Date.now() - this.lastPersistMs >= PERSIST_PROGRESS_MS) this.schedulePersist();
+      if (status.state === 'seeding' && status.totalBytes > 0 && status.downloadedBytes >= status.totalBytes) return;
+      await this.delay();
+    }
+  }
+
+  private async waitForSlot(job: DownloadJob): Promise<void> {
+    while (!job.hasSlot && !job.cancelled) {
+      await new Promise<void>((resolve: () => void): void => { job.wake = resolve; });
+      job.wake = undefined;
+    }
+    this.check(job);
+  }
+
+  private releaseSlot(job: DownloadJob): void {
+    if (!job.hasSlot) return;
+    job.hasSlot = false;
+    this.running -= 1;
+  }
+
+  private delay(): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => { setTimeout(resolve, POLL_INTERVAL_MS); });
+  }
+
+  private check(job: DownloadJob): void {
+    if (job.cancelled) throw new Error('BT_CANCELLED');
+  }
+
+  private releaseTorrent(job: DownloadJob): void {
+    const taskId: string = job.nativeId;
+    job.nativeId = '';
+    if (taskId.length > 0) torrentNapi.removeTask(taskId, true);
+  }
+
+}

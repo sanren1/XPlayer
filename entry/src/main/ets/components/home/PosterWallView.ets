@@ -1,0 +1,382 @@
+import { Tokens } from '../../theme/Tokens';
+import { recordPosterMetric } from '../../media/PosterMetrics';
+import { FolderView } from '../../media/FolderBrowseModel';
+import { PosterGroup } from '../../media/PosterAggregateModel';
+import { PosterMatch, matchSource } from '../../media/TmdbModel';
+import { POSTER_LAYOUT_CACHE_VERSION, PosterLayoutSnapshot } from '../../data/PosterLayoutCacheModel';
+import { PosterAggregator } from '../../media/PosterAggregateTask';
+import type { VideoTileInfo } from './FolderContent';
+import { PosterTile } from './PosterWall';
+import { FolderTile } from './FolderTile';
+import { VideoTile } from './VideoTile';
+import { immersiveMenuMaterial } from '../GlassSurface';
+
+@Observed
+class PosterWallRow {
+  readonly id: string;
+  group: PosterGroup | undefined;
+  posterFile: string | undefined;
+  /** TMDB title in the poster language; the file-name title is used until it is known. */
+  title: string | undefined;
+  watchBadge: string | undefined;
+  info: VideoTileInfo = { relativePath: '', subtitle: '', completed: false };
+
+  constructor(id: string) {
+    this.id = id;
+  }
+}
+
+export class PosterWallDataSource implements IDataSource {
+  private rows: Array<PosterWallRow> = [];
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+  private readonly visible: Set<PosterWallRow> = new Set<PosterWallRow>();
+  private readonly posters: Map<string, string | undefined> = new Map<string, string | undefined>();
+  private readonly titles: Map<string, string | undefined> = new Map<string, string | undefined>();
+  private tiles: ReadonlyMap<string, VideoTileInfo> = new Map<string, VideoTileInfo>();
+  private frame: number = -1;
+  private scope: string = '';
+  private readonly aggregator: PosterAggregator = new PosterAggregator();
+  private index: Map<string, number> = new Map<string, number>();
+  private rawGroups: Array<PosterGroup> = [];
+  private lastSearching: boolean = false;
+  private groupTransform: ((groups: ReadonlyArray<PosterGroup>) => Array<PosterGroup>) | undefined = undefined;
+  private onGroupsApplied: (() => void) | undefined = undefined;
+
+  totalCount(): number { return this.rows.length; }
+  getData(index: number): PosterWallRow { return this.rows[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setGroupTransform(transform: (groups: ReadonlyArray<PosterGroup>) => Array<PosterGroup>): void {
+    this.groupTransform = transform;
+  }
+
+  setOnGroupsApplied(callback: () => void): void {
+    this.onGroupsApplied = callback;
+  }
+
+  hydrateFromSnapshot(scope: string, snapshot: PosterLayoutSnapshot): void {
+    this.aggregator.cancel();
+    this.scope = scope;
+    this.posters.clear();
+    for (const key of Object.keys(snapshot.posters)) {
+      this.posters.set(key, snapshot.posters[key]);
+    }
+    this.titles.clear();
+    for (const key of Object.keys(snapshot.titles)) {
+      this.titles.set(key, snapshot.titles[key]);
+    }
+    this.rawGroups = snapshot.groups.slice();
+    this.lastSearching = false;
+    this.apply(this.rawGroups, false);
+  }
+
+  exportSnapshot(kind: 'local' | 'server', rootId: string, path: string): PosterLayoutSnapshot | undefined {
+    if (this.rawGroups.length === 0) return undefined;
+    const posters: Record<string, string> = {};
+    this.posters.forEach((file: string | undefined, key: string): void => {
+      if (file !== undefined && file.length > 0) posters[key] = file;
+    });
+    const titles: Record<string, string> = {};
+    this.titles.forEach((title: string | undefined, key: string): void => {
+      if (title !== undefined && title.length > 0) titles[key] = title;
+    });
+    return {
+      version: POSTER_LAYOUT_CACHE_VERSION,
+      scopeKey: `${rootId}|${path}`,
+      kind,
+      rootId,
+      path,
+      updatedAt: Date.now(),
+      groups: this.rawGroups,
+      posters,
+      titles
+    };
+  }
+
+  hasMergeCandidate(matchOf: (key: string) => PosterMatch | undefined): boolean {
+    if (this.rawGroups.length === 0) return false;
+    const seen: Set<string> = new Set<string>();
+    let mergedAway: number = 0;
+    for (const group of this.rawGroups) {
+      if (group.kind !== 'tv') continue;
+      const match: PosterMatch | undefined = matchOf(group.matchKey);
+      if (match === undefined || match.kind !== 'tv') continue;
+      const idKey: string = `${matchSource(match)}|${match.id}`;
+      if (seen.has(idKey)) mergedAway += 1;
+      else seen.add(idKey);
+    }
+    const expectedGroups: number = this.rawGroups.length - mergedAway;
+    let currentGroups: number = 0;
+    for (const row of this.rows) {
+      if (row.group !== undefined) currentGroups += 1;
+    }
+    return currentGroups !== expectedGroups;
+  }
+
+  reapplyGroups(): void {
+    if (this.rawGroups.length === 0) return;
+    this.apply(this.rawGroups, this.lastSearching);
+  }
+
+  update(kind: 'local' | 'server', root: string, path: string, view: FolderView,
+    children: ReadonlyMap<string, FolderView>, searching: boolean): void {
+    const scope: string = `${root}|${path}`;
+    if (scope !== this.scope) {
+      this.scope = scope;
+      this.rawGroups = [];
+      this.lastSearching = false;
+      this.posters.clear();
+      this.titles.clear();
+    }
+    this.aggregator.submit({ kind, root, path, view, children }, (groups: Array<PosterGroup>): void => {
+      if (scope === this.scope) {
+        this.rawGroups = groups;
+        this.lastSearching = searching;
+        this.apply(groups, searching); // a result for a directory already left is dropped
+        if (!searching) this.onGroupsApplied?.();
+      }
+    });
+  }
+
+  private apply(rawGroups: Array<PosterGroup>, searching: boolean): void {
+    const start: number = Date.now();
+    const groups: Array<PosterGroup> = this.groupTransform !== undefined ? this.groupTransform(rawGroups) : rawGroups;
+    const recognized: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'tv' || g.kind === 'movie');
+    const folders: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-folder');
+    const videos: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-video');
+    const previous: Map<string, PosterWallRow> = new Map<string, PosterWallRow>();
+    this.rows.forEach((row: PosterWallRow): void => { previous.set(row.id, row); });
+    const next: Array<PosterWallRow> = [];
+    const append = (g: PosterGroup): void => {
+      const row: PosterWallRow = previous.get(g.id) ?? new PosterWallRow(g.id);
+      row.group = g;
+      this.updateImages(row);
+      next.push(row);
+    };
+    recognized.forEach(append);
+    if (recognized.length > 0 && folders.length + videos.length > 0) {
+      next.push(previous.get('other-files') ?? new PosterWallRow('other-files'));
+    }
+    folders.forEach(append);
+    videos.forEach(append);
+    if (next.length === 0 && searching) next.push(previous.get('empty-search') ?? new PosterWallRow('empty-search'));
+    const reordered: boolean = next.length !== this.rows.length ||
+      next.some((row: PosterWallRow, i: number): boolean => row !== this.rows[i]);
+    this.rows = next;
+    this.index = new Map<string, number>();
+    next.forEach((row: PosterWallRow, i: number): void => { this.index.set(row.id, i); });
+    if (reordered) this.listeners.forEach((listener: DataChangeListener): void => listener.onDataReloaded());
+    recordPosterMetric('POSTER_BATCH_APPLY', Date.now() - start, next.length);
+  }
+
+  /** Groups of the `count` rows after `row`: the next screen worth of look-ups. */
+  after(row: PosterWallRow, count: number): Array<PosterGroup> {
+    const out: Array<PosterGroup> = [];
+    const at: number | undefined = this.index.get(row.id);
+    if (at === undefined) return out;
+    for (let i: number = at + 1; i <= at + count && i < this.rows.length; i++) {
+      const group: PosterGroup | undefined = this.rows[i].group;
+      if (group !== undefined) out.push(group);
+    }
+    return out;
+  }
+
+  setVisible(row: PosterWallRow, visible: boolean): void {
+    if (visible) this.visible.add(row);
+    else this.visible.delete(row);
+  }
+
+  retryVisible(onVisible: (group: PosterGroup) => void): void {
+    this.visible.forEach((row: PosterWallRow): void => {
+      if (row.group !== undefined) onVisible(row.group);
+    });
+  }
+
+  setTiles(tiles: ReadonlyMap<string, VideoTileInfo>): void {
+    this.tiles = tiles;
+    this.scheduleImages();
+  }
+
+  titleOf(key: string): string | undefined {
+    return this.titles.get(key);
+  }
+
+  setPoster(key: string, file: string | undefined): void {
+    this.posters.set(key, file);
+    this.scheduleImages();
+  }
+
+  setTitle(key: string, title: string | undefined): void {
+    this.titles.set(key, title);
+    this.scheduleImages();
+  }
+
+  clearPosters(): void {
+    this.posters.clear();
+    this.titles.clear();
+    this.scheduleImages();
+  }
+
+  /** A grouping still in flight belongs to a directory that is gone. */
+  cancelAggregation(): void {
+    this.aggregator.cancel();
+  }
+
+  cancelFrame(): void {
+    this.aggregator.cancel();
+    clearTimeout(this.frame);
+    this.frame = -1;
+    this.visible.clear();
+  }
+
+  private scheduleImages(): void {
+    if (this.frame >= 0) return;
+    this.frame = setTimeout((): void => {
+      this.frame = -1;
+      this.rows.forEach((row: PosterWallRow): void => this.updateImages(row));
+    }, 16);
+  }
+
+  private updateImages(row: PosterWallRow): void {
+    const group: PosterGroup | undefined = row.group;
+    if (group === undefined) return;
+    const file: string | undefined = this.posters.get(group.matchKey);
+    if (row.posterFile !== file) row.posterFile = file;
+    const localized: string | undefined = this.titles.get(group.matchKey);
+    const qualifier: string | undefined = group.titleQualifier;
+    const title: string | undefined = localized !== undefined && qualifier !== undefined &&
+      !localized.toLowerCase().includes(qualifier.toLowerCase()) ? `${localized}（${qualifier}）` : localized;
+    if (row.title !== title) row.title = title;
+    const path: string = group.video?.relativePath ?? group.seasons[0]?.episodes[0]?.video.relativePath ?? '';
+    const info: VideoTileInfo | undefined = this.tiles.get(path);
+    let badge: string | undefined = group.badge;
+    if (group.kind === 'tv') {
+      let total: number = 0, watched: number = 0;
+      for (const season of group.seasons) {
+        for (const episode of season.episodes) {
+          total++;
+          if (this.tiles.get(episode.video.relativePath)?.completed) watched++;
+        }
+      }
+      if (watched > 0) badge = watched === total ? '已看完' : `已看 ${watched}/${total}`;
+    } else if (group.kind === 'movie') {
+      if (info?.completed) badge = '已看完';
+      else if ((info?.progress ?? 0) > 0) badge = '观看中';
+    }
+    if (row.watchBadge !== badge) row.watchBadge = badge;
+    if (info !== undefined && row.info !== info) row.info = info;
+    else if (info === undefined && row.info.relativePath !== '') {
+      row.info = { relativePath: '', subtitle: '', completed: false };
+    }
+  }
+}
+
+@Component
+export struct PosterWallView {
+  data: PosterWallDataSource = new PosterWallDataSource();
+  @Prop widthVp: number = 0;
+  @Prop topPadding: number = 0;
+  @Prop bottomPadding: number = 0;
+  @Prop openingVideoKey: string = '';
+  onVisible: (g: PosterGroup) => void = () => {};
+  onHidden: (g: PosterGroup) => void = () => {};
+  onDetail: (g: PosterGroup) => void = () => {};
+  onFolder: (path: string) => void = () => {};
+  onPlay: (path: string) => void = () => {};
+  @BuilderParam menu: (g: PosterGroup) => void;
+
+  @Builder
+  private cardMenu(g: PosterGroup) {
+    this.menu(g)
+  }
+
+  private columns(): number {
+    const width: number = this.widthVp - 2 * Tokens.space4;
+    if (width < 480) return 3;
+    if (width < 720) return 4;
+    return width < 960 ? 5 : 6;
+  }
+
+  build() {
+    Grid() {
+      LazyForEach(this.data, (row: PosterWallRow) => {
+        if (row.id === 'other-files' || row.id === 'empty-search') {
+          GridItem() {
+            Text(row.id === 'empty-search' ? '没有匹配的视频' : '其他文件')
+              .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).width('100%')
+          }
+          .columnStart(0)
+          .columnEnd(this.columns() - 1)
+        } else {
+          GridItem() {
+            PosterWallCard({
+              row: row, openingVideoKey: this.openingVideoKey, onVisible: this.onVisible, onDetail: this.onDetail,
+              onFolder: this.onFolder, onPlay: this.onPlay,
+              menu: this.cardMenu.bind(this)
+            })
+          }
+          .onVisibleAreaChange([0, 0.01], (visible: boolean, ratio: number): void => {
+            this.data.setVisible(row, visible && ratio > 0);
+            if (row.group === undefined) return;
+            if (!visible || ratio <= 0) { this.onHidden(row.group); return; }
+            this.onVisible(row.group);
+            this.data.after(row, this.columns()).forEach((g: PosterGroup): void => this.onVisible(g));
+          })
+          .onDisAppear((): void => {
+            this.data.setVisible(row, false);
+            if (row.group !== undefined) this.onHidden(row.group);
+          })
+        }
+      }, (row: PosterWallRow): string => row.id)
+    }
+    .columnsTemplate('1fr '.repeat(this.columns()).trim())
+    .columnsGap(Tokens.space3)
+    .rowsGap(Tokens.space3)
+    .cachedCount(2)
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: this.topPadding, bottom: this.bottomPadding })
+    .width('100%').height('100%')
+    .scrollBar(BarState.Off)
+  }
+}
+
+@Component
+struct PosterWallCard {
+  @ObjectLink row: PosterWallRow;
+  @Prop openingVideoKey: string = '';
+  onVisible: (g: PosterGroup) => void = () => {};
+  onDetail: (g: PosterGroup) => void = () => {};
+  onFolder: (path: string) => void = () => {};
+  onPlay: (path: string) => void = () => {};
+  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  @BuilderParam menu: (g: PosterGroup) => void;
+
+  build() {
+    if (this.row.group?.kind === 'tv' || this.row.group?.kind === 'movie') {
+      PosterTile({
+        title: this.row.title ?? this.row.group.title, episode: this.row.watchBadge, folder: this.row.group.folder !== undefined && this.row.group.video === undefined,
+        posterFile: this.row.posterFile, thumbPath: this.row.info.thumbPath,
+        onVisible: () => { if (this.row.group !== undefined) this.onVisible(this.row.group); },
+        onTap: () => { if (this.row.group !== undefined) this.onDetail(this.row.group); }
+      })
+        .bindContextMenu(this.menu(this.row.group), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+    } else if (this.row.group?.folder !== undefined) {
+      FolderTile({
+        name: this.row.group.folder.name, folderCount: this.row.group.folder.folderCount ?? -1, videoCount: this.row.group.folder.videoCount,
+        onTap: () => { if (this.row.group?.folder !== undefined) this.onFolder(this.row.group.folder.path); }
+      })
+        .bindContextMenu(this.menu(this.row.group), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+    } else if (this.row.group?.video !== undefined) {
+      Column() {
+        VideoTile({
+          title: this.row.group.video.name, subtitle: this.row.info.subtitle, badge: this.row.info.badge ?? '',
+          audioBadge: this.row.info.audioBadge ?? '', durationText: this.row.info.durationText,
+          thumbPath: this.row.info.thumbPath, progress: this.row.info.progress, completed: this.row.info.completed, showProgressBar: true,
+          opening: this.openingVideoKey === this.row.group.video.relativePath,
+          onTap: () => { if (this.row.group?.video !== undefined) this.onPlay(this.row.group.video.relativePath); }
+        })
+      }
+      .bindContextMenu(this.menu(this.row.group), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+    }
+  }
+}

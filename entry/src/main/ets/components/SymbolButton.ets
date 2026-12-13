@@ -1,0 +1,35 @@
+import { Tokens } from '../theme/Tokens';
+import { ImmersivePressSurface } from './GlassSurface';
+
+@Component
+export struct SymbolButton {
+  @Prop symbol: Resource = $r('sys.symbol.circle');
+  @Prop label?: string;
+  @Prop a11yLabel: string = '';
+  @Prop selected: boolean = false;
+  onTap: () => void = () => {};
+
+  build() {
+    ImmersivePressSurface({
+      bgColor: this.selected ? Tokens.accentSoft : Color.Transparent,
+      radius: Tokens.radiusM,
+      a11yLabel: this.label ?? this.a11yLabel,
+      onTap: (): void => this.onTap()
+    }) {
+      Column({ space: Tokens.space1 }) {
+        SymbolGlyph(this.symbol)
+          .fontSize(22)
+          .fontColor([this.selected ? Tokens.accent : Tokens.text])
+        if (this.label !== undefined) {
+          Text(this.label)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(this.selected ? Tokens.accent : Tokens.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .justifyContent(FlexAlign.Center)
+      .padding({ left: Tokens.space2, right: Tokens.space2 })
+    }
+  }
+}

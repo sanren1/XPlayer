@@ -1,0 +1,19 @@
+{
+  "name": "libsmb2",
+  "version": "6.3.2",
+  "tag": "libsmb2-6.3.2",
+  "source": {
+    "repository": "https://github.com/sahlberg/libsmb2",
+    "tagUrl": "https://github.com/sahlberg/libsmb2/releases/tag/libsmb2-6.3.2",
+    "commit": "40a99d7c83c9cc0e85d94eb42fa462041abf1d0f",
+    "archiveUrl": "https://codeload.github.com/sahlberg/libsmb2/tar.gz/40a99d7c83c9cc0e85d94eb42fa462041abf1d0f",
+    "archiveSha256": "4405e2ae2fc724b333399e6f0bc20306236fadeb222903e1d96d1f6fcc027478"
+  },
+  "license": "LGPL-2.1-or-later",
+  "licenseFiles": ["COPYING", "LICENCE-LGPL-2.1.txt"],
+  "target": {
+    "os": "OpenHarmony",
+    "abi": "arm64-v8a",
+    "apiLevel": 26
+  }
+}

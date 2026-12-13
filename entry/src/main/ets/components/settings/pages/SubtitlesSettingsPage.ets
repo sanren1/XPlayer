@@ -1,0 +1,191 @@
+import { Tokens } from '../../../theme/Tokens';
+import {
+  ListRow,
+  mpvEngineNotice,
+  mpvEngineNoticeContent,
+  SelectRow,
+  SettingsChoice,
+  SliderRow,
+  SwitchRow,
+  settingsGroupHeader
+} from '../rows/NativeSettingsRows';
+import {
+  SUBTITLE_FONT_SIZE_MIN,
+  SUBTITLE_FONT_SIZE_MAX,
+  SUBTITLE_FONT_SIZE_STEP,
+  SUBTITLE_COLORS,
+  SUBTITLE_BORDER_COLORS,
+  SUBTITLE_LANGUAGES
+} from '../../../data/PreferencesModel';
+import { ColorRow } from '../../ColorRow';
+
+const SUB_COLOR_OPTIONS: string[] = SUBTITLE_COLORS.slice();
+const SUB_BORDER_COLOR_OPTIONS: string[] = SUBTITLE_BORDER_COLORS.slice();
+const SUB_LANG_LABELS: string[] = ['不自动选', '简中', '繁中', '英语', '日语', '关闭字幕'];
+const SUB_FALLBACK_LABELS: string[] = ['不设置', '简中', '繁中', '英语', '日语', '关闭字幕'];
+const SUBTITLES_OFF: number = SUBTITLE_LANGUAGES.indexOf('off');
+
+@Component
+export struct SubtitlesSettingsPage {
+  @Prop isAvPlayer: boolean = false;
+  @Link autoLoadSubtitles: boolean;
+  @Link subFontSize: number;
+  @Link subBold: boolean;
+  @Link subColor: string;
+  @Link subBorderSize: number;
+  @Link subBorderColor: string;
+  @Link subShadowOffset: number;
+  @Link subLang0: number;
+  @Link subLang1: number;
+  @Link subLang2: number;
+  @Prop subsection: string = '';
+  onChoice: (choice: SettingsChoice) => void = () => {};
+  onSection: (section: string) => void = () => {};
+  confirmResetStyle: () => void = () => {};
+  onSwitchToMpv: () => void = () => {};
+
+  private subtitlePrioritySummary(): string {
+    if (this.subLang0 === SUBTITLES_OFF) return SUB_LANG_LABELS[SUBTITLES_OFF];
+    const levels: number[] = this.subLang1 === SUBTITLES_OFF
+      ? [this.subLang0, this.subLang1] : [this.subLang0, this.subLang1, this.subLang2];
+    const picked: Array<string> = levels
+      .filter((i: number, index: number, all: number[]): boolean => i > 0 && all.indexOf(i) === index)
+      .map((i: number): string => SUB_LANG_LABELS[i] ?? '');
+    return picked.length > 0 ? picked.join(' > ') : '不自动选';
+  }
+
+  private styleSummary(): string {
+    return `${this.subFontSize} pt${this.subBold ? ' · 粗体' : ''}`;
+  }
+
+  @Builder
+  private subtitlePreview() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient({
+          direction: GradientDirection.Bottom,
+          colors: [['#1B2335', 0], ['#0F1521', 0.6], ['#0A0D14', 1]]
+        })
+      Text('字幕样式预览')
+        .fontSize(Tokens.fontCaption)
+        .fontColor('#88FFFFFF')
+        .position({ left: Tokens.space3, top: Tokens.space2 })
+      Column({ space: 2 }) {
+        this.previewSubtitleLine('中文字幕效果预览')
+        this.previewSubtitleLine('Subtitle Style Preview')
+      }
+      .width('100%')
+      .padding({ left: Tokens.space4, right: Tokens.space4, bottom: Tokens.space4 })
+      .alignItems(HorizontalAlign.Center)
+    }
+    .width('100%')
+    .height(136)
+    .borderRadius(Tokens.radiusL)
+    .clip(true)
+  }
+
+  private previewShadows(): Array<ShadowOptions> {
+    const out: Array<ShadowOptions> = [];
+    if (this.subBorderSize > 0) {
+      const r: number = this.subBorderSize * 1.4;
+      const d: number = this.subBorderSize * 0.6;
+      out.push({ radius: r, color: this.subBorderColor, offsetX: -d, offsetY: 0 });
+      out.push({ radius: r, color: this.subBorderColor, offsetX: d, offsetY: 0 });
+      out.push({ radius: r, color: this.subBorderColor, offsetX: 0, offsetY: -d });
+      out.push({ radius: r, color: this.subBorderColor, offsetX: 0, offsetY: d });
+    }
+    if (this.subShadowOffset > 0) {
+      out.push({ radius: this.subShadowOffset * 2, color: '#CC000000', offsetX: this.subShadowOffset, offsetY: this.subShadowOffset });
+    }
+    return out;
+  }
+
+  @Builder
+  private previewSubtitleLine(text: string) {
+    Text(text)
+      .fontSize(Math.max(12, Math.round(this.subFontSize * 0.42)))
+      .fontWeight(this.subBold ? FontWeight.Bold : FontWeight.Normal)
+      .fontColor(this.subColor)
+      .textAlign(TextAlign.Center)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .textShadow(this.previewShadows())
+  }
+
+  @Builder
+  private stylePage() {
+    Column({ space: 0 }) {
+      if (this.isAvPlayer) {
+        Column() {
+          mpvEngineNoticeContent(() => this.onSwitchToMpv())
+        }.width('100%').padding({ left: 16, right: 16 })
+      }
+      Column() {
+        this.subtitlePreview()
+      }.width('100%').padding({ top: 8, bottom: 8, left: 16, right: 16 })
+      .opacity(this.isAvPlayer ? 0.45 : 1)
+      List({ space: 0 }) {
+        settingsGroupHeader('字幕样式（MPV）')
+        ListItemGroup() {
+          ListItem() { SliderRow({ title: '字体大小', unit: 'pt', value: this.subFontSize, min: SUBTITLE_FONT_SIZE_MIN, max: SUBTITLE_FONT_SIZE_MAX, step: SUBTITLE_FONT_SIZE_STEP, isEnabled: !this.isAvPlayer }) }
+          ListItem() { SwitchRow({ title: '粗体显示', on: this.subBold, isEnabled: !this.isAvPlayer }) }
+          ListItem() { ColorRow({ title: '字体颜色', colors: SUB_COLOR_OPTIONS, selectedColor: this.subColor }) }
+            .opacity(this.isAvPlayer ? 0.45 : 1).enabled(!this.isAvPlayer)
+          ListItem() { SliderRow({ title: '描边粗细', unit: 'px', value: this.subBorderSize, min: 0, max: 6, step: 1, isEnabled: !this.isAvPlayer }) }
+          ListItem() { ColorRow({ title: '描边颜色', colors: SUB_BORDER_COLOR_OPTIONS, selectedColor: this.subBorderColor }) }
+            .opacity(this.isAvPlayer ? 0.45 : 1).enabled(!this.isAvPlayer)
+          ListItem() { SliderRow({ title: '阴影深度', unit: 'px', value: this.subShadowOffset, min: 0, max: 6, step: 1, isEnabled: !this.isAvPlayer }) }
+          ListItem() { ListRow({ title: '恢复默认样式', action: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.confirmResetStyle() }) }
+        }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
+        .borderRadius(20).backgroundColor(Tokens.card).clip(true).clip(true)
+      }.width('100%').layoutWeight(1).padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%')
+  }
+
+  @Builder
+  private subtitleSettings() {
+    List({ space: 0 }) {
+      if (this.isAvPlayer) {
+        mpvEngineNotice(() => this.onSwitchToMpv())
+      }
+      if (this.subsection === 'subtitles') {
+        settingsGroupHeader('首选字幕（MPV）')
+        ListItemGroup() {
+          ListItem() { SelectRow({ title: '第一优先', options: SUB_LANG_LABELS, selectedIndex: this.subLang0, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          if (this.subLang0 !== SUBTITLES_OFF) {
+            ListItem() { SelectRow({ title: '第二优先', options: SUB_FALLBACK_LABELS, selectedIndex: this.subLang1, isEnabled: !this.isAvPlayer && this.subLang0 > 0,
+              excludedIndices: [this.subLang0].filter((index: number): boolean => index > 0), onChoice: this.onChoice }) }
+            if (this.subLang1 !== SUBTITLES_OFF) {
+              ListItem() { SelectRow({ title: '第三优先', options: SUB_FALLBACK_LABELS, selectedIndex: this.subLang2, isEnabled: !this.isAvPlayer && this.subLang0 > 0,
+                excludedIndices: [this.subLang0, this.subLang1].filter((index: number): boolean => index > 0), onChoice: this.onChoice }) }
+            }
+          }
+        }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
+        .borderRadius(20).backgroundColor(Tokens.card).clip(true)
+      } else {
+        settingsGroupHeader('语言与加载（MPV）')
+        ListItemGroup() {
+          ListItem() { ListRow({ title: '首选字幕', trailing: this.subtitlePrioritySummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onSection('subtitles') }) }
+          ListItem() { SwitchRow({ title: '自动加载外挂字幕', on: this.autoLoadSubtitles, isEnabled: !this.isAvPlayer }) }
+        }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
+        .borderRadius(20).backgroundColor(Tokens.card).clip(true)
+
+        settingsGroupHeader('外观（MPV）')
+        ListItemGroup() {
+          ListItem() { ListRow({ title: '字幕样式', trailing: this.styleSummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onSection('subtitle-style') }) }
+        }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
+        .borderRadius(20).backgroundColor(Tokens.card).clip(true)
+      }
+    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+  }
+
+  build() {
+    if (this.subsection === 'subtitle-style') {
+      this.stylePage()
+    } else {
+      this.subtitleSettings()
+    }
+  }
+}

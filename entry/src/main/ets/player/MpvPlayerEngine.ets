@@ -1,0 +1,543 @@
+import {
+  EventObserver,
+  Media,
+  MpvEvent,
+  MpvLogLevel,
+  Player,
+  PlayerConfig
+} from '@mpv-ohos/mpv-arkts';
+import { OpenedMediaSource } from '../media/OpenedMediaSourceContract';
+import { enrichWithMpvFacts, readMediaPlaybackInfo, readMpvOutputInfo } from './EngineFacts';
+import {
+  createUnknownMediaPlaybackInfo,
+  createUnknownPlaybackOutputInfo,
+  MediaPlaybackInfo,
+  PlaybackOutputInfo,
+  PlayerError
+} from './PlayerState';
+import { EngineStateUpdate, PlayerEngine } from './PlayerEngine';
+import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
+
+interface EngineUpdatePatch {
+  readonly phase?: 'opening' | 'ready' | 'playing' | 'paused' | 'buffering' | 'stopped' | 'ended' | 'error';
+  readonly positionMs?: number;
+  readonly durationMs?: number;
+  readonly mediaPlaybackInfo?: MediaPlaybackInfo;
+  readonly outputInfo?: PlaybackOutputInfo;
+  readonly error?: PlayerError;
+}
+
+/**
+ * A file that ends more than this far short of its reported duration is treated
+ * as having ended prematurely. Same tolerance as the historical NextPlayer_ohos
+ * MPV engine (plan.md 23.17).
+ */
+const END_OF_FILE_TOLERANCE_MS: number = 1500;
+
+class SurfaceAwareMpvPlayer extends Player {
+  private nativeSurfaceAttached: boolean = false;
+  private surfaceAttachedListener: (() => void) | undefined = undefined;
+  private detachResolver: ((detached: boolean) => void) | undefined = undefined;
+  private detachTimeoutId: number = -1;
+
+  override onSurfaceCreated(surfaceId: string): void {
+    super.onSurfaceCreated(surfaceId);
+    this.nativeSurfaceAttached = true;
+    recordDiagnostic({ level: 'debug', category: 'surface', eventCode: 'SURFACE_CREATE', engine: 'mpv' });
+    this.surfaceAttachedListener?.();
+  }
+
+  override onSurfaceDestroyed(surfaceId: string): void {
+    super.onSurfaceDestroyed(surfaceId);
+    this.nativeSurfaceAttached = false;
+    recordDiagnostic({ level: 'debug', category: 'surface', eventCode: 'SURFACE_DESTROY', engine: 'mpv' });
+    this.resolveDetach(true);
+  }
+
+  hasNativeSurfaceAttached(): boolean {
+    return this.nativeSurfaceAttached;
+  }
+
+  setSurfaceAttachedListener(listener: (() => void) | undefined): void {
+    this.surfaceAttachedListener = listener;
+  }
+
+  async waitForNativeSurfaceDetach(timeoutMs: number): Promise<boolean> {
+    if (!this.nativeSurfaceAttached) return true;
+    return new Promise<boolean>((resolve: (detached: boolean) => void): void => {
+      this.detachResolver = resolve;
+      this.detachTimeoutId = setTimeout((): void => {
+        if (this.detachResolver === resolve) {
+          this.detachResolver = undefined;
+          resolve(!this.nativeSurfaceAttached);
+        }
+      }, timeoutMs);
+    });
+  }
+
+  private resolveDetach(detached: boolean): void {
+    const resolver: ((detached: boolean) => void) | undefined = this.detachResolver;
+    this.detachResolver = undefined;
+    if (this.detachTimeoutId >= 0) {
+      clearTimeout(this.detachTimeoutId);
+      this.detachTimeoutId = -1;
+    }
+    if (resolver !== undefined) resolver(detached);
+  }
+}
+
+export type MpvSurfaceControllerSink = (controller: Player | undefined) => void;
+
+/**
+ * Adapter over the verified mpv-arkts public API. The UI may bind an
+ * XComponent controller to getSurfaceController(); this file does not create
+ * or select a page entry and never falls back to a native stack.
+ */
+export class MpvPlayerEngine implements PlayerEngine {
+  private readonly player: SurfaceAwareMpvPlayer;
+  private readonly eventObserver: EventObserver;
+  private source: OpenedMediaSource | undefined = undefined;
+  private subscribers: Array<(update: EngineStateUpdate) => void> = [];
+  private inputFacts: MediaPlaybackInfo = createUnknownMediaPlaybackInfo();
+  private currentUpdate: EngineStateUpdate = { phase: 'opening' };
+  private pendingOpenResolve: (() => void) | undefined = undefined;
+  private pendingOpenReject: ((error: Error) => void) | undefined = undefined;
+  private sessionGeneration: number = 0;
+  private released: boolean = false;
+  private mpvReady: boolean = false;
+  private mediaOpenRequested: boolean = false;
+  private surfaceControllerSink: MpvSurfaceControllerSink | undefined = undefined;
+  /**
+   * Playback intent owned by this adapter. mpv's `pause` property and the
+   * `playing` stream only report *changes*, so after a fresh load neither is
+   * guaranteed to fire again. The intent flag plus `player.state` (pull-based)
+   * is what lets file-loaded / playback-restart derive the real phase instead of
+   * staying on 'ready' while the picture is already moving. Pattern migrated
+   * from the historical NextPlayer_ohos MPV engine (plan.md 23.17).
+   */
+  private playIntent: boolean = true;
+  private fileLoaded: boolean = false;
+  /** Phase of the last mpv error log that was recorded; see the stream.error listener. */
+  private lastMpvErrorPhase: string | undefined = undefined;
+  private readonly onRelease: (() => void) | undefined;
+  private networkBufferMb: number | undefined = undefined;
+
+  constructor(surfaceControllerSink?: MpvSurfaceControllerSink, onRelease?: () => void, networkBufferMb?: number) {
+    this.surfaceControllerSink = surfaceControllerSink;
+    this.onRelease = onRelease;
+    this.networkBufferMb = networkBufferMb;
+    const config: PlayerConfig = new PlayerConfig({
+      vo: 'gpu-next',
+      gpuContext: 'ohos',
+      hwdec: true,
+      logLevel: MpvLogLevel.Error,
+      onReady: (): void => {
+        this.mpvReady = true;
+        if (this.networkBufferMb !== undefined) this.applyNetworkBuffer(this.networkBufferMb);
+        recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
+          engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration,
+          reasonCode: 'mpv-ready' });
+        this.tryOpen();
+      }
+    });
+    this.player = new SurfaceAwareMpvPlayer(config);
+    this.player.setSurfaceAttachedListener((): void => this.tryOpen());
+    this.notifySurfaceController(this.player);
+    this.eventObserver = {
+      onPropertyChanged: (_property: string, _value?: number | boolean | string): void => {},
+      onEvent: (id: number, _name: string): void => this.onNativeEvent(id)
+    };
+    this.player.native.addEventObserver(this.eventObserver);
+    this.player.stream.playing.listen((playing: boolean): void => {
+      if (this.released || !this.fileLoaded || playing !== this.playIntent) return;
+      this.publish({ phase: playing ? 'playing' : 'paused' });
+    });
+    let lastPosPublishAt: number = 0;
+    let lastPosMs: number = -1;
+    this.player.stream.position.listen((position: number): void => {
+      if (!this.released && Number.isFinite(position) && position >= 0) {
+        const now: number = Date.now();
+        const posMs: number = Math.round(position * 1000);
+        if (now - lastPosPublishAt >= 250 || lastPosMs < 0 || Math.abs(posMs - lastPosMs) >= 1500) {
+          lastPosPublishAt = now;
+          lastPosMs = posMs;
+          this.publish({ positionMs: posMs });
+        }
+      }
+    });
+    this.player.stream.duration.listen((duration: number): void => {
+      if (!this.released && Number.isFinite(duration) && duration >= 0) {
+        this.publish({ durationMs: Math.round(duration * 1000) });
+      }
+    });
+    this.player.stream.buffering.listen((buffering: boolean): void => {
+      if (this.released || !this.fileLoaded) return;
+      if (buffering) this.publish({ phase: 'buffering' });
+      else this.publish({ phase: this.playIntent ? 'playing' : 'paused' });
+    });
+    this.player.stream.eof.listen((eof: boolean): void => {
+      if (!this.released && eof) this.publish({ phase: 'ended' });
+    });
+    // `stream.error` is NOT a fatal-state channel. mpv-arkts mirrors *every* mpv
+    // log line whose level is "error" into it (Player.onLogMessage ends with
+    // `if (level == "error") this.stream.error.add(msg)`), so it carries
+    // recoverable peripheral failures as well as real ones. Treating it as fatal
+    // tore the whole session down for any error-level log -- including an
+    // external subtitle mpv could not open -- and reached the user as the page
+    // text "playback engine-event failed"; that is how the P4-B external-subtitle
+    // runs were recorded as playback failures. Load failure is detected from
+    // MPV_EVENT_END_FILE instead, and no session is failed from a log line.
+    // Policy migrated from the historical NextPlayer_ohos MPV engine, which never
+    // subscribes to this stream (plan.md 23.17). The message text stays unused on
+    // purpose: the diagnostic model is payload-free so no path or file name can
+    // leak into the ring buffer.
+    this.player.stream.error.listen((_message: string): void => {
+      if (this.released) return;
+      // Bounded on purpose. mpv can emit error-level logs in a tight loop, and the
+      // diagnostic ring holds only 128 entries, so one record per phase keeps the
+      // fact ("mpv logged an error while in phase X") without letting a log storm
+      // evict the rest of the timeline that is being used to diagnose it.
+      if (this.lastMpvErrorPhase === this.currentUpdate.phase) return;
+      this.lastMpvErrorPhase = this.currentUpdate.phase;
+      recordDiagnostic({ level: 'warn', category: 'engine', eventCode: 'ENGINE_ERROR',
+        engine: 'mpv', state: this.currentUpdate.phase, controllerGeneration: this.sessionGeneration });
+    });
+  }
+
+  getSurfaceController(): Player {
+    return this.player;
+  }
+
+  setNetworkBufferMb(mb: number): void {
+    this.networkBufferMb = mb;
+    if (this.mpvReady && !this.released) this.applyNetworkBuffer(mb);
+  }
+
+  private applyNetworkBuffer(mb: number): void {
+    if (this.released || !this.mpvReady) return;
+    const safeMb: number = Number.isFinite(mb) ? Math.floor(mb) : 0;
+    if (safeMb <= 0) {
+      this.setMpvProperty('cache', 'auto');
+      this.setMpvProperty('demuxer-max-bytes', '8MiB');
+      this.setMpvProperty('demuxer-max-back-bytes', '2MiB');
+      this.setMpvProperty('demuxer-readahead-secs', '5');
+      return;
+    }
+    const backMb: number = Math.max(4, Math.floor(safeMb / 4));
+    const readaheadSecs: number = Math.max(10, safeMb);
+    this.setMpvProperty('cache', 'yes');
+    this.setMpvProperty('demuxer-max-bytes', `${safeMb}MiB`);
+    this.setMpvProperty('demuxer-max-back-bytes', `${backMb}MiB`);
+    this.setMpvProperty('demuxer-readahead-secs', `${readaheadSecs}`);
+  }
+
+  private setMpvProperty(name: string, value: string): void {
+    try {
+      this.player.native.setProperty(name, value);
+    } catch (_) {
+      // Unsupported or not-yet-writable property must never interrupt playback.
+    }
+  }
+
+  async open(source: OpenedMediaSource): Promise<void> {
+    if (this.released) throw new Error('MPV engine has been released');
+    if (this.source !== undefined) throw new Error('MPV engine already has an open session');
+    this.source = source;
+    this.sessionGeneration += 1;
+    recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_OPEN',
+      engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration });
+    this.mediaOpenRequested = false;
+    this.fileLoaded = false;
+    this.lastMpvErrorPhase = undefined;
+    // The page expects a freshly opened local file to start playing; a resume
+    // session that must stay paused issues an explicit pause() afterwards.
+    this.playIntent = true;
+    this.publish({ phase: 'opening' });
+    await new Promise<void>((resolve: () => void, reject: (error: Error) => void): void => {
+      this.pendingOpenResolve = resolve;
+      this.pendingOpenReject = reject;
+      this.tryOpen();
+    });
+    void this.refreshInputFacts(source.media.uri, this.sessionGeneration);
+  }
+
+  async play(): Promise<void> {
+    this.requireUsable();
+    try {
+      this.player.play();
+    } catch (_) {
+      this.fail('MPV_PLAY_FAILED', 'play');
+      throw new Error('MPV_PLAY_FAILED');
+    }
+    this.playIntent = true;
+    if (this.fileLoaded) this.publish({ phase: 'playing' });
+  }
+
+  async pause(): Promise<void> {
+    this.requireUsable();
+    try {
+      this.player.pause();
+    } catch (_) {
+      this.fail('MPV_PAUSE_FAILED', 'pause');
+      throw new Error('MPV_PAUSE_FAILED');
+    }
+    this.playIntent = false;
+    if (this.fileLoaded) this.publish({ phase: 'paused' });
+  }
+
+  async seek(positionMs: number): Promise<void> {
+    this.requireUsable();
+    try {
+      this.player.seek(positionMs / 1000);
+    } catch (_) {
+      this.fail('MPV_SEEK_FAILED', 'seek');
+      throw new Error('MPV_SEEK_FAILED');
+    }
+  }
+
+  async setSpeed(rate: number): Promise<void> {
+    this.requireUsable();
+    try {
+      this.player.setSpeed(rate);
+    } catch (_) {
+      this.fail('MPV_SPEED_FAILED', 'setSpeed');
+      throw new Error('MPV_SPEED_FAILED');
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.requireUsable();
+    try {
+      this.player.stop();
+      this.fileLoaded = false;
+      this.publish({ phase: 'stopped', positionMs: 0 });
+    } catch (_) {
+      this.fail('MPV_STOP_FAILED', 'stop');
+      throw new Error('MPV_STOP_FAILED');
+    }
+  }
+
+  subscribe(listener: (update: EngineStateUpdate) => void): () => void {
+    this.subscribers.push(listener);
+    try {
+      listener(this.currentUpdate);
+    } catch (_) {
+      // An observer cannot break the engine lifecycle.
+    }
+    return (): void => {
+      const index: number = this.subscribers.indexOf(listener);
+      if (index >= 0) this.subscribers.splice(index, 1);
+    };
+  }
+
+  async release(): Promise<void> {
+    if (this.released) return;
+    this.released = true;
+    recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_RELEASE',
+      engine: 'mpv', state: 'released', controllerGeneration: this.sessionGeneration });
+    this.mpvReady = false;
+    this.fileLoaded = false;
+    this.sessionGeneration += 1;
+    this.rejectPendingOpen(new Error('MPV_RELEASED'));
+    this.player.setSurfaceAttachedListener(undefined);
+    this.notifySurfaceController(undefined);
+    try {
+      this.player.native.removeEventObserver(this.eventObserver);
+    } catch (_) {
+      // Continue through surface and native cleanup.
+    }
+    try {
+      await this.player.waitForNativeSurfaceDetach(2000);
+    } catch (_) {
+      // A missing Surface is not allowed to skip destroy or source cleanup.
+    }
+    try {
+      this.player.destroy();
+    } catch (_) {
+      // Keep release idempotent.
+    }
+    this.onRelease?.();
+    this.closeOwnedSource();
+    this.publish({ phase: 'stopped' });
+  }
+
+  private tryOpen(): void {
+    if (!this.mpvReady || this.player === undefined || !this.player.hasNativeSurfaceAttached() || this.released ||
+      this.source === undefined || this.pendingOpenResolve === undefined || this.mediaOpenRequested) return;
+    this.mediaOpenRequested = true;
+    recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
+      engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration,
+      reasonCode: 'mpv-open-submitted' });
+    try {
+      const uri: string = this.source.fd === undefined ? this.source.media.uri : this.toMpvFdUri(this.source);
+      this.player.open(new Media(uri), false);
+    } catch (_) {
+      this.fail('MPV_OPEN_FAILED', 'open');
+    }
+  }
+
+  private onNativeEvent(id: number): void {
+    if (this.released) return;
+    if (id === MpvEvent.MPV_EVENT_START_FILE) {
+      recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
+        engine: 'mpv', state: this.currentUpdate.phase, controllerGeneration: this.sessionGeneration,
+        reasonCode: 'mpv-start-file' });
+      return;
+    }
+    if (id === MpvEvent.MPV_EVENT_FILE_LOADED) {
+      const durationMs: number = this.currentUpdate.durationMs ?? Math.round(this.player.state.duration * 1000);
+      this.fileLoaded = true;
+      this.publish({ phase: 'ready', durationMs, outputInfo: readMpvOutputInfo(this.player),
+        mediaPlaybackInfo: enrichWithMpvFacts(this.inputFacts, this.player) });
+      const resolveOpen: (() => void) | undefined = this.pendingOpenResolve;
+      this.pendingOpenResolve = undefined;
+      this.pendingOpenReject = undefined;
+      if (resolveOpen !== undefined) resolveOpen();
+      return;
+    }
+    if (id === MpvEvent.MPV_EVENT_PLAYBACK_RESTART) {
+      // Authoritative "picture is moving again" signal. `stream.playing` is
+      // edge-triggered and `pause` does not change again after a fresh load, so
+      // this event is what keeps the phase out of a permanent 'ready'.
+      this.syncPlaybackPhase();
+      return;
+    }
+    if (id === MpvEvent.MPV_EVENT_VIDEO_RECONFIG || id === MpvEvent.MPV_EVENT_AUDIO_RECONFIG) {
+      this.publish({ outputInfo: readMpvOutputInfo(this.player),
+        mediaPlaybackInfo: enrichWithMpvFacts(this.inputFacts, this.player) });
+    }
+    if (id === MpvEvent.MPV_EVENT_END_FILE) {
+      // mpv may emit end-file while the new player is still initializing, before
+      // tryOpen has submitted this media. Only an end-file after submission can
+      // reject the pending open; earlier events are initialization noise.
+      if (this.pendingOpenReject !== undefined) {
+        recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
+          engine: 'mpv', state: this.currentUpdate.phase, controllerGeneration: this.sessionGeneration,
+          reasonCode: this.mediaOpenRequested ? 'mpv-end-file-after-open' : !this.mpvReady
+            ? 'mpv-end-file-not-ready' : !this.player.hasNativeSurfaceAttached()
+              ? 'mpv-end-file-no-surface' : 'mpv-end-file-open-unsubmitted' });
+      }
+      if (this.pendingOpenReject !== undefined && this.mediaOpenRequested) {
+        this.fail('MPV_OPEN_FAILED', 'open');
+        return;
+      }
+      // After a successful load, an end-file that is provably premature is
+      // recorded but deliberately NOT fatal: the position/duration discriminator
+      // is unverified on hardware, and a false fatal error is precisely the defect
+      // this batch removes. A device run showing no false hits here is the
+      // precondition for promoting this branch to a fatal MPV_END_FILE failure.
+      if (this.isPrematureEndOfFile()) {
+        recordDiagnostic({ level: 'warn', category: 'engine', eventCode: 'ENGINE_EVENT',
+          engine: 'mpv', state: this.currentUpdate.phase, controllerGeneration: this.sessionGeneration });
+      }
+    }
+  }
+
+  /**
+   * True when the file ended well short of its reported duration, i.e. it did not
+   * reach a natural end of stream. Without a known duration the end cannot be
+   * proven premature, so it is not reported.
+   */
+  private isPrematureEndOfFile(): boolean {
+    if (!this.fileLoaded) return false;
+    if (this.player.state.eof) return false;
+    const durationMs: number = this.currentUpdate.durationMs ?? 0;
+    if (durationMs <= 0) return false;
+    const positionMs: number = this.currentUpdate.positionMs ?? 0;
+    return positionMs + END_OF_FILE_TOLERANCE_MS < durationMs;
+  }
+
+  /** Reads mpv's pull-based state instead of waiting for an edge-only stream. */
+  private syncPlaybackPhase(): void {
+    if (this.released || this.source === undefined || !this.fileLoaded) return;
+    const state = this.player.state;
+    if (state.eof) {
+      this.publish({ phase: 'ended' });
+      return;
+    }
+    if (state.buffering) {
+      this.publish({ phase: 'buffering' });
+      return;
+    }
+    this.playIntent = state.playing;
+    this.publish({ phase: state.playing ? 'playing' : 'paused' });
+  }
+
+  private async refreshInputFacts(uri: string, generation: number): Promise<void> {
+    const base: MediaPlaybackInfo = await readMediaPlaybackInfo(uri);
+    if (generation !== this.sessionGeneration || this.released) return;
+    this.inputFacts = base;
+    const facts: MediaPlaybackInfo = enrichWithMpvFacts(base, this.player);
+    this.publish({ mediaPlaybackInfo: facts });
+  }
+
+  private fail(code: string, operation: string): void {
+    const error: PlayerError = { code, message: `MPV ${operation} failed`, operation };
+    this.publish({ phase: 'error', error });
+    this.rejectPendingOpen(new Error(code));
+  }
+
+  private rejectPendingOpen(error: Error): void {
+    const reject: ((error: Error) => void) | undefined = this.pendingOpenReject;
+    this.pendingOpenResolve = undefined;
+    this.pendingOpenReject = undefined;
+    if (reject !== undefined) reject(error);
+  }
+
+  private requireUsable(): void {
+    if (this.released || this.source === undefined) throw new Error('MPV_NOT_READY');
+  }
+
+  private publish(update: EngineUpdatePatch): void {
+    const previousPhase: string = this.currentUpdate.phase;
+    this.currentUpdate = {
+      phase: update.phase ?? this.currentUpdate.phase,
+      positionMs: update.positionMs ?? this.currentUpdate.positionMs,
+      durationMs: update.durationMs ?? this.currentUpdate.durationMs,
+      mediaPlaybackInfo: update.mediaPlaybackInfo ?? this.currentUpdate.mediaPlaybackInfo ?? createUnknownMediaPlaybackInfo(),
+      outputInfo: update.outputInfo ?? this.currentUpdate.outputInfo ?? createUnknownPlaybackOutputInfo(),
+      error: update.error
+    };
+    if (update.phase !== undefined && update.phase !== previousPhase) {
+      recordDiagnostic({
+        level: update.phase === 'error' ? 'warn' : 'debug', category: 'engine',
+        eventCode: update.phase === 'ready' ? 'ENGINE_READY' : update.phase === 'error' ? 'ENGINE_ERROR' : 'ENGINE_EVENT',
+        engine: 'mpv', state: update.phase, controllerGeneration: this.sessionGeneration
+      });
+    }
+    for (const listener of this.subscribers) {
+      try {
+        listener(this.currentUpdate);
+      } catch (_) {
+        // Observers are isolated from the engine.
+      }
+    }
+  }
+
+  private closeOwnedSource(): void {
+    const source: OpenedMediaSource | undefined = this.source;
+    this.source = undefined;
+    if (source !== undefined && source.closeFd && source.close !== undefined) source.close();
+  }
+
+  private notifySurfaceController(controller: Player | undefined): void {
+    const sink: MpvSurfaceControllerSink | undefined = this.surfaceControllerSink;
+    if (sink === undefined) return;
+    try {
+      sink(controller);
+    } catch (_) {
+      // A host binding must not break engine creation or release.
+    }
+    if (controller === undefined) this.surfaceControllerSink = undefined;
+  }
+
+  private toMpvFdUri(source: OpenedMediaSource): string {
+    if (source.fd === undefined) return source.media.uri;
+    const fdUri: string = `fd://${source.fd}`;
+    const offset: number = source.offset ?? 0;
+    const length: number = source.length ?? 0;
+    if (length > 0) return `slice://${offset}-+${length}@${fdUri}`;
+    if (offset > 0) return `slice://${offset}@${fdUri}`;
+    return fdUri;
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#0E1118"
+    },
+    {
+      "name": "xp_bg",
+      "value": "#0E1118"
+    },
+    {
+      "name": "xp_bg_clear",
+      "value": "#000E1118"
+    },
+    {
+      "name": "xp_surface",
+      "value": "#202632"
+    },
+    {
+      "name": "xp_panel",
+      "value": "#161B25"
+    },
+    {
+      "name": "xp_card",
+      "value": "#2A3241"
+    },
+    {
+      "name": "xp_glass",
+      "value": "#EA191F2B"
+    },
+    {
+      "name": "xp_text",
+      "value": "#F2F5FB"
+    },
+    {
+      "name": "xp_text_secondary",
+      "value": "#AEB9CD"
+    },
+    {
+      "name": "xp_accent",
+      "value": "#92BDFF"
+    },
+    {
+      "name": "xp_accent_soft",
+      "value": "#223858"
+    },
+    {
+      "name": "xp_danger",
+      "value": "#FF9298"
+    },
+    {
+      "name": "xp_scrim",
+      "value": "#73050A13"
+    },
+    {
+      "name": "xp_scrim_modal",
+      "value": "#94050A13"
+    },
+    {
+      "name": "xp_separator",
+      "value": "#1CFFFFFF"
+    },
+    {
+      "name": "xp_glass_tint",
+      "value": "#BF1A202C"
+    },
+    {
+      "name": "xp_glass_edge",
+      "value": "#1CFFFFFF"
+    },
+    {
+      "name": "xp_press_glow",
+      "value": "#42CEE2FF"
+    },
+    {
+      "name": "xp_press_glow_mid",
+      "value": "#16CEE2FF"
+    },
+    {
+      "name": "xp_dialog_tint",
+      "value": "#ED161B25"
+    },
+    {
+      "name": "xp_accent_fill",
+      "value": "#305FC4"
+    },
+    {
+      "name": "xp_danger_fill",
+      "value": "#C33149"
+    }
+  ]
+}

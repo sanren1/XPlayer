@@ -1,0 +1,201 @@
+import { PlaybackHistoryLoadResult, PlaybackHistoryStore } from '../../data/PlaybackHistory';
+import { display, promptAction, UIContext } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
+import { LocalFolderRepository, PickedLocalFolder } from '../../media/LocalFolderRepository';
+import { SidebarEntry } from './FloatingSidebar';
+import { VideoTileInfo } from './FolderContent';
+import { SavedLocalFolder } from '../../data/LocalFolderModel';
+import { SavedServer, serverProtocolLabel } from '../../data/ServerModel';
+import { PlaybackHistoryRecord } from '../../data/PlaybackHistoryModel';
+import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
+import { buildChildFolderViews, defaultAscending, FolderView, sortVideos, VideoEntry } from '../../media/FolderBrowseModel';
+import { MediaItem } from '../../media/MediaItem';
+import { WebDavPlaybackLeaseRegistry } from '../../media/WebDavPlaybackLease';
+import { baseName, formatTileDuration, continueCaption, tileAudioBadge, tileBadge, tileMetaCaption } from '../../data/HomePageModel';
+import { MediaFacts } from '../../data/MediaInfoModel';
+import { BtProgressStore } from '../../data/BtProgressStore';
+import { NetworkProgressStore } from '../../data/NetworkProgressStore';
+import { BtProgressEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
+export { immersiveMenuMaterial } from '../GlassSurface';
+
+export interface HomeFolderEntries {
+  readonly view: FolderView;
+  readonly childViews: Map<string, FolderView>;
+  readonly tiles: Array<VideoTileInfo>;
+}
+
+export function homeFolderEntries(raw: FolderView, location: BrowseLocation | undefined, paths: Array<string>,
+  settings: AppPreferences, recordFor: (path: string) => PlaybackHistoryRecord | undefined,
+  facts: Map<string, MediaFacts>, mediaIdFor: (path: string) => string): HomeFolderEntries {
+  const local: boolean = location?.kind === 'local';
+  const field: 'name' | 'recent' = local && settings.sortField === 'recent' ? 'recent' : 'name';
+  const videos: Array<VideoEntry> = sortVideos(raw.videos, field, settings.sortAscending ?? defaultAscending(field),
+    (path: string): number | undefined => recordFor(path)?.lastPlayedAtMs);
+  return {
+    view: { folders: raw.folders, videos, exists: raw.exists },
+    childViews: local ? buildChildFolderViews(paths, raw.folders) : new Map<string, FolderView>(),
+    tiles: buildTiles(videos, recordFor, local ? facts : undefined, mediaIdFor)
+  };
+}
+
+// Display data for the sidebar, the narrow lists and the tiles, built from the page's state.
+export async function loadHomeHistory(context: common.UIAbilityContext, history: PlaybackHistoryStore,
+  network: NetworkProgressStore): Promise<HomeHistory> {
+  const local: Promise<PlaybackHistoryLoadResult> = history.load();
+  const remote: Promise<Array<NetworkProgressEntry>> = network.loadContinueEntries().catch((): Array<NetworkProgressEntry> => []);
+  const bt: Promise<Array<BtProgressEntry>> = new BtProgressStore(context).loadAll().catch((): Array<BtProgressEntry> => []);
+  const records: Array<PlaybackHistoryRecord> = ((await local).records ?? []).slice();
+  return { records, items: mergeContinueWatching(records, await remote, await bt) };
+}
+
+export interface HomeHistory {
+  readonly records: Array<PlaybackHistoryRecord>;
+  readonly items: Array<UnifiedContinueItem>;
+}
+
+export async function removeContinueItem(item: UnifiedContinueItem, context: common.UIAbilityContext,
+  history: PlaybackHistoryStore, network: NetworkProgressStore): Promise<void> {
+  if (item.networkKey !== undefined) await network.remove(item.networkKey);
+  else if (item.btInfoHash !== undefined && item.btFileIndex !== undefined) {
+    await new BtProgressStore(context).remove(item.btInfoHash, item.btFileIndex);
+  } else if ((await history.remove(item.id)).status !== 'saved') throw new Error('HISTORY_REMOVE_FAILED');
+}
+
+export async function clearContinueItems(items: ReadonlyArray<UnifiedContinueItem>, context: common.UIAbilityContext,
+  history: PlaybackHistoryStore, network: NetworkProgressStore): Promise<void> {
+  for (const item of items) {
+    await removeContinueItem(item, context, history, network);
+  }
+}
+
+export function continueEntries(records: ReadonlyArray<UnifiedContinueItem>, facts: ReadonlyMap<string, MediaFacts>,
+  frames: ReadonlyMap<string, string>): Array<SidebarEntry> {
+  return records.map((item: UnifiedContinueItem): SidebarEntry => {
+    const uri: string | undefined = item.localUri;
+    const badge: string = item.sourceKind === 'local' ? '' : item.sourceKind === 'webdav' ? 'WebDAV' : item.sourceKind.toUpperCase();
+    const caption = continueCaption(item.title, item.positionMs, item.durationMs);
+    return { id: item.id, title: caption.title, badge, detail: caption.detail,
+      thumbPath: uri === undefined ? undefined : frames.get(uri) ?? facts.get(uri)?.thumbPath, progress: item.progress };
+  });
+}
+
+export function folderEntries(folders: ReadonlyArray<SavedLocalFolder>, counts: ReadonlyMap<string, number>): Array<SidebarEntry> {
+  return folders.map((f: SavedLocalFolder): SidebarEntry =>
+    ({ id: f.uri, title: f.title, needsReauth: f.status === 'authorization-lost', count: counts.get(f.uri) }));
+}
+
+export function serverEntries(servers: ReadonlyArray<SavedServer>): Array<SidebarEntry> {
+  return servers.map((s: SavedServer): SidebarEntry => ({ id: s.id, title: s.name, detail: serverProtocolLabel(s) }));
+}
+
+export function rootTitle(loc: BrowseLocation | undefined, folders: ReadonlyArray<SavedLocalFolder>,
+  servers: ReadonlyArray<SavedServer>): string {
+  if (loc === undefined) return '';
+  const s: SavedServer | undefined = servers.find((x: SavedServer): boolean => x.id === loc.rootId);
+  const f: SavedLocalFolder | undefined = folders.find((x: SavedLocalFolder): boolean => x.uri === loc.rootId);
+  return loc.kind === 'server' ? (s?.name ?? '') : (f?.title ?? '');
+}
+
+/** Route entries contain only a process-local lease URI and the file's final path segment. */
+export function networkPlaylist(leaseId: string, videos: ReadonlyArray<VideoEntry>): Array<MediaItem> {
+  return videos.map((video: VideoEntry, index: number): MediaItem => {
+    const uri: string = WebDavPlaybackLeaseRegistry.itemUri(leaseId, index);
+    return { id: uri, uri, title: baseName(video.relativePath) };
+  });
+}
+
+export async function removeDeletedHistory(paths: ReadonlyArray<string>, path: string, directory: boolean,
+  uriOf: (path: string) => string, store: PlaybackHistoryStore | undefined, local: boolean): Promise<void> {
+  if (!local || store === undefined) return;
+  const affected: Array<string> = paths.filter((item: string): boolean =>
+    item === path || (directory && item.startsWith(path + '/'))).map(uriOf);
+  for (const uri of affected) await store.remove(uri);
+}
+
+export function networkSubtitlePaths(videos: ReadonlyArray<VideoEntry>): Array<ReadonlyArray<string>> {
+  return videos.map((video: VideoEntry): ReadonlyArray<string> => video.subtitlePaths ?? []);
+}
+
+/** Network listings carry a size only; nothing is probed. */
+export function sizeFacts(v: VideoEntry): MediaFacts | undefined {
+  return v.size === undefined ? undefined : { sizeBytes: v.size, hdrVivid: false };
+}
+
+/** Facts for the info dialog: probed ones for local media, the listing size for network media. */
+export function infoFacts(videos: ReadonlyArray<VideoEntry>, relativePath: string, local: boolean,
+  probed: ReadonlyMap<string, MediaFacts>, uriOf: (relativePath: string) => string): MediaFacts | undefined {
+  if (local) return probed.get(uriOf(relativePath));
+  const v: VideoEntry | undefined = videos.find((x: VideoEntry): boolean => x.relativePath === relativePath);
+  return v === undefined ? undefined : sizeFacts(v);
+}
+
+export function buildTiles(videos: ReadonlyArray<VideoEntry>,
+  recordOf: (relativePath: string) => PlaybackHistoryRecord | undefined,
+  probed: ReadonlyMap<string, MediaFacts> | undefined, uriOf: (relativePath: string) => string): Array<VideoTileInfo> {
+  return videos.map((v: VideoEntry): VideoTileInfo => {
+    const r: PlaybackHistoryRecord | undefined = recordOf(v.relativePath);
+    const f: MediaFacts | undefined = probed === undefined ? sizeFacts(v) : probed.get(uriOf(v.relativePath));
+    const badge: string = tileBadge(f, v.name);
+    const audioBadge: string = tileAudioBadge(v.name);
+    const subtitle: string = tileMetaCaption(v.name, f);
+    const totalMs: number | undefined = f?.durationMs ?? r?.durationMs ?? v.networkProgress?.durationMs;
+    const positionMs: number = r?.positionMs ?? v.networkProgress?.positionMs ?? 0;
+    const completed: boolean = r?.completed ?? v.networkProgress?.completed ?? false;
+    const tile: VideoTileInfo = {
+      relativePath: v.relativePath,
+      subtitle,
+      badge: badge !== '' ? badge : undefined,
+      audioBadge: audioBadge !== '' ? audioBadge : undefined,
+      completed,
+      lastPlayedAtMs: r?.lastPlayedAtMs ?? v.networkProgress?.updatedAt,
+      durationText: formatTileDuration(totalMs, positionMs, completed)
+    };
+    if (f !== undefined) {
+      tile.thumbPath = f.thumbPath;
+    }
+    if (completed) {
+      tile.progress = 1;
+    } else if (totalMs !== undefined && totalMs > 0 && positionMs > 0) {
+      tile.progress = Math.min(1, positionMs / totalMs);
+    }
+    return tile;
+  });
+}
+
+/** Replaces only the tile of the video whose probe result just arrived. */
+export function patchTile(tiles: Array<VideoTileInfo>, videos: ReadonlyArray<VideoEntry>, uri: string,
+  recordOf: (relativePath: string) => PlaybackHistoryRecord | undefined, probed: ReadonlyMap<string, MediaFacts>,
+  uriOf: (relativePath: string) => string): void {
+  const i: number = videos.findIndex((v: VideoEntry): boolean => uriOf(v.relativePath) === uri);
+  if (i >= 0 && i < tiles.length) tiles[i] = buildTiles([videos[i]], recordOf, probed, uriOf)[0];
+}
+
+// Window size in vp at first build, so a wide device never shows one narrow frame.
+function initialSizeVp(width: boolean): number {
+  // A first-frame guess only; onAreaChange corrects it, so a failure falls back to 0 (narrow).
+  try {
+    const d: display.Display = display.getDefaultDisplaySync();
+    return d.densityPixels > 0 ? (width ? d.width : d.height) / d.densityPixels : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+export function initialWidthVp(): number { return initialSizeVp(true); }
+
+export function initialHeightVp(): number { return initialSizeVp(false); }
+
+// Best effort: the target may be collapsed or absent (narrow).
+export function focusEntry(ui: UIContext, id: string): void {
+  try {
+    ui.getFocusController().requestFocus(id);
+  } catch (_) {
+  }
+}
+
+export async function pickLocalFolder(folders: LocalFolderRepository, context: common.UIAbilityContext): Promise<PickedLocalFolder | undefined> {
+  return folders.pickFolder(context).catch((): undefined => {
+    promptAction.showToast({ message: '无法添加此文件夹，请重试' });
+    return undefined;
+  });
+}

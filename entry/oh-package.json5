@@ -1,0 +1,12 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "XPlayer entry module: media library, dual-engine playback UI and window integration",
+  "dependencies": {
+    "@mpv-ohos/mpv-arkts": "1.0.0",
+    "libxplayer_smb.so": "file:./src/main/cpp/types/libxplayer_smb",
+    "libxplayer_torrent.so": "file:./src/main/cpp/types/libxplayer_torrent"
+  },
+  "devDependencies": {}
+}

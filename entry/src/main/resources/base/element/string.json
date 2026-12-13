@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "XPlayer 媒体库与双引擎播放"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "本地视频媒体库与 AVPlayer / MPV 播放"
+    }
+  ]
+}

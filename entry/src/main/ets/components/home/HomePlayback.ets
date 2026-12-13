@@ -1,0 +1,252 @@
+import { UIContext } from '@kit.ArkUI';
+import { MediaItem } from '../../media/MediaItem';
+import { PlayerEngineId } from '../../player/PlayerEngine';
+import { ServerBrowser, ServerOpenResult } from '../../media/ServerBrowser';
+import { WebDavPlaybackLeaseRegistry } from '../../media/WebDavPlaybackLease';
+import { LocalFolderRepository, resolvePickerPath, hasSupportedVideoSuffix } from '../../media/LocalFolderRepository';
+import { BtDownloadManager, BtDownloadTaskDetail, BtDownloadTaskView } from '../../media/BtDownloadManager';
+import { btExtra, btPlaybackTitle, compareBtFilePaths } from '../bt/BtFileOrder';
+import type { TorrentFileInfo } from 'libxplayer_torrent.so';
+import { buildFolderView, buildChildFolderViews, VideoEntry } from '../../media/FolderBrowseModel';
+import { PlaybackHistoryRecord } from '../../data/PlaybackHistoryModel';
+import { continueQueue, playlistFor, PlaylistSlice } from '../../data/HomeNavigationModel';
+import { relativeServerView, resumePositionOf, toServerAbsolute, toServerRelative } from '../../data/HomePageModel';
+import { folderKey } from '../../data/FolderTrackModel';
+import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
+import { common } from '@kit.AbilityKit';
+import { getServerProtocol, SavedServer } from '../../data/ServerModel';
+import { NetworkProgressStore, NetworkResumeLocator } from '../../data/NetworkProgressStore';
+import { btContinueMagnet, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
+import { DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
+import { networkPlaylist, networkSubtitlePaths } from './HomeEntries';
+import { BtStreamPlayback, BtStreamSession, formatBtErrorMessage, setBtPlayerPlayback, stopBtPlayerPlayback } from '../../media/BtStreamSession';
+
+export interface PlayerRouteParams {
+  media: MediaItem;
+  engineId: PlayerEngineId;
+  rememberPlaybackPosition: boolean;
+  historyEntry: boolean;
+  resumePositionMs?: number;
+  playlist?: ReadonlyArray<MediaItem>;
+  playlistIndex?: number;
+  folderKey?: string;
+}
+
+export function pushPlayer(ui: UIContext, route: PlayerRouteParams, leaseId?: string): Promise<void> {
+  return ui.getRouter().pushUrl({ url: 'pages/PlayerPage', params: route }).catch(async (): Promise<void> => {
+    if (leaseId !== undefined) await WebDavPlaybackLeaseRegistry.close(leaseId);
+    else await stopBtPlayerPlayback(route.media.uri);
+  });
+}
+
+export function pushBtPlayback(ui: UIContext, playback: BtStreamPlayback, engine: PlayerEngineId,
+  resumeMs: number = playback.resumePositionMs): Promise<void> {
+  void stopBtPlayerPlayback().catch((): void => {});
+  setBtPlayerPlayback(playback);
+  return pushPlayer(ui, {
+    media: { id: 'bt-stream', uri: playback.streamUrl, title: playback.title }, engineId: engine,
+    rememberPlaybackPosition: false, historyEntry: false,
+    resumePositionMs: resumeMs > 0 ? resumeMs : undefined
+  });
+}
+
+export function localRoute(media: MediaItem, engine: PlayerEngineId, historyEntry: boolean, remember: boolean,
+  r: PlaybackHistoryRecord | undefined, playlist?: ReadonlyArray<MediaItem>): PlayerRouteParams {
+  const route: PlayerRouteParams = { media: media, engineId: engine, rememberPlaybackPosition: remember, historyEntry: historyEntry };
+  if (r !== undefined && resumePositionOf(r.positionMs) !== undefined && !r.completed && remember) route.resumePositionMs = r.positionMs;
+  const index: number = playlist?.findIndex((item: MediaItem): boolean => item.id === media.id) ?? -1;
+  if (playlist !== undefined && index >= 0) {
+    route.media = playlist[index];
+    route.playlist = playlist;
+    route.playlistIndex = index;
+  }
+  return route;
+}
+
+export function localPlaylistRoute(slice: PlaylistSlice, engine: PlayerEngineId, remember: boolean,
+  recordFor: (id: string) => PlaybackHistoryRecord | undefined, mediaIdFor: (relativePath: string) => string,
+  displayTitles?: ReadonlyArray<string | undefined>): PlayerRouteParams {
+  const items: Array<MediaItem> = slice.items.map((v: VideoEntry, index: number): MediaItem => {
+    const uri: string = mediaIdFor(v.relativePath);
+    return { id: uri, uri: uri, title: v.name, displayTitle: displayTitles?.[index] };
+  });
+  return localRoute(items[slice.index], engine, false, remember, recordFor(items[slice.index].id), items);
+}
+
+export function btSavedPlaylist(detail: BtDownloadTaskDetail | undefined, uri: string): Array<MediaItem> {
+  if (detail === undefined) return [];
+  const videos: Array<MediaItem> = [];
+  for (const saved of detail.savedFiles) {
+    const file = detail.files.find((entry: TorrentFileInfo): boolean => entry.index === saved.fileIndex);
+    const path = file?.path ?? saved.relativePath;
+    if (file?.isVideo ?? hasSupportedVideoSuffix(path)) videos.push({ id: saved.uri, uri: saved.uri, title: path });
+  }
+  const selected = videos.find((item: MediaItem): boolean => item.uri === uri);
+  if (selected === undefined) return [];
+  const extra = btExtra(selected.title);
+  return videos.filter((item: MediaItem): boolean => btExtra(item.title) === extra)
+    .sort((a: MediaItem, b: MediaItem): number => compareBtFilePaths(a.title, b.title))
+    .map((item: MediaItem): MediaItem => ({
+      id: item.id, uri: item.uri, title: item.title.split(/[\\/]/).pop() ?? item.title, displayTitle: btPlaybackTitle(item.title)
+    }));
+}
+
+export async function localContinueRoute(context: common.UIAbilityContext, folders: LocalFolderRepository,
+  settings: AppPreferences, media: MediaItem, record: PlaybackHistoryRecord | undefined,
+  cachedBase: string, cachedPaths: Array<string>): Promise<PlayerRouteParams> {
+  const manager = BtDownloadManager.get(context);
+  const task = manager.list().find((row: BtDownloadTaskView): boolean => row.savedLocalPaths.includes(media.uri));
+  const detail = task === undefined ? undefined : manager.detail(task.taskId);
+  if (detail !== undefined) {
+    return localRoute(media, settings.defaultEngine, true, settings.rememberPlaybackPosition, record,
+      btSavedPlaylist(detail, media.uri));
+  }
+  const path = resolvePickerPath(media.uri);
+  for (const folder of settings.localFolders ?? []) {
+    const base = resolvePickerPath(folder.uri)?.replace(/\/+$/, '');
+    if (base === undefined || path === undefined || !path.startsWith(base + '/')) continue;
+    const paths = base === cachedBase ? cachedPaths : (await folders.listVideoPaths(folder)).relativePaths;
+    const relative = path.slice(base.length);
+    const directory = relative.slice(0, relative.lastIndexOf('/'));
+    const view = buildFolderView(paths, directory);
+    const index = view.videos.findIndex((v: VideoEntry): boolean => v.relativePath === relative);
+    if (index < 0) break;
+    const parent = directory.slice(0, directory.lastIndexOf('/'));
+    const parentView = buildFolderView(paths, parent);
+    const queue = (directory === '' ? undefined : continueQueue({ kind: 'local', rootId: folder.uri, path: parent },
+      parentView, relative, buildChildFolderViews(paths, parentView.folders))) ??
+      continueQueue({ kind: 'local', rootId: folder.uri, path: directory }, view, relative);
+    const route = localPlaylistRoute(queue ?? playlistFor(view.videos, index), settings.defaultEngine,
+      settings.rememberPlaybackPosition, (): PlaybackHistoryRecord | undefined => record,
+      (p: string): string => p === relative ? media.uri : folders.uriFor(base, p), queue?.titles);
+    route.historyEntry = true;
+    route.folderKey = folderKey('local', folder.uri, directory);
+    return route;
+  }
+  return localRoute(media, settings.defaultEngine, true, settings.rememberPlaybackPosition, record);
+}
+
+function tryLease(browser: ServerBrowser, paths: ReadonlyArray<string>, subtitles: ReadonlyArray<ReadonlyArray<string>>): string | undefined {
+  try {
+    return browser.leaseForPaths(paths, subtitles);
+  } catch (_) {
+    return undefined; // NETWORK_SESSION_CLOSED: an earlier lease took the session
+  }
+}
+
+// Undefined means no lease: failed, or superseded while reconnecting (isCurrent() false).
+export async function leaseNetwork(browser: ServerBrowser, serverPrefix: string, dirPath: string, paths: ReadonlyArray<string>,
+  subtitles: ReadonlyArray<ReadonlyArray<string>>, isCurrent: () => boolean): Promise<string | undefined> {
+  if (!isCurrent()) return undefined;
+  const leaseId: string | undefined = tryLease(browser, paths, subtitles);
+  if (leaseId !== undefined) return leaseId;
+  const connected: boolean = await browser.ensureSession(toServerAbsolute(serverPrefix, dirPath))
+    .then((result): boolean => result === 'ok', (): boolean => false);
+  return connected && isCurrent() ? tryLease(browser, paths, subtitles) : undefined;
+}
+
+export function networkRoute(items: ReadonlyArray<MediaItem>, index: number, engine: PlayerEngineId): PlayerRouteParams {
+  return { media: items[index], engineId: engine, rememberPlaybackPosition: false, historyEntry: false, playlist: items, playlistIndex: index };
+}
+
+/** Shared by directory cards and the poster detail page. */
+export async function pushNetworkPlaylist(ui: UIContext, browser: ServerBrowser, prefix: string, location: BrowseLocation,
+  slice: PlaylistSlice, engine: PlayerEngineId, isCurrent: () => boolean, onBeforePush: () => void, resumeMs?: number,
+  displayTitles?: ReadonlyArray<string | undefined>): Promise<void> {
+  const paths: Array<string> = slice.items.map((video: VideoEntry): string => toServerAbsolute(prefix, video.relativePath));
+  const leaseId: string | undefined = browser.ownsServer(location.rootId) ?
+    await leaseNetwork(browser, prefix, location.path, paths, networkSubtitlePaths(slice.items), isCurrent) : undefined;
+  if (!isCurrent()) {
+    if (leaseId !== undefined) void WebDavPlaybackLeaseRegistry.close(leaseId);
+    return;
+  }
+  if (leaseId === undefined) {
+    ui.getPromptAction().showToast({ message: '连接服务器失败，请重试' });
+    return;
+  }
+  const items: ReadonlyArray<MediaItem> = networkPlaylist(leaseId, slice.items);
+  const route: PlayerRouteParams = networkRoute(displayTitles === undefined ? items : items.map((item: MediaItem, index: number): MediaItem => ({
+    id: item.id, uri: item.uri, title: item.title, durationMs: item.durationMs, displayTitle: displayTitles[index]
+  })), slice.index, engine);
+  route.folderKey = folderKey(location.kind, location.rootId, location.path);
+  if (resumeMs !== undefined) route.resumePositionMs = resumeMs;
+  onBeforePush();
+  await pushPlayer(ui, route, leaseId);
+}
+
+export async function openRemoteContinue(ui: UIContext, context: common.UIAbilityContext, item: UnifiedContinueItem,
+  settings: AppPreferences, networkStore: NetworkProgressStore, isCurrent: () => boolean, onBeforePush: () => void,
+  onRemove: () => void, onRetry: () => void): Promise<void> {
+  if (item.sourceKind === 'bt') {
+    const magnet: string | undefined = btContinueMagnet(item.btInfoHash ?? '');
+    if (magnet === undefined || item.btFileIndex === undefined) return;
+    const session: BtStreamSession = new BtStreamSession(context, (settings.btStreamCacheLimitMb ?? 2048) * 1024 * 1024);
+    try {
+      await session.prepare({ magnet }, settings.btTrackerListUrl ?? DEFAULT_TRACKER_LIST_URL);
+      if (!isCurrent()) { await session.stop(); return; }
+      const playback: BtStreamPlayback = await session.start(item.btFileIndex, settings.rememberPlaybackPosition, settings.btPrebufferMb ?? 2);
+      if (!isCurrent()) { await playback.stop(); return; }
+      onBeforePush();
+      await pushBtPlayback(ui, playback, settings.defaultEngine, item.positionMs);
+    } catch (error) {
+      await session.stop();
+      if (isCurrent()) showContinueFailure(ui, formatBtErrorMessage(error as Error), onRetry, onRemove);
+    }
+    return;
+  }
+
+  const server: SavedServer | undefined = settings.servers?.find((entry: SavedServer): boolean => entry.id === item.serverId);
+  if (server === undefined) {
+    ui.showAlertDialog({ message: '原服务器已移除', primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '移除播放记录', action: onRemove } });
+    return;
+  }
+  if (item.networkKey === undefined) return;
+  const browser: ServerBrowser = new ServerBrowser();
+  browser.subtitleLanguagePriority = settings.subtitleLanguagePriority;
+  let failure: string = '';
+  try {
+    const locator: NetworkResumeLocator | undefined = await networkStore.readLocator(item.networkKey);
+    const path: string | undefined = locator === undefined ? undefined : toServerRelative(server.path, locator.path);
+    if (!isCurrent()) return;
+    if (locator === undefined || locator.serverId !== server.id || locator.sourceKind !== getServerProtocol(server) ||
+      path === undefined || path === '/') {
+      failure = '原播放路径已失效，请在服务器目录中重新打开视频。';
+      return;
+    }
+    const directory: string = path.slice(0, path.lastIndexOf('/')) || '/';
+    const absolute: string = toServerAbsolute(server.path, directory);
+    const result: ServerOpenResult = await browser.open(server, absolute);
+    if (result !== 'ok') {
+      failure = result === 'needs-password' ? '无法验证身份，请在网络页编辑服务器并更新账号和密码。' :
+        result === 'not-webdav' ? '当前地址未提供 WebDAV 服务，请在网络页检查服务器路径。' :
+          '无法连接原目录，请检查网络和服务器地址。';
+      return;
+    }
+    if (!isCurrent()) return;
+    const view = relativeServerView(server.path, await browser.list(absolute));
+    if (!isCurrent()) return;
+    const index: number = view.videos.findIndex((video: VideoEntry): boolean => video.relativePath === path);
+    if (index < 0) {
+      failure = '原目录中未找到视频，请检查文件是否已移动或重命名。';
+      return;
+    }
+    const location: BrowseLocation = { kind: 'server', rootId: server.id, path: directory };
+    const queue = continueQueue(location, view, path);
+    await pushNetworkPlaylist(ui, browser, server.path, location, queue ?? playlistFor(view.videos, index), settings.defaultEngine,
+      isCurrent, onBeforePush, item.positionMs, queue?.titles);
+  } catch (_) {
+    failure = '无法读取原视频，请检查连接和目录访问权限。';
+  } finally {
+    await browser.close();
+    if (failure !== '' && isCurrent()) showContinueFailure(ui, failure, onRetry, onRemove);
+  }
+}
+
+function showContinueFailure(ui: UIContext, message: string, onRetry: () => void, onRemove: () => void): void {
+  ui.showAlertDialog({ title: '无法继续观看', message, buttons: [
+    { value: '取消', action: (): void => {} },
+    { value: '移除播放记录', action: onRemove },
+    { value: '重试', action: onRetry }
+  ] });
+}

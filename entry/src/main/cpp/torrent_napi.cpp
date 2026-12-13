@@ -1,0 +1,1160 @@
+#include <napi/native_api.h>
+
+#include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/announce_entry.hpp>
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/error_code.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/posix_disk_io.hpp>
+#include <libtorrent/session.hpp>
+#include <libtorrent/torrent_info.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
+#include <unordered_map>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <network/netmanager/net_connection.h>
+
+// Only this shared library links with --wrap=socket. Resource HTTP and the
+// local player proxy remain on their own NetworkKit sockets.
+static std::atomic<bool> allowSystemProxy{false};
+
+static int DirectNetwork()
+{
+    using namespace std::chrono;
+    static std::mutex mutex;
+    static steady_clock::time_point expires;
+    static int cached = -1;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = steady_clock::now();
+    if (now < expires) return cached;
+    cached = -1;
+    expires = now + seconds(2);
+    NetConn_NetHandleList nets{};
+    if (OH_NetConn_GetAllNets(&nets) != 0) return -1;
+    NetConn_NetHandle primary{};
+    const bool hasDefault = OH_NetConn_GetDefaultNet(&primary) == 0;
+    int best = -1;
+    for (int i = 0; i < nets.netHandleListSize; ++i) {
+        auto& net = nets.netHandles[i];
+        NetConn_NetCapabilities caps{};
+        if (OH_NetConn_GetNetCapabilities(&net, &caps) != 0) continue;
+        const auto has = [&](NetConn_NetCap cap) {
+            const auto end = caps.netCaps + caps.netCapsSize;
+            return std::find(caps.netCaps, end, cap) != end;
+        };
+        const auto bearer = [&](NetConn_NetBearerType type) {
+            const auto end = caps.bearerTypes + caps.bearerTypesSize;
+            return std::find(caps.bearerTypes, end, type) != end;
+        };
+        if (!has(NETCONN_NET_CAPABILITY_INTERNET) || !has(NETCONN_NET_CAPABILITY_NOT_VPN) ||
+            bearer(NETCONN_BEARER_VPN) || net.netId <= 0) continue;
+        const int rank = hasDefault && net.netId == primary.netId ? 4 :
+            (has(NETCONN_NET_CAPABILITY_VALIDATED) ? 2 : 0) + (bearer(NETCONN_BEARER_CELLULAR) ? 0 : 1);
+        if (rank > best) {
+            best = rank;
+            cached = net.netId;
+        }
+    }
+    return cached;
+}
+
+extern "C" int __real_socket(int, int, int);
+extern "C" int __wrap_socket(int domain, int type, int protocol)
+{
+    const int fd = __real_socket(domain, type, protocol);
+    if (fd < 0 || allowSystemProxy.load() || (domain != AF_INET && domain != AF_INET6)) return fd;
+    NetConn_NetHandle net{};
+    net.netId = DirectNetwork();
+    if (net.netId > 0 && OH_NetConn_BindSocket(fd, &net) == 0) return fd;
+    close(fd);
+    errno = ENETUNREACH;
+    return -1;
+}
+
+namespace {
+namespace lt = libtorrent;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+constexpr int UploadBudget = 512 * 1024;
+
+struct Task {
+    std::string infoHash;
+    std::string directory;
+    lt::torrent_handle handle;
+    std::unique_ptr<lt::session> isolatedSession;
+    std::atomic<bool> cancelled{false};
+    std::shared_mutex workers;
+};
+
+class Engine {
+public:
+    ~Engine() { Shutdown(); }
+
+    void Start(std::string cacheDir, int port)
+    {
+        if (session_) {
+            return;
+        }
+        cacheDir_ = std::move(cacheDir);
+        session_ = OpenSession(port, false);
+        stopping_ = false;
+        alerts_ = std::thread([this] {
+            std::vector<lt::alert*> batch;
+            while (!stopping_) {
+                session_->wait_for_alert(150ms);
+                session_->pop_alerts(&batch);
+                if (std::any_of(batch.begin(), batch.end(), [](const lt::alert* item) {
+                    return lt::alert_cast<lt::metadata_received_alert>(item) ||
+                        lt::alert_cast<lt::piece_finished_alert>(item);
+                })) {
+                    Wake();
+                }
+            }
+        });
+    }
+
+    std::string Add(lt::add_torrent_params params, const std::string& root)
+    {
+        const bool stream = root == cacheDir_ + "/bt-stream";
+        const auto downloadPrefix = cacheDir_ + "/bt-download/";
+        const bool download = root.rfind(downloadPrefix, 0) == 0 &&
+            root.size() == downloadPrefix.size() + 36 &&
+            root.find_first_not_of("0123456789abcdef-", downloadPrefix.size()) == std::string::npos;
+        if (!session_ || (!stream && !download)) {
+            throw "BT_INVALID_CACHE";
+        }
+        const auto hash = params.ti ? params.ti->info_hashes() : params.info_hashes;
+        const std::string infoHash = lt::aux::to_hex(hash.has_v1() ? hash.v1.to_string() : hash.v2.to_string());
+        const std::string id = stream ? infoHash : root.substr(downloadPrefix.size());
+        if (tasks_.count(id)) {
+            throw "BT_SOURCE_ACTIVE";
+        }
+        auto task = std::make_shared<Task>();
+        task->infoHash = infoHash;
+        task->directory = stream ? root + "/" + id : root;
+        params.save_path = task->directory;
+        params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
+        params.flags |= lt::torrent_flags::default_dont_download | lt::torrent_flags::duplicate_is_error |
+            lt::torrent_flags::override_trackers | lt::torrent_flags::override_web_seeds;
+        lt::error_code error;
+        task->handle = session_->add_torrent(params, error);
+        if (error == lt::errors::duplicate_torrent) {
+            // Libtorrent deduplicates a swarm within a session. Independent file selections
+            // and storage paths need independent handles when the swarm is already present.
+            task->isolatedSession = OpenSession(0, true);
+            params.flags |= lt::torrent_flags::paused;
+            task->handle = task->isolatedSession->add_torrent(std::move(params), error);
+        }
+        if (error) {
+            throw "BT_ADD_FAILED";
+        }
+        tasks_.emplace(id, task);
+        if (task->isolatedSession) {
+            UpdateUploadBudget(true);
+            task->handle.resume();
+        }
+        if (tasks_.size() == 1) {
+            SetDiscovery(true);
+        }
+        return id;
+    }
+
+    std::shared_ptr<Task> Find(const std::string& id) const
+    {
+        const auto item = tasks_.find(id);
+        return item == tasks_.end() ? nullptr : item->second;
+    }
+
+    void UpdateSettings(int upload, int download, bool dht, bool lsd, bool proxy)
+    {
+        uploadLimitBytes_ = upload;
+        downloadLimitBytes_ = download;
+        enableDht_ = dht;
+        enableLsd_ = lsd;
+        UpdateRoute(proxy);
+        if (session_) {
+            UpdateUploadBudget(false);
+            SetDiscovery(!tasks_.empty());
+        }
+    }
+
+    void UpdateRoute(bool allow)
+    {
+        std::string host;
+        int port = 0;
+        if (allow) {
+            auto proxy = std::make_unique<NetConn_HttpProxy>();
+            if (OH_NetConn_GetDefaultHttpProxy(proxy.get()) == 0 && proxy->host[0] && proxy->port) {
+                host = proxy->host;
+                port = proxy->port;
+            }
+        }
+        const bool changed = allowSystemProxy.exchange(allow) != allow;
+        if (!changed && host == proxyHost_ && port == proxyPort_) return;
+        proxyHost_ = std::move(host);
+        proxyPort_ = port;
+        if (!session_) return;
+        RefreshRoute(*session_);
+        for (const auto& item : tasks_) {
+            auto& task = *item.second;
+            if (task.isolatedSession) RefreshRoute(*task.isolatedSession);
+            task.handle.clear_peers();
+            task.handle.force_reannounce();
+        }
+    }
+
+    void Remove(const std::string& id, bool deleteFiles)
+    {
+        auto task = Find(id);
+        if (task) {
+            task->cancelled = true;
+            Wake();
+            const std::unique_lock lock(task->workers);
+            const bool isolated = static_cast<bool>(task->isolatedSession);
+            auto& session = task->isolatedSession ? *task->isolatedSession : *session_;
+            session.remove_torrent(task->handle, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
+            task->isolatedSession.reset();
+            tasks_.erase(id);
+            if (isolated) {
+                UpdateUploadBudget(false);
+            }
+            if (tasks_.empty()) {
+                SetDiscovery(false);
+            }
+        }
+    }
+
+    void Shutdown()
+    {
+        if (!session_) {
+            return;
+        }
+        for (auto& item : tasks_) {
+            item.second->cancelled = true;
+        }
+        Wake();
+        for (auto& item : tasks_) {
+            const std::unique_lock lock(item.second->workers);
+            item.second->isolatedSession.reset();
+        }
+        tasks_.clear();
+        stopping_ = true;
+        if (alerts_.joinable()) {
+            alerts_.join();
+        }
+        session_.reset();
+    }
+
+    void Wait(const Task& task, Clock::time_point deadline, const std::function<bool()>& ready)
+    {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(signalMutex_);
+            const auto version = signalVersion_;
+            lock.unlock();
+            CheckActive(task);
+            if (ready()) {
+                CheckActive(task);
+                return;
+            }
+            if (Clock::now() >= deadline) {
+                throw "BT_TIMEOUT";
+            }
+            lock.lock();
+            signal_.wait_until(lock, std::min(deadline, Clock::now() + 150ms), [&] {
+                return task.cancelled || version != signalVersion_;
+            });
+        }
+    }
+
+    static void CheckActive(const Task& task)
+    {
+        if (task.cancelled) {
+            throw "BT_CANCELLED";
+        }
+    }
+
+private:
+    void ConfigureProxy(lt::settings_pack& settings) const
+    {
+        const bool active = !proxyHost_.empty();
+        settings.set_int(lt::settings_pack::proxy_type, active ? lt::settings_pack::http : lt::settings_pack::none);
+        settings.set_str(lt::settings_pack::proxy_hostname, proxyHost_);
+        settings.set_int(lt::settings_pack::proxy_port, proxyPort_);
+        settings.set_bool(lt::settings_pack::proxy_peer_connections, active);
+        settings.set_bool(lt::settings_pack::proxy_tracker_connections, active);
+        settings.set_bool(lt::settings_pack::proxy_hostnames, active);
+    }
+
+    void RefreshRoute(lt::session& session) const
+    {
+        // Recreate the UDP listeners as well: uTP and DHT reuse their existing sockets.
+        const auto interfaces = session.get_settings().get_str(lt::settings_pack::listen_interfaces);
+        lt::settings_pack reset;
+        reset.set_str(lt::settings_pack::listen_interfaces, "");
+        session.apply_settings(reset);
+        lt::settings_pack next;
+        ConfigureProxy(next);
+        next.set_str(lt::settings_pack::listen_interfaces, interfaces);
+        session.apply_settings(next);
+    }
+
+    std::unique_ptr<lt::session> OpenSession(int port, bool isolated) const
+    {
+        lt::settings_pack settings;
+        settings.set_str(lt::settings_pack::listen_interfaces,
+            "0.0.0.0:" + std::to_string(port) + ",[::]:" + std::to_string(port));
+        settings.set_bool(lt::settings_pack::enable_dht, isolated && enableDht_);
+        settings.set_bool(lt::settings_pack::enable_lsd, isolated && enableLsd_);
+        settings.set_bool(lt::settings_pack::enable_incoming_tcp, true);
+        settings.set_bool(lt::settings_pack::enable_outgoing_tcp, true);
+        settings.set_bool(lt::settings_pack::enable_incoming_utp, true);
+        settings.set_bool(lt::settings_pack::enable_outgoing_utp, true);
+        settings.set_bool(lt::settings_pack::enable_upnp, true);
+        settings.set_bool(lt::settings_pack::enable_natpmp, true);
+        settings.set_bool(lt::settings_pack::ssrf_mitigation, false);
+        settings.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+        settings.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+        settings.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
+        settings.set_bool(lt::settings_pack::use_dht_as_fallback, false);
+        settings.set_bool(lt::settings_pack::strict_end_game_mode, false);
+        settings.set_bool(lt::settings_pack::rate_limit_ip_overhead, false);
+        settings.set_bool(lt::settings_pack::listen_system_port_fallback, true);
+        settings.set_bool(lt::settings_pack::validate_https_trackers, false);
+        settings.set_bool(lt::settings_pack::prefer_rc4, true);
+        settings.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
+        settings.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_enabled);
+        settings.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
+        settings.set_int(lt::settings_pack::mixed_mode_algorithm, lt::settings_pack::prefer_tcp);
+        settings.set_int(lt::settings_pack::peer_turnover, 4);
+        settings.set_int(lt::settings_pack::peer_turnover_cutoff, 90);
+        settings.set_int(lt::settings_pack::min_reconnect_time, 10);
+        settings.set_int(lt::settings_pack::connections_limit, 500);
+        settings.set_int(lt::settings_pack::connection_speed, 120);
+        settings.set_int(lt::settings_pack::torrent_connect_boost, 100);
+        settings.set_int(lt::settings_pack::peer_connect_timeout, 7);
+        settings.set_int(lt::settings_pack::request_timeout, 10);
+        settings.set_int(lt::settings_pack::max_failcount, 2);
+        settings.set_int(lt::settings_pack::max_peerlist_size, 4000);
+        settings.set_int(lt::settings_pack::max_out_request_queue, 1500);
+        settings.set_int(lt::settings_pack::max_allowed_in_request_queue, 1000);
+        settings.set_int(lt::settings_pack::aio_threads, 4);
+        settings.set_int(lt::settings_pack::send_buffer_watermark, 2 * 1024 * 1024);
+        settings.set_int(lt::settings_pack::send_buffer_low_watermark, 512 * 1024);
+        settings.set_int(lt::settings_pack::send_buffer_watermark_factor, 150);
+        settings.set_int(lt::settings_pack::num_want, 200);
+        settings.set_int(lt::settings_pack::tracker_completion_timeout, 15);
+        settings.set_int(lt::settings_pack::tracker_receive_timeout, 10);
+        settings.set_int(lt::settings_pack::stop_tracker_timeout, 2);
+        settings.set_int(lt::settings_pack::max_http_recv_buffer_size, 4 * 1024 * 1024);
+        settings.set_str(lt::settings_pack::dht_bootstrap_nodes,
+            "dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881");
+        settings.set_int(lt::settings_pack::upload_rate_limit, uploadLimitBytes_);
+        settings.set_int(lt::settings_pack::download_rate_limit, downloadLimitBytes_);
+        ConfigureProxy(settings);
+        // The primary alert thread wakes workers immediately; isolated sessions use Wait's timed polling.
+        if (!isolated) {
+            settings.set_int(lt::settings_pack::alert_mask,
+                static_cast<int>(lt::alert_category::status | lt::alert_category::piece_progress));
+        }
+        lt::session_params params(std::move(settings));
+        params.disk_io_constructor = lt::posix_disk_io_constructor;
+        return std::make_unique<lt::session>(std::move(params));
+    }
+
+    void UpdateUploadBudget(bool waitForSettings)
+    {
+        // Paused torrents keep their session to preserve partial data. Counting those sessions
+        // keeps the limit independent of pause/resume and leaves room for them to resume.
+        const int isolated = std::count_if(tasks_.begin(), tasks_.end(), [](const auto& item) {
+            return static_cast<bool>(item.second->isolatedSession);
+        });
+        lt::settings_pack settings;
+        settings.set_int(lt::settings_pack::upload_rate_limit,
+            uploadLimitBytes_ == 0 ? 0 : std::max(1, uploadLimitBytes_ / (1 + isolated)));
+        settings.set_int(lt::settings_pack::download_rate_limit,
+            downloadLimitBytes_ == 0 ? 0 : std::max(1, downloadLimitBytes_ / (1 + isolated)));
+        const auto apply = [&](lt::session& session) {
+            session.apply_settings(settings);
+            if (waitForSettings) {
+                // Fence the async settings command before resuming the newly added handle.
+                (void)session.get_settings();
+            }
+        };
+        apply(*session_);
+        for (const auto& item : tasks_) {
+            if (item.second->isolatedSession) {
+                apply(*item.second->isolatedSession);
+            }
+        }
+    }
+
+    void SetDiscovery(bool enabled)
+    {
+        lt::settings_pack settings;
+        settings.set_bool(lt::settings_pack::enable_dht, enabled && enableDht_);
+        settings.set_bool(lt::settings_pack::enable_lsd, enabled && enableLsd_);
+        session_->apply_settings(settings);
+        if (enabled && enableDht_) {
+            session_->add_dht_node({"router.bitcomet.com", 6881});
+            session_->add_dht_node({"dht.aelitis.com", 6881});
+            session_->add_dht_node({"router.silotis.us", 6881});
+        }
+        for (const auto& item : tasks_) {
+            if (item.second->isolatedSession) {
+                item.second->isolatedSession->apply_settings(settings);
+            }
+        }
+    }
+
+    void Wake()
+    {
+        {
+            std::lock_guard<std::mutex> lock(signalMutex_);
+            ++signalVersion_;
+        }
+        signal_.notify_all();
+    }
+
+    std::string cacheDir_;
+    std::string proxyHost_;
+    int proxyPort_ = 0;
+    int uploadLimitBytes_ = UploadBudget;
+    int downloadLimitBytes_ = 0;
+    bool enableDht_ = true;
+    bool enableLsd_ = true;
+    std::unique_ptr<lt::session> session_;
+    // Only the JS thread accesses the task map. Workers own a shared task and its weak libtorrent handle.
+    std::unordered_map<std::string, std::shared_ptr<Task>> tasks_;
+    std::atomic<bool> stopping_{false};
+    std::thread alerts_;
+    std::mutex signalMutex_;
+    std::condition_variable signal_;
+    uint64_t signalVersion_ = 0;
+};
+
+Engine engine;
+
+void Check(napi_status status)
+{
+    if (status != napi_ok) {
+        throw "BT_INVALID_ARGUMENT";
+    }
+}
+
+struct Args {
+    napi_env env;
+    napi_value values[5]{};
+
+    Args(napi_env environment, napi_callback_info info) : env(environment)
+    {
+        size_t count = std::size(values);
+        Check(napi_get_cb_info(env, info, &count, values, nullptr, nullptr));
+    }
+
+    napi_value Property(napi_value object, const char* name) const
+    {
+        napi_value value;
+        Check(napi_get_named_property(env, object, name, &value));
+        return value;
+    }
+
+    bool Present(napi_value value) const
+    {
+        if (!value) {
+            return false;
+        }
+        napi_valuetype type;
+        Check(napi_typeof(env, value, &type));
+        return type != napi_undefined;
+    }
+
+    std::string String(napi_value value) const
+    {
+        size_t length;
+        Check(napi_get_value_string_utf8(env, value, nullptr, 0, &length));
+        std::string result(length + 1, '\0');
+        Check(napi_get_value_string_utf8(env, value, result.data(), result.size(), &length));
+        result.resize(length);
+        if (result.find('\0') != std::string::npos) {
+            throw "BT_INVALID_ARGUMENT";
+        }
+        return result;
+    }
+
+    int64_t Integer(napi_value value, int64_t max) const
+    {
+        double number;
+        Check(napi_get_value_double(env, value, &number));
+        if (!std::isfinite(number) || number < 0 || number > max || std::trunc(number) != number) {
+            throw "BT_INVALID_ARGUMENT";
+        }
+        return static_cast<int64_t>(number);
+    }
+
+    bool Boolean(napi_value value) const
+    {
+        bool result;
+        Check(napi_get_value_bool(env, value, &result));
+        return result;
+    }
+
+    std::shared_ptr<Task> RequireTask() const
+    {
+        auto task = engine.Find(String(values[0]));
+        if (!task) {
+            throw "BT_TASK_MISSING";
+        }
+        return task;
+    }
+};
+
+struct Value {
+    napi_env env;
+
+    napi_value Object() const
+    {
+        napi_value result;
+        Check(napi_create_object(env, &result));
+        return result;
+    }
+
+    napi_value Text(const std::string& text) const
+    {
+        napi_value result;
+        Check(napi_create_string_utf8(env, text.data(), text.size(), &result));
+        return result;
+    }
+
+    napi_value Number(double number) const
+    {
+        napi_value result;
+        Check(napi_create_double(env, number, &result));
+        return result;
+    }
+
+    napi_value Boolean(bool flag) const
+    {
+        napi_value result;
+        Check(napi_get_boolean(env, flag, &result));
+        return result;
+    }
+
+    void Set(napi_value object, const char* key, napi_value value) const
+    {
+        Check(napi_set_named_property(env, object, key, value));
+    }
+
+    napi_value Error(const char* code) const
+    {
+        napi_value result;
+        Check(napi_create_error(env, nullptr, Text(code), &result));
+        return result;
+    }
+};
+
+struct Work {
+    napi_async_work work = nullptr;
+    napi_deferred promise = nullptr;
+    std::shared_ptr<Task> task;
+    const char* error = nullptr;
+    std::function<void()> execute;
+    std::function<napi_value(Value)> result;
+};
+
+napi_value Queue(napi_env env, std::unique_ptr<Work> job, const char* resource)
+{
+    napi_value result = nullptr;
+    Check(napi_create_promise(env, &job->promise, &result));
+    napi_status status = napi_create_async_work(env, nullptr, Value{env}.Text(resource),
+        [](napi_env, void* data) {
+            auto& work = *static_cast<Work*>(data);
+            try {
+                const std::shared_lock lock(work.task->workers);
+                Engine::CheckActive(*work.task);
+                work.execute();
+            } catch (const char* error) {
+                work.error = error;
+            } catch (...) {
+                work.error = "BT_NATIVE_ERROR";
+            }
+        },
+        [](napi_env env, napi_status status, void* data) {
+            std::unique_ptr<Work> work(static_cast<Work*>(data));
+            if (env != nullptr) {
+                napi_delete_async_work(env, work->work);
+                const Value value{env};
+                const char* failure;
+                try {
+                    Engine::CheckActive(*work->task);
+                    if (status != napi_ok || work->error) {
+                        throw work->error ? work->error : "BT_CANCELLED";
+                    }
+                    napi_resolve_deferred(env, work->promise, work->result(value));
+                    return;
+                } catch (const char* error) {
+                    failure = error;
+                } catch (...) {
+                    failure = "BT_NATIVE_ERROR";
+                }
+                napi_value rejection = nullptr;
+                try {
+                    rejection = value.Error(failure);
+                } catch (...) {
+                    napi_get_and_clear_last_exception(env, &rejection);
+                }
+                if (rejection) {
+                    napi_reject_deferred(env, work->promise, rejection);
+                }
+            }
+        }, job.get(), &job->work);
+    if (status == napi_ok) {
+        status = napi_queue_async_work(env, job->work);
+    }
+    if (status != napi_ok) {
+        if (job->work) {
+            napi_delete_async_work(env, job->work);
+        }
+        napi_reject_deferred(env, job->promise, Value{env}.Error("BT_QUEUE_FAILED"));
+    } else {
+        job.release();
+    }
+    return result;
+}
+
+std::string CheckedPath(const lt::file_storage& files, lt::file_index_t file)
+{
+    if (file < lt::file_index_t{0} || file >= files.end_file() || files.pad_file_at(file) ||
+        (files.file_flags(file) & lt::file_storage::flag_symlink)) {
+        throw "BT_INVALID_FILE";
+    }
+    auto path = files.file_path(file);
+    size_t start = 0;
+    for (;;) {
+        const auto end = path.find('/', start);
+        const auto component = path.substr(start, end - start);
+        if (component.empty() || component == "." || component == ".." ||
+            std::any_of(component.begin(), component.end(), [](unsigned char c) {
+                return c < 32 || c == 127 || c == '\\';
+            })) {
+            throw "BT_INVALID_FILE";
+        }
+        if (end == std::string::npos) {
+            return path;
+        }
+        start = end + 1;
+    }
+}
+
+bool IsVideo(std::string path)
+{
+    const auto dot = path.rfind('.');
+    if (dot == std::string::npos) {
+        return false;
+    }
+    path = path.substr(dot);
+    std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return std::tolower(c); });
+    return path == ".mkv" || path == ".mp4" || path == ".m4v" || path == ".avi" || path == ".mov" ||
+        path == ".webm" || path == ".ts" || path == ".m2ts" || path == ".wmv" || path == ".flv";
+}
+
+napi_value MetadataValue(Value value, const std::string& id, const lt::torrent_info& info)
+{
+    const auto& files = info.files();
+    const auto result = value.Object();
+    value.Set(result, "infoHash", value.Text(id));
+    value.Set(result, "name", value.Text(info.name()));
+    value.Set(result, "totalSize", value.Number(info.total_size()));
+    napi_value list;
+    Check(napi_create_array(value.env, &list));
+    uint32_t index = 0;
+    for (auto file : files.file_range()) {
+        if (files.pad_file_at(file) || (files.file_flags(file) & lt::file_storage::flag_symlink)) {
+            continue;
+        }
+        const auto path = CheckedPath(files, file);
+        auto entry = value.Object();
+        value.Set(entry, "index", value.Number(static_cast<int>(file)));
+        value.Set(entry, "path", value.Text(path));
+        value.Set(entry, "size", value.Number(files.file_size(file)));
+        value.Set(entry, "isVideo", value.Boolean(IsVideo(path)));
+        Check(napi_set_element(value.env, list, index++, entry));
+    }
+    value.Set(result, "files", list);
+    return result;
+}
+
+struct Range {
+    lt::file_index_t file;
+    int64_t offset;
+    int length;
+};
+
+Range ReadRange(const Args& args)
+{
+    return {lt::file_index_t{static_cast<int>(args.Integer(args.values[1], INT32_MAX))},
+        args.Integer(args.values[2], 9007199254740991LL),
+        static_cast<int>(args.Integer(args.values[3], INT32_MAX))};
+}
+
+lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, Range range,
+    lt::piece_index_t& last)
+{
+    CheckedPath(info.files(), range.file);
+    const auto size = info.files().file_size(range.file);
+    if (range.offset >= size || range.length <= 0 || range.length > size - range.offset) {
+        throw "BT_INVALID_RANGE";
+    }
+    const auto first = info.map_file(range.file, range.offset, 1).piece;
+    last = info.map_file(range.file, range.offset + range.length - 1, 1).piece;
+    const auto ahead = std::min<int64_t>(size - 1, range.offset + range.length - 1 + 16 * 1024 * 1024);
+    const auto end = info.map_file(range.file, ahead, 1).piece;
+    for (auto piece = first; piece <= end; ++piece) {
+        if (piece <= last) {
+            task.handle.piece_priority(piece, lt::top_priority);
+            task.handle.set_piece_deadline(piece, 0);
+        } else {
+            task.handle.set_piece_deadline(piece, 50 * static_cast<int>(piece - last));
+        }
+    }
+    return first;
+}
+
+struct Fd {
+    int value;
+    ~Fd() { if (value >= 0) { close(value); } }
+};
+
+void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::vector<char>& bytes)
+{
+    Engine::CheckActive(task);
+    const auto info = task.handle.torrent_file();
+    if (!info) {
+        throw "BT_METADATA_MISSING";
+    }
+    lt::piece_index_t last;
+    const auto first = SetDeadlines(task, *info, range, last);
+    engine.Wait(task, deadline, [&] {
+        for (auto piece = first; piece <= last; ++piece) {
+            if (!task.handle.have_piece(piece)) {
+                return false;
+            }
+        }
+        return true;
+    });
+    const auto source = task.directory + "/" + CheckedPath(info->files(), range.file);
+    const Fd file{open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.value < 0) {
+        throw "BT_READ_FAILED";
+    }
+    bytes.resize(range.length);
+    size_t done = 0;
+    while (done < bytes.size()) {
+        Engine::CheckActive(task);
+        const auto count = pread(file.value, bytes.data() + done, bytes.size() - done, range.offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            throw "BT_READ_FAILED";
+        }
+        done += count;
+    }
+}
+
+napi_value InitSession(const Args& args)
+{
+    const auto root = args.String(args.values[0]);
+    const int port = args.Present(args.values[1]) ? args.Integer(args.values[1], 65535) : 0;
+    // A visible physical network can still reject binding under a VPN policy.
+    // Probe before adding the torrent, without sending a packet.
+    if (allowSystemProxy.load()) {
+        engine.UpdateRoute(true);
+    } else {
+        const int probe = __wrap_socket(AF_INET, SOCK_DGRAM, 0);
+        if (probe < 0) throw "BT_DIRECT_NETWORK";
+        close(probe);
+    }
+    engine.Start(root, port);
+    return Value{args.env}.Boolean(true);
+}
+
+napi_value UpdateSettings(const Args& args)
+{
+    const auto options = args.values[0];
+    engine.UpdateSettings(args.Integer(args.Property(options, "uploadLimitBytes"), INT32_MAX),
+        args.Integer(args.Property(options, "downloadLimitBytes"), INT32_MAX),
+        args.Boolean(args.Property(options, "enableDht")), args.Boolean(args.Property(options, "enableLsd")),
+        args.Boolean(args.Property(options, "allowSystemProxy")));
+    return nullptr;
+}
+
+napi_value AddSource(const Args& args)
+{
+    const auto options = args.values[0];
+    const auto magnet = args.Property(options, "magnet");
+    const auto source = args.Property(options, "torrentBytes");
+    lt::error_code error;
+    lt::add_torrent_params params;
+    std::vector<std::string> trackers;
+    if (args.Present(source)) {
+        void* data;
+        size_t size;
+        Check(napi_get_arraybuffer_info(args.env, source, &data, &size));
+        if (!size || size > 8 * 1024 * 1024) {
+            throw "BT_INVALID_SOURCE";
+        }
+        params.ti = std::make_shared<lt::torrent_info>(static_cast<char*>(data), static_cast<int>(size), error);
+        if (!error) {
+            for (const auto& entry : params.ti->trackers()) {
+                trackers.push_back(entry.url);
+            }
+        }
+    } else if (args.Present(magnet)) {
+        params = lt::parse_magnet_uri(args.String(magnet), error);
+        trackers = std::move(params.trackers);
+    } else {
+        throw "BT_INVALID_SOURCE";
+    }
+    if (error) {
+        throw "BT_INVALID_SOURCE";
+    }
+    const auto extra = args.Property(options, "trackers");
+    uint32_t count;
+    Check(napi_get_array_length(args.env, extra, &count));
+    for (uint32_t i = 0; i < count && i < 150; ++i) {
+        napi_value item;
+        Check(napi_get_element(args.env, extra, i, &item));
+        trackers.push_back(args.String(item));
+    }
+    params.trackers.clear();
+    params.tracker_tiers.clear();
+    for (auto& tracker : trackers) {
+        if ((tracker.rfind("udp://", 0) == 0 || tracker.rfind("http://", 0) == 0 || tracker.rfind("https://", 0) == 0) &&
+            std::find(params.trackers.begin(), params.trackers.end(), tracker) == params.trackers.end()) {
+            params.trackers.push_back(std::move(tracker));
+            params.tracker_tiers.push_back(static_cast<int>(params.tracker_tiers.size()));
+        }
+        if (params.trackers.size() == 150) {
+            break;
+        }
+    }
+    params.url_seeds.clear();
+    params.http_seeds.clear();
+    if (args.Boolean(args.Property(options, "sequential"))) {
+        params.flags |= lt::torrent_flags::sequential_download;
+    }
+    return Value{args.env}.Text(engine.Add(std::move(params), args.String(args.Property(options, "saveDir"))));
+}
+
+napi_value GetMetadata(const Args& args)
+{
+    const auto task = args.RequireTask();
+    const auto deadline = Clock::now() + std::chrono::milliseconds(args.Integer(args.values[1], INT32_MAX));
+    auto metadata = std::make_shared<std::shared_ptr<const lt::torrent_info>>();
+    auto work = std::make_unique<Work>();
+    work->task = task;
+    work->execute = [task, deadline, metadata] {
+        engine.Wait(*task, deadline, [&] {
+            *metadata = task->handle.torrent_file();
+            return static_cast<bool>(*metadata);
+        });
+    };
+    work->result = [task, metadata](Value value) { return MetadataValue(value, task->infoHash, **metadata); };
+    return Queue(args.env, std::move(work), "BtMetadata");
+}
+
+napi_value SelectFiles(const Args& args)
+{
+    const auto task = args.RequireTask();
+    const auto info = task->handle.torrent_file();
+    if (!info) {
+        throw "BT_METADATA_MISSING";
+    }
+    uint32_t count;
+    Check(napi_get_array_length(args.env, args.values[1], &count));
+    std::vector<lt::download_priority_t> priorities(info->num_files(), lt::dont_download);
+    for (uint32_t i = 0; i < count; ++i) {
+        napi_value item;
+        Check(napi_get_element(args.env, args.values[1], i, &item));
+        const auto index = static_cast<int>(args.Integer(item, info->num_files() - 1));
+        CheckedPath(info->files(), lt::file_index_t{index});
+        priorities[index] = lt::default_priority;
+    }
+    task->handle.prioritize_files(priorities);
+    task->handle.set_flags(args.Boolean(args.values[2]) ? lt::torrent_flags::sequential_download :
+        lt::torrent_flags_t{}, lt::torrent_flags::sequential_download);
+    return nullptr;
+}
+
+napi_value PrioritizeRange(const Args& args)
+{
+    const auto task = args.RequireTask();
+    const auto info = task->handle.torrent_file();
+    if (!info) {
+        throw "BT_METADATA_MISSING";
+    }
+    lt::piece_index_t last;
+    SetDeadlines(*task, *info, ReadRange(args), last);
+    return nullptr;
+}
+
+napi_value ReadFileRange(const Args& args)
+{
+    const auto task = args.RequireTask();
+    const auto range = ReadRange(args);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(args.Integer(args.values[4], INT32_MAX));
+    auto bytes = std::make_shared<std::vector<char>>();
+    auto work = std::make_unique<Work>();
+    work->task = task;
+    work->execute = [task, range, deadline, bytes] { ReadBytes(*task, range, deadline, *bytes); };
+    work->result = [bytes](Value value) {
+        napi_value buffer;
+        void* data;
+        Check(napi_create_arraybuffer(value.env, bytes->size(), &data, &buffer));
+        std::memcpy(data, bytes->data(), bytes->size());
+        return buffer;
+    };
+    return Queue(args.env, std::move(work), "BtRead");
+}
+
+struct StatusSnapshot {
+    lt::torrent_status status;
+    std::vector<std::int64_t> bytes;
+    int trackerCount = 0;
+    int workingCount = 0;
+
+    void Read(const std::shared_ptr<Task>& task, bool includeFiles)
+    {
+        status = task->handle.status();
+        if (status.has_metadata && includeFiles) task->handle.file_progress(bytes);
+        const auto trackers = task->handle.trackers();
+        const auto working = std::count_if(trackers.begin(), trackers.end(), [](const lt::announce_entry& tracker) {
+            return std::any_of(tracker.endpoints.begin(), tracker.endpoints.end(), [](const lt::announce_endpoint& endpoint) {
+                return std::any_of(endpoint.info_hashes.begin(), endpoint.info_hashes.end(), [](const lt::announce_infohash& hash) {
+                    return hash.start_sent && hash.fails == 0;
+                });
+            });
+        });
+        trackerCount = static_cast<int>(trackers.size());
+        workingCount = static_cast<int>(working);
+    }
+
+    napi_value ToValue(Value value, const std::shared_ptr<Task>& task) const
+    {
+        const char* state = "downloading";
+        if (status.errc) {
+            state = "error";
+        } else if (status.flags & lt::torrent_flags::paused) {
+            state = "paused";
+        } else if (!status.has_metadata) {
+            state = "metadata";
+        } else if (status.state == lt::torrent_status::checking_files ||
+            status.state == lt::torrent_status::checking_resume_data) {
+            state = "checking";
+        } else if (status.is_finished) {
+            state = "seeding";
+        }
+        const auto result = value.Object();
+        value.Set(result, "state", value.Text(state));
+        if (!bytes.empty()) {
+            napi_value list;
+            Check(napi_create_array_with_length(value.env, bytes.size(), &list));
+            for (uint32_t i = 0; i < bytes.size(); ++i) {
+                Check(napi_set_element(value.env, list, i, value.Number(bytes[i])));
+            }
+            value.Set(result, "fileBytes", list);
+        }
+        value.Set(result, "progress", value.Number(status.progress));
+        value.Set(result, "downloadRate", value.Number(status.download_payload_rate));
+        value.Set(result, "uploadRate", value.Number(status.upload_payload_rate));
+        value.Set(result, "numPeers", value.Number(status.num_peers));
+        value.Set(result, "infoHash", value.Text(task->infoHash));
+        value.Set(result, "numSeeds", value.Number(status.num_seeds));
+        value.Set(result, "numTrackers", value.Number(trackerCount));
+        value.Set(result, "workingTrackers", value.Number(workingCount));
+        value.Set(result, "downloadedBytes", value.Number(status.total_wanted_done));
+        value.Set(result, "totalBytes", value.Number(status.total_wanted));
+        return result;
+    }
+};
+
+napi_value GetStatus(const Args& args)
+{
+    const auto task = engine.Find(args.String(args.values[0]));
+    if (!task) return nullptr;
+    StatusSnapshot snapshot;
+    snapshot.Read(task, args.Present(args.values[1]) && args.Boolean(args.values[1]));
+    return snapshot.ToValue(Value{args.env}, task);
+}
+
+napi_value GetDownloadStatus(const Args& args)
+{
+    const auto task = args.RequireTask();
+    const bool files = args.Boolean(args.values[1]);
+    const auto snapshot = std::make_shared<StatusSnapshot>();
+    auto work = std::make_unique<Work>();
+    work->task = task;
+    work->execute = [task, snapshot, files] { snapshot->Read(task, files); };
+    work->result = [task, snapshot](Value value) { return snapshot->ToValue(value, task); };
+    return Queue(args.env, std::move(work), "BtDownloadStatus");
+}
+
+napi_value PauseTask(const Args& args)
+{
+    args.RequireTask()->handle.pause();
+    return nullptr;
+}
+
+napi_value ResumeTask(const Args& args)
+{
+    args.RequireTask()->handle.resume();
+    return nullptr;
+}
+
+napi_value RemoveTask(const Args& args)
+{
+    engine.Remove(args.String(args.values[0]), args.Boolean(args.values[1]));
+    return nullptr;
+}
+
+napi_value ShutdownSession(const Args& args)
+{
+    engine.Shutdown();
+    return nullptr;
+}
+
+napi_value AllocatedFileSize(const Args& args)
+{
+    const auto path = args.String(args.values[0]);
+    struct stat info{};
+    if (lstat(path.c_str(), &info) != 0) {
+        if (errno == ENOENT) {
+            return Value{args.env}.Number(0);
+        }
+        throw "BT_CACHE_STAT_FAILED";
+    }
+    return Value{args.env}.Number(S_ISREG(info.st_mode) ? info.st_blocks * 512.0 : 0);
+}
+
+napi_value CreateDownloadPart(const Args& args)
+{
+    const auto path = args.String(args.values[0]);
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (errno == EPERM) throw "FOLDER_WRITE_BLOCKED";
+        if (errno == EACCES) throw "FOLDER_PERMISSION_FAILED";
+        throw "BT_COPY_OPEN_FAILED";
+    }
+    return Value{args.env}.Number(fd);
+}
+
+napi_value FinishDownloadPart(const Args& args)
+{
+    const auto source = args.String(args.values[0]);
+    const auto target = args.String(args.values[1]);
+    if (renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) == 0) {
+        return Value{args.env}.Boolean(true);
+    }
+    if (errno == EEXIST) {
+        return Value{args.env}.Boolean(false);
+    }
+    if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP) {
+        struct stat st {};
+        if (lstat(target.c_str(), &st) == 0) {
+            return Value{args.env}.Boolean(false);
+        }
+        if (errno == ENOENT) {
+            // Reserve the absent name so another publisher cannot claim it before rename.
+            const int fd = open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                if (errno == EEXIST) {
+                    return Value{args.env}.Boolean(false);
+                }
+                throw "BT_COPY_RENAME_FAILED";
+            }
+            struct stat reservation {};
+            const bool haveIdentity = fstat(fd, &reservation) == 0;
+            const auto ownsTarget = [&] {
+                return haveIdentity && lstat(target.c_str(), &st) == 0 &&
+                    st.st_dev == reservation.st_dev && st.st_ino == reservation.st_ino;
+            };
+            if (ownsTarget() && rename(source.c_str(), target.c_str()) == 0) {
+                close(fd);
+                return Value{args.env}.Boolean(true);
+            }
+            if (ownsTarget()) {
+                unlink(target.c_str());
+            }
+            close(fd);
+        }
+    }
+    throw "BT_COPY_RENAME_FAILED";
+}
+
+template<napi_value (*method)(const Args&)>
+napi_value Call(napi_env env, napi_callback_info info)
+{
+    try {
+        const auto result = method(Args(env, info));
+        if (result) {
+            return result;
+        }
+        napi_value value;
+        Check(napi_get_undefined(env, &value));
+        return value;
+    } catch (const char* error) {
+        napi_throw_error(env, nullptr, error);
+    } catch (...) {
+        napi_throw_error(env, nullptr, "BT_NATIVE_ERROR");
+    }
+    return nullptr;
+}
+
+napi_value Init(napi_env env, napi_value exports)
+{
+    const napi_property_descriptor methods[] = {
+        {"initSession", nullptr, Call<InitSession>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"updateSettings", nullptr, Call<UpdateSettings>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"addSource", nullptr, Call<AddSource>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getMetadata", nullptr, Call<GetMetadata>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"selectFiles", nullptr, Call<SelectFiles>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"prioritizeRange", nullptr, Call<PrioritizeRange>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"readFileRange", nullptr, Call<ReadFileRange>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getDownloadStatus", nullptr, Call<GetDownloadStatus>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getStatus", nullptr, Call<GetStatus>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pauseTask", nullptr, Call<PauseTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"resumeTask", nullptr, Call<ResumeTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"removeTask", nullptr, Call<RemoveTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"shutdownSession", nullptr, Call<ShutdownSession>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"allocatedFileSize", nullptr, Call<AllocatedFileSize>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"createDownloadPart", nullptr, Call<CreateDownloadPart>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"finishDownloadPart", nullptr, Call<FinishDownloadPart>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    };
+    napi_define_properties(env, exports, std::size(methods), methods);
+    return exports;
+}
+
+napi_module module = {1, 0, nullptr, Init, "xplayer_torrent", nullptr, {nullptr}};
+}
+
+extern "C" __attribute__((constructor)) void RegisterTorrentModule()
+{
+    napi_module_register(&module);
+}

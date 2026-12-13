@@ -1,0 +1,10 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "xplayer",
+  "version": "1.0.0",
+  "description": "XPlayer: a local-first video player for HarmonyOS tablets with AVPlayer and mpv playback engines",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hvigor-ohos-plugin": "6.26.4"
+  }
+}

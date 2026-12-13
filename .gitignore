@@ -1,0 +1,62 @@
+.hvigor/
+oh_modules/
+**/oh_modules/
+**/build/
+local.properties
+*.hap
+*.app
+
+# Signing configuration. The root build-profile.json5 holds signingConfigs with
+# machine-specific absolute paths under C:\Users\<name>\.ohos\config and the
+# matching key/store passwords. It must never be committed; see README.md for
+# how to regenerate it with DevEco Studio automatic signing.
+/build-profile.json5
+
+# Local IDE state.
+.idea/
+*.iml
+
+# Large third-party media samples are not redistributed with the source tree.
+# Provenance and attribution stay tracked in test-assets/t4/staging/ATTRIBUTION.md.
+test-assets/t4/staging/*.ts
+test-assets/t4/staging/*.m2ts
+test-assets/t4/staging/*.mkv
+test-assets/t4/staging/*.mp4
+
+# Local read-only scratch copy of upstream sources consulted while migrating the
+# player layout (NextPlayer, GPL-3.0 — see docs/dev-log.md 42.20 and THIRD_PARTY_NOTICES.md).
+# No code from it was copied, so it is deliberately not redistributed. Kept on disk
+# for the developer; re-fetch from upstream if it is ever needed again.
+.scratch-nextplayer/
+
+# Brainstorm mockups (local only)
+.superpowers/
+
+# Local agent rules (not distributed)
+/CLAUDE.md
+
+# Native build cache
+entry/.cxx/
+
+# Private signing files, local tooling and device captures
+*.p12
+*.p7b
+*.cer
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+/.workbuddy-ai/
+/validation-artifacts/
+
+# Internal implementation plans, dev logs, reviews, raw logs and concept mockups (local only)
+/plan.md
+/docs/superpowers/
+/docs/design/v0.4.0-plan.md
+/docs/design/ui-v4-execution.md
+/docs/dev-log.md
+/docs/reviews/
+/docs/evidence/
+/docs/ui-concepts/

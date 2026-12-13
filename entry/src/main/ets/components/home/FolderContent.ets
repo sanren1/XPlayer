@@ -1,0 +1,1416 @@
+import uiMaterial from '@ohos.arkui.uiMaterial';
+import { LengthMetrics, SymbolGlyphModifier, UIUtils } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
+import { LocalFolderRepository } from '../../media/LocalFolderRepository';
+import { SavedLocalFolder } from '../../data/LocalFolderModel';
+import { ServerBrowser } from '../../media/ServerBrowser';
+import { ScanCache } from '../../data/ScanCache';
+import { scanCacheKey } from '../../data/ScanCacheModel';
+import { COPY_STAGE_PERMISSION, NetworkCopyManager, recordCopyFailure } from '../../media/NetworkCopyManager';
+import { Motion } from '../../theme/Motion';
+import { Tokens } from '../../theme/Tokens';
+import { EmptyState } from '../EmptyState';
+import { ListRow } from '../ListRow';
+import { SymbolButton } from '../SymbolButton';
+import { defaultAscending, FolderView, FolderEntry, VideoEntry } from '../../media/FolderBrowseModel';
+import { breadcrumb, Crumb } from '../../data/HomeNavigationModel';
+import { matchesQuery } from '../../data/HomePageModel';
+import { VideoTile } from './VideoTile';
+import { FolderTile } from './FolderTile';
+import { LocalTargetSheet } from './LocalTargetSheet';
+import { GlassSurface, immersiveMenuMaterial, ImmersivePressSurface } from '../GlassSurface';
+import { initialWidthVp } from './HomeEntries';
+import { PosterFailureCapsule, PosterSession } from './PosterWall';
+import { RematchDialog } from './RematchDialog';
+import { loadTmdbKey } from '../../data/TmdbKey';
+import { folderHasVideos, mergeGroupsByTmdbId, PosterGroup } from '../../media/PosterAggregateModel';
+import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, matchKey, ParsedTitle, posterLayoutAvailable, PosterMatch, shownLayout, TmdbCandidate } from '../../media/TmdbModel';
+import { PosterWallDataSource, PosterWallView } from './PosterWallView';
+import { PosterLayoutCache, PosterLayoutSnapshot } from '../../data/PosterLayoutCache';
+import { HomeLayout } from '../../data/PreferencesModel';
+
+const TITLE_VP: number = 20;
+const LINE_VP: number = 24;
+const HEADER_VP: number = Tokens.space2 + TITLE_VP + LINE_VP; // 52: 8 top padding, title, second line
+const SEARCH_VP: number = 220;
+const ACTIONS_VP: number = 3 * Tokens.touchMin + 2 * Tokens.space1 + 2 * Tokens.space2;
+const NETWORK_ACTIONS_VP: number = 2 * Tokens.touchMin + Tokens.space1 + 2 * Tokens.space2;
+const CRUMB_PAD: number = 8;
+const CHEVRON_VP: number = 12;
+const CRUMB_FADE_VP: number = 24;
+const NARROW_TOOLS_VP: number = 2 * Tokens.touchMin + 3 * Tokens.space1;
+const SKELETON_COUNT: number = 8;
+const SCAN_BATCH_THROTTLE_MS: number = 800;
+
+export interface VideoTileInfo {
+  relativePath: string;
+  subtitle: string;
+  badge?: string;
+  audioBadge?: string;
+  progress?: number;
+  completed: boolean;
+  lastPlayedAtMs?: number;
+  durationText?: string;
+  thumbPath?: string;
+}
+
+// shortcut: tiles are built eagerly inside a Scroll; fine for hundreds of videos, switch to LazyForEach beyond that.
+@Component
+export struct FolderContent {
+  @Prop title: string = '';
+  @Prop topInset: number = 0;
+  @Prop bottomInset: number = 0;
+  @Prop showBack: boolean = false; // narrow browse: a round back button left of the title capsule
+  @Prop showSidebarButton: boolean = false; // docked collapsed: a round glass sidebar toggle left of the title capsule
+  @State barHeight: number = 0;
+  private crumbScroller: Scroller = new Scroller();
+  private readonly bodyScroller: Scroller = new Scroller();
+  private readonly scrollOffsets: Map<string, number> = new Map<string, number>();
+  @State private posterCount: number = 0;
+  private selectionRevision: number = 0;
+  private scopePaths: Array<string> = [];
+  @State private selectionMode: boolean = false;
+  @State private selectedPaths: Array<string> = [];
+  @Prop @Watch('viewChanged') view: FolderView = { folders: [], videos: [], exists: true };
+  @Prop @Watch('refreshPosterGroups') localChildViews: Map<string, FolderView> = new Map<string, FolderView>();
+  @State private scannedChildViews: Map<string, FolderView> = new Map<string, FolderView>();
+  private childScanToken: number = 0;
+  private lastChildScanKey: string = '';
+  @Prop @Watch('pathChanged') path: string = '';
+  @Prop @Watch('statusChanged') status: 'loading' | 'ready' | 'permission-required' | 'error' = 'loading';
+  @Prop message: string = '';
+  @Prop @Watch('onRefreshingChanged') refreshing: boolean = false;
+  @State private pullRefreshing: boolean = false;
+  @State private refreshSpin: number = 0;
+  @Prop offlinePoster: boolean = false;
+  @Prop openingVideoKey: string = '';
+  onRefresh: () => Promise<void> = async () => {};
+  @Prop @Watch('layoutChanged') layout: HomeLayout = 'compact';
+  @Prop @Watch('refreshKey') posterWallEnabled: boolean = false;
+  @StorageLink('posterMatchRevision') @Watch('endpointsChanged') private posterMatchRevision: number = 0;
+  @Prop @Watch('endpointsChanged') posterLanguage: string = 'zh-CN';
+  @Prop @Watch('endpointsChanged') tmdbApiBaseUrl: string = DEFAULT_TMDB_API_BASE;
+  @Prop @Watch('endpointsChanged') tmdbImageBaseUrl: string = DEFAULT_TMDB_IMAGE_BASE;
+  @Prop @Watch('snapshotChanged') posterSnapshot: PosterLayoutSnapshot | undefined = undefined;
+  @State private posterKey: string = '';
+  private readonly posterRows: PosterWallDataSource = new PosterWallDataSource();
+  private readonly childViewCache: Map<string, Map<string, FolderView>> = new Map<string, Map<string, FolderView>>();
+  private scanFrame: number = -1;
+  private pendingChildViews: Map<string, FolderView> | undefined;
+  @State private posterNetworkFailed: boolean = false;
+  private session: PosterSession | undefined = undefined;
+  private rematchDialog: CustomDialogController | undefined = undefined;
+  private alive: boolean = true;
+  @Prop isNetwork: boolean = false; // network folders have no watch-time order
+  @Prop @Watch('refreshPosterGroups') sortField: 'name' | 'recent' = 'name';
+  @Prop @Watch('refreshPosterGroups') sortAscending: boolean = true;
+  @Prop defaultEngine: 'avplayer' | 'mpv' = 'avplayer';
+  @Prop @Watch('indexTiles') tiles: Array<VideoTileInfo> = [];
+  @State private contentAlpha: number = 1;
+  @State private contentOffset: number = 0;
+  private previousPath: string = '';
+  private enterPending: boolean = false;
+  @State private widthVp: number = initialWidthVp(); // first-frame guess; onAreaChange takes over
+  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  @State private pulse: number = 1;
+  @State private searchExpanded: boolean = false;
+  @State @Watch('refreshPosterGroups') query: string = '';
+  @State private moreMenuShown: boolean = false;
+  @State sortMenuShown: boolean = false;
+  @State layoutMenuShown: boolean = false;
+  private fellBack: boolean = false;
+  @State private tileIndex: Map<string, VideoTileInfo> = new Map<string, VideoTileInfo>();
+  @Prop @Watch('rootChanged') rootId: string = '';
+  @Prop serverPrefix: string = '/';
+  @Prop localTargets: Array<SavedLocalFolder> = [];
+  @State private copyTargetOpen: boolean = false;
+  @State private fileActionBusy: boolean = false;
+  private copyTargetDialog: CustomDialogController | undefined;
+  private sourcePath: string = '';
+  private sourceName: string = '';
+  private sourceDirectory: boolean = false;
+  private readonly localRepository: LocalFolderRepository = new LocalFolderRepository();
+  browser: ServerBrowser = new ServerBrowser();
+  onSelectionChange: (active: boolean) => void = () => {};
+  onDeleted: (path: string, directory: boolean) => Promise<void> = async () => {};
+  onFilesChanged: (deleted: boolean) => void = () => {};
+  onOpenFolder: (path: string) => void = () => {};
+  onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined) => void = () => {};
+  onNavigate: (path: string) => void = () => {};
+  onPlay: (relativePath: string) => void = () => {};
+  onPlayWith: (relativePath: string, engine: 'avplayer' | 'mpv') => void = () => {};
+  onToggleWatched: (relativePath: string, watched: boolean, batch: boolean) => Promise<void> = async () => {};
+  onShowInfo: (relativePath: string) => void = () => {};
+  onSortChange: (field: 'name' | 'recent', ascending: boolean) => void = () => {};
+  onLayoutChange: (layout: HomeLayout) => void = () => {};
+  onReauthorize: () => void = () => {};
+  onRootFallback: () => void = () => {};
+  onRetry: () => void = () => {};
+  onEditServer: () => void = () => {};
+  onOpenSettings: () => void = () => {};
+  onBack: () => void = () => {};
+  onBackHandlerChanged: (handler: () => boolean, active: boolean) => void = () => {};
+
+  private readonly closeLayer: () => boolean = (): boolean => {
+    if (this.navigationOnly()) return false;
+    if (this.copyTargetOpen) this.closeCopyTarget();
+    else if (this.selectionMode) { if (!this.fileActionBusy) this.exitSelection(); }
+    else if (this.isCompactTools() && this.searchExpanded) this.closeSearch();
+    else return false;
+    return true;
+  };
+
+  private exitSelection(): void {
+    if (!this.selectionMode) return;
+    this.selectionRevision++;
+    this.onSelectionChange(false);
+    this.scopePaths = [];
+    this.selectionMode = false;
+    this.selectedPaths = [];
+  }
+
+  private toggleSelected(path: string): void {
+    if (this.fileActionBusy) return;
+    if (this.selectedPaths.includes(path)) {
+      this.selectedPaths = this.selectedPaths.filter((p: string): boolean => p !== path);
+    } else {
+      this.selectedPaths = this.selectedPaths.concat([path]);
+    }
+  }
+
+  private beginSelection(path: string): void {
+    if (this.refreshing || this.openingVideoKey !== '' || this.fileActionBusy) return;
+    this.scopePaths = this.shownVideos().map((v: VideoEntry): string => v.relativePath);
+    if (!this.scopePaths.includes(path)) return;
+    this.selectedPaths = [path];
+    this.selectionMode = true;
+    this.onSelectionChange(true);
+  }
+
+  private batch(watched?: boolean): void {
+    if (this.refreshing || !this.selectionMode || !this.selectedPaths.length || this.transferBlocksFileAction()) return;
+    const targets: Array<string> = this.selectedPaths.slice();
+    const revision: number = this.selectionRevision;
+    const root: string = this.rootId, path: string = this.path, prefix: string = this.serverPrefix;
+    const network: boolean = this.isNetwork;
+    const current = (): boolean => this.alive && this.selectionMode && revision === this.selectionRevision &&
+      this.rootId === root && this.path === path && this.isNetwork === network &&
+      (!network || (prefix === this.serverPrefix && this.browser.ownsServer(root)));
+    const run = async (): Promise<void> => {
+      if (!current() || this.transferBlocksFileAction()) return;
+      this.fileActionBusy = true;
+      const failed: Array<string> = [];
+      try {
+        for (let index: number = 0; index < targets.length; index++) {
+          const target: string = targets[index];
+          if (!current()) return;
+          try {
+            if (watched === undefined) {
+              if (NetworkCopyManager.hasActive()) { failed.push(target); continue; }
+              await this.deleteTarget(target, false);
+              if (!current()) return;
+              await this.onDeleted(target, false);
+            } else await this.onToggleWatched(target, watched, true);
+          } catch (error) {
+            if (!current()) return;
+            if (!network && (error as Error).message === 'FOLDER_PERMISSION_FAILED') {
+              for (let i: number = index; i < targets.length; i++) failed.push(targets[i]);
+              this.getUIContext().showAlertDialog({ title: '需要写入授权', message: '删除已停止，请重新选择此文件夹以授予写入权限。',
+                primaryButton: { value: '取消', action: () => {} },
+                secondaryButton: { value: '重新授权', action: () => { if (current()) this.onReauthorize(); } } });
+              break;
+            }
+            failed.push(target);
+          }
+        }
+        if (!current()) return;
+        if (watched === undefined && failed.length > 0) {
+          const deleted: Set<string> = new Set(targets);
+          for (const item of failed) deleted.delete(item);
+          this.scopePaths = this.scopePaths.filter((p: string): boolean => !deleted.has(p));
+        }
+        if (failed.length > 0) {
+          this.selectedPaths = failed;
+          this.toast(`成功 ${targets.length - failed.length} 项，未完成 ${failed.length} 项，已保留供重试`);
+        } else this.exitSelection();
+        if (failed.length !== targets.length) {
+          this.childViewCache.clear();
+          this.lastChildScanKey = '';
+          this.onFilesChanged(watched === undefined);
+        }
+      } finally { this.fileActionBusy = false; }
+    };
+    if (watched !== undefined) { void run(); return; }
+    this.getUIContext().showAlertDialog({
+      title: `永久删除所选 ${targets.length} 项？`,
+      message: (network ? '将从服务器永久删除，无法恢复。' : '将从本地永久删除，无法恢复。') +
+        '\n' + this.title + '\n' + targets.join('\n'),
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '删除', fontColor: Tokens.danger, action: () => { void run(); } }
+    });
+  }
+
+  private scrollKey(path: string = this.path): string { return `${this.rootId}:${path}`; }
+
+  private saveScrollOffset(path: string): void {
+    try { this.scrollOffsets.set(this.scrollKey(path), this.bodyScroller.currentOffset().yOffset); } catch (_) {}
+  }
+
+  private restoreScrollOffset(): void {
+    const y: number = this.scrollOffsets.get(this.scrollKey()) ?? 0;
+    try { this.bodyScroller.scrollTo({ xOffset: 0, yOffset: y, animation: false }); } catch (_) {}
+  }
+
+  private closeSearch(): void {
+    this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.searchExpanded = false; });
+    this.query = '';
+  }
+  onShowSidebar: () => void = () => {};
+
+  aboutToAppear(): void {
+    this.alive = true;
+    this.onBackHandlerChanged(this.closeLayer, true);
+    this.barHeight = this.topInset + Tokens.space3 + HEADER_VP;
+    this.posterRows.setGroupTransform((groups: ReadonlyArray<PosterGroup>): Array<PosterGroup> =>
+      this.transformPosterGroups(groups));
+    this.posterRows.setOnGroupsApplied((): void => { this.persistPosterSnapshot(); });
+    this.refreshKey();
+    this.previousPath = this.path;
+    this.indexTiles();
+    this.checkFallback();
+    this.snapshotChanged();
+    this.refreshChildViews();
+  }
+
+  aboutToDisappear(): void {
+    this.exitSelection();
+    this.onBackHandlerChanged(this.closeLayer, false);
+    this.alive = false;
+    this.childScanToken += 1;
+    this.lastChildScanKey = '';
+    clearTimeout(this.scanFrame);
+    this.scanFrame = -1;
+    this.pendingChildViews = undefined;
+    this.posterRows.cancelFrame();
+    this.dropPosterSession();
+    this.closeCopyTarget();
+  }
+
+  private closeCopyTarget(): void {
+    this.copyTargetOpen = false;
+    this.copyTargetDialog?.close();
+  }
+
+  private transferBlocksFileAction(): boolean {
+    if (!this.fileActionBusy && !NetworkCopyManager.hasActive()) return false;
+    this.toast('已有传输任务进行中');
+    return true;
+  }
+
+  private toast(message: string): void {
+    try { this.getUIContext().getPromptAction().showToast({ message }); } catch (error) { /* view already gone: the notification reports the result */ }
+  }
+
+  private remotePath(path: string): string {
+    return this.serverPrefix.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, '');
+  }
+
+  private confirmDelete(path: string, name: string, directory: boolean): void {
+    if (this.transferBlocksFileAction()) return;
+    const rootId: string = this.rootId;
+    const currentPath: string = this.path;
+    const network: boolean = this.isNetwork;
+    this.getUIContext().showAlertDialog({
+      title: '永久删除 ' + name + '？',
+      message: network ? '将从服务器永久删除此项目及全部内容，无法恢复。' : '将永久删除此项目及全部内容，无法恢复。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '删除', fontColor: Tokens.danger, action: () => {
+        if (rootId === this.rootId && currentPath === this.path && network === this.isNetwork) void this.removeEntry(path, directory);
+      } }
+    });
+  }
+
+  private async deleteTarget(path: string, directory: boolean): Promise<void> {
+    if (this.isNetwork) {
+      if (!this.browser.ownsServer(this.rootId)) throw new Error('NETWORK_SESSION_CLOSED');
+      await this.browser.deleteEntry(this.remotePath(path), directory);
+    } else {
+      await this.localRepository.deleteLocalEntry(this.rootId, path, directory,
+        (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir);
+    }
+  }
+
+  private async removeEntry(path: string, directory: boolean): Promise<void> {
+    if (this.transferBlocksFileAction()) return;
+    const rootId: string = this.rootId;
+    const network: boolean = this.isNetwork;
+    this.fileActionBusy = true;
+    try {
+      await this.deleteTarget(path, directory);
+      if (rootId === this.rootId) {
+        this.childViewCache.clear();
+        this.lastChildScanKey = '';
+        await this.onDeleted(path, directory);
+        if (this.alive && rootId === this.rootId) this.onFilesChanged(true);
+      }
+    } catch (error) {
+      if (!network && (error as Error).message === 'FOLDER_PERMISSION_FAILED') {
+        this.getUIContext().showAlertDialog({ title: '需要写入授权', message: '请重新选择此文件夹以授予写入权限。',
+          primaryButton: { value: '取消', action: () => {} }, secondaryButton: { value: '重新授权', action: () => this.onReauthorize() } });
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: '删除未完成，请刷新后确认剩余文件' });
+        if (rootId === this.rootId) this.onRetry();
+      }
+    } finally { this.fileActionBusy = false; }
+  }
+
+  private chooseCopy(path: string, name: string, directory: boolean): void {
+    if (this.transferBlocksFileAction()) return;
+    this.sourcePath = this.remotePath(path);
+    this.sourceName = name;
+    this.sourceDirectory = directory;
+    this.copyTargetOpen = true;
+    this.copyTargetDialog = new CustomDialogController({
+      builder: LocalTargetSheet({ folders: this.localTargets,
+        onClose: () => { this.copyTargetOpen = false; }, onSelect: (uri?: string) => { void this.copyTo(uri); } }),
+      customStyle: true, alignment: DialogAlignment.Center,
+      onWillDismiss: (action: DismissDialogAction): void => { this.copyTargetOpen = false; action.dismiss(); }
+    });
+    this.copyTargetDialog.open();
+  }
+
+  private async copyTo(uri?: string): Promise<void> {
+    this.copyTargetOpen = false;
+    if (this.transferBlocksFileAction()) return;
+    const rootId: string = this.rootId;
+    const path: string = this.sourcePath, name: string = this.sourceName, directory: boolean = this.sourceDirectory;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.fileActionBusy = true;
+    try {
+      let destination: string | undefined;
+      try {
+        destination = uri === undefined ? (await this.localRepository.pickWritableFolder(ctx))?.path :
+          await this.localRepository.writablePath(uri);
+      }
+      catch (error) { recordCopyFailure(COPY_STAGE_PERMISSION, error as Object); throw error as Error; }
+      if (destination === undefined || !this.alive || rootId !== this.rootId || !this.browser.ownsServer(rootId)) return;
+      const target: string = destination;
+      this.toast('已开始复制');
+      await NetworkCopyManager.runTracked(ctx, name, (task: NetworkCopyManager): Promise<void> =>
+        this.browser.copyEntry(path, name, directory, target, task));
+      this.toast('复制完成');
+    } catch (error) {
+      const message: string = (error as Error).message;
+      if (message === 'FOLDER_PERMISSION_FAILED' && uri !== undefined && this.alive) {
+        this.getUIContext().showAlertDialog({ title: '需要写入授权', message: '请重新选择此文件夹以授予写入权限。',
+          primaryButton: { value: '取消', action: () => {} }, secondaryButton: { value: '重新授权', action: () => { void this.copyTo(); } } });
+      } else {
+        this.toast(message === 'FOLDER_WRITE_BLOCKED' || message === 'FOLDER_PERMISSION_FAILED' ?
+          '系统拒绝写入，请稍后重试或选择其他目录' : message === 'NETWORK_COPY_BUSY' ? '已有传输任务进行中' :
+          message === 'NETWORK_COPY_CANCELLED' ? '已取消' : '复制未完成');
+      }
+    } finally {
+      this.fileActionBusy = false;
+    }
+  }
+
+  pathChanged(): void {
+    this.saveScrollOffset(this.previousPath);
+    this.exitSelection();
+    this.closeCopyTarget();
+    this.posterNetworkFailed = false;
+    this.dropPosterSession();
+    const nextDepth: number = breadcrumb(this.path).length;
+    const prevDepth: number = breadcrumb(this.previousPath).length;
+    this.contentOffset = nextDepth >= prevDepth ? 18 : -18;
+    this.previousPath = this.path;
+    this.contentAlpha = 0;
+    this.enterPending = true;
+    if (this.status !== 'loading') this.playEnter(); // local listings are synchronous; network ones wait for statusChanged
+    this.searchExpanded = false;
+    this.query = '';
+    this.fellBack = false;
+    this.checkFallback();
+    this.refreshChildViews();
+  }
+
+  statusChanged(): void {
+    this.checkFallback();
+    if (this.status === 'ready' && this.enterPending) this.playEnter();
+    if (this.navigationOnly()) this.exitSelection();
+    this.refreshChildViews();
+  }
+
+  private playEnter(): void {
+    this.enterPending = false;
+    this.restoreScrollOffset();
+    this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.contentOffset = 0; this.contentAlpha = 1; });
+  }
+
+  rootChanged(): void {
+    this.exitSelection();
+    this.dropPosterSession();
+    this.posterNetworkFailed = false;
+    this.contentAlpha = 0;
+    this.getUIContext().animateTo({ duration: Motion.fadeNormal, curve: Curve.EaseOut }, () => { this.contentAlpha = 1; });
+    this.refreshChildViews();
+  }
+
+  layoutChanged(): void {
+    if (this.layoutNow() !== 'poster') this.posterNetworkFailed = false;
+    this.contentAlpha = 0;
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => { this.contentAlpha = 1; });
+    this.refreshChildViews();
+  }
+
+  viewChanged(): void {
+    if (this.selectionMode && !this.fileActionBusy) {
+      this.scopePaths = this.shownVideos().map((v: VideoEntry): string => v.relativePath);
+      const available: Set<string> = new Set(this.scopePaths);
+      this.selectedPaths = this.selectedPaths.filter((p: string): boolean => available.has(p));
+      if (!this.scopePaths.length) this.exitSelection();
+    }
+    this.checkFallback();
+    this.refreshChildViews();
+  }
+
+  endpointsChanged(): void {
+    this.dropPosterSession();
+    this.posterNetworkFailed = false;
+    this.posterRows.clearPosters();
+    this.posterRows.reapplyGroups();
+    this.posterRows.retryVisible((g: PosterGroup): void => this.requestGroupPoster(g));
+  }
+
+  // Controller ruling R1: a missing folder sends the page back to the root, once.
+  checkFallback(): void {
+    if (this.status === 'ready' && !this.view.exists) {
+      if (!this.fellBack) {
+        this.fellBack = true;
+        this.onRootFallback();
+      }
+    } else {
+      this.fellBack = false;
+    }
+  }
+
+  private shownVideos(): Array<VideoEntry> {
+    const scope: Set<string> | undefined = this.selectionMode ? new Set(this.scopePaths) : undefined;
+    return this.view.videos.filter((v: VideoEntry): boolean =>
+      scope !== undefined ? scope.has(v.relativePath) : matchesQuery(v.name, this.query));
+  }
+
+  private shownFolders(): Array<FolderEntry> {
+    if (this.selectionMode) return [];
+    return this.view.folders.filter((f: FolderEntry): boolean =>
+      matchesQuery(f.name, this.query) && (!this.isNetwork || folderHasVideos(f.path, this.scannedChildViews) !== false));
+  }
+
+  private folderVideoCount(folder: FolderEntry): number {
+    return this.isNetwork && folderHasVideos(folder.path, this.scannedChildViews) === false ? 0 : folder.videoCount;
+  }
+
+  indexTiles(): void {
+    const m: Map<string, VideoTileInfo> = new Map<string, VideoTileInfo>();
+    this.tiles.forEach((t: VideoTileInfo): void => { m.set(t.relativePath, t); });
+    this.tileIndex = m;
+    this.posterRows.setTiles(m);
+  }
+
+  private infoOf(relativePath: string): VideoTileInfo {
+    const found: VideoTileInfo | undefined = this.tileIndex.get(relativePath);
+    return found ?? { relativePath: relativePath, subtitle: '', completed: false };
+  }
+
+  private effectiveSort(): 'name' | 'recent' {
+    return this.isNetwork ? 'name' : this.sortField;
+  }
+
+  private effectiveAscending(): boolean {
+    return this.isNetwork && this.sortField === 'recent' ? defaultAscending('name') : this.sortAscending;
+  }
+
+  private checkIcon(on: boolean): SymbolGlyphModifier | undefined {
+    return on ? new SymbolGlyphModifier($r('sys.symbol.checkmark')) : undefined;
+  }
+
+  private sortItem(field: 'name' | 'recent', text: string): MenuElement {
+    const on: boolean = this.effectiveSort() === field;
+    return {
+      value: on ? `${text}（${this.effectiveAscending() ? '升序' : '降序'}）` : text,
+      symbolIcon: this.checkIcon(on),
+      action: (): void => this.onSortChange(field, on ? !this.effectiveAscending() : defaultAscending(field))
+    };
+  }
+
+  private sortItems(): Array<MenuElement> {
+    const items: Array<MenuElement> = [this.sortItem('name', '名称')];
+    if (!this.isNetwork) items.push(this.sortItem('recent', '最近观看'));
+    return items;
+  }
+
+  // The key is only looked up while the feature is on, so with it off the vault is never touched.
+  refreshKey(): void {
+    if (!this.posterWallEnabled) {
+      const hadKey: boolean = this.posterKey !== '';
+      this.posterKey = '';
+      this.posterNetworkFailed = false;
+      if (hadKey) this.endpointsChanged();
+      this.refreshChildViews();
+      return;
+    }
+    void loadTmdbKey().then((key: string | undefined): void => {
+      if (!this.alive) return;
+      const nextKey: string = key ?? '';
+      const changed: boolean = nextKey !== this.posterKey;
+      this.posterKey = nextKey;
+      if (changed) this.endpointsChanged();
+      this.refreshChildViews();
+    });
+  }
+
+  private activeChildViews(): Map<string, FolderView> {
+    // The worker cannot clone ArkUI's observation proxies, so it gets the underlying objects.
+    return UIUtils.getTarget(this.isNetwork ? this.scannedChildViews : this.localChildViews);
+  }
+
+  private childScanKey(): string {
+    return `${this.rootId}|${this.path}|${this.view.folders.map((f: FolderEntry): string => f.path).join('|')}`;
+  }
+
+  snapshotChanged(): void {
+    const snap: PosterLayoutSnapshot | undefined = this.posterSnapshot;
+    if (snap === undefined) return;
+    const scope: string = `${this.rootId}|${this.path}`;
+    if (snap.scopeKey !== scope) return;
+    this.posterRows.hydrateFromSnapshot(scope, snap);
+  }
+
+  private showingCachedPoster(): boolean {
+    return this.posterSnapshot !== undefined &&
+      this.posterSnapshot.scopeKey === `${this.rootId}|${this.path}` &&
+      this.view.videos.length === 0 && this.view.folders.length === 0 &&
+      this.layout === 'poster' && this.posterWallEnabled;
+  }
+
+  private persistPosterSnapshot(): void {
+    if (!this.alive || this.layoutNow() !== 'poster' || this.status !== 'ready' ||
+      this.query.trim() !== '' || this.rootId === '') return;
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const snapshot: PosterLayoutSnapshot | undefined = this.posterRows.exportSnapshot(
+      this.isNetwork ? 'server' : 'local', this.rootId, this.path);
+    if (snapshot !== undefined) {
+      void PosterLayoutCache.of((host as common.UIAbilityContext).cacheDir).save(snapshot);
+    }
+  }
+
+  private posterGroupMatchesQuery(group: PosterGroup, query: string): boolean {
+    const localized: string = this.posterRows.titleOf(group.matchKey) ?? '';
+    if (localized !== '' && matchesQuery(localized, query)) return true;
+    if (matchesQuery(group.title, query)) return true;
+    if (matchesQuery(group.parsed.query, query)) return true;
+    if (group.folder !== undefined && matchesQuery(group.folder.name, query)) return true;
+    if (group.video !== undefined && matchesQuery(group.video.name, query)) return true;
+    for (const season of group.seasons) {
+      for (const ep of season.episodes) {
+        if (matchesQuery(ep.video.name, query)) return true;
+      }
+    }
+    return false;
+  }
+
+  private posterGroupOrderKey(group: PosterGroup): string {
+    return (this.posterRows.titleOf(group.matchKey) ?? group.title).toLowerCase();
+  }
+
+  private posterGroupRecentScore(group: PosterGroup): number {
+    const year: number = group.parsed.year ?? 0;
+    if (group.video !== undefined) {
+      const info: VideoTileInfo | undefined = this.tileIndex.get(group.video.relativePath);
+      return info?.lastPlayedAtMs ?? year;
+    }
+    let best: number = year;
+    for (const season of group.seasons) {
+      for (const ep of season.episodes) {
+        const info: VideoTileInfo | undefined = this.tileIndex.get(ep.video.relativePath);
+        const score: number = info?.lastPlayedAtMs ?? year;
+        if (score > best) best = score;
+      }
+    }
+    return best;
+  }
+
+  private transformPosterGroups(groups: ReadonlyArray<PosterGroup>): Array<PosterGroup> {
+    const merged: Array<PosterGroup> = mergeGroupsByTmdbId(groups,
+      (key: string): PosterMatch | undefined => this.session?.matchOf(key));
+    const q: string = this.query.trim();
+    const filtered: Array<PosterGroup> = q === ''
+      ? merged
+      : merged.filter((g: PosterGroup): boolean => this.posterGroupMatchesQuery(g, q));
+    this.posterCount = filtered.length;
+    const dir: number = this.sortAscending ? 1 : -1;
+    const byRecent: boolean = !this.isNetwork && this.sortField === 'recent';
+    return filtered.slice().sort((a: PosterGroup, b: PosterGroup): number => {
+      if (byRecent) {
+        const diff: number = this.posterGroupRecentScore(a) - this.posterGroupRecentScore(b);
+        if (diff !== 0) return diff * dir;
+      }
+      return this.posterGroupOrderKey(a).localeCompare(this.posterGroupOrderKey(b)) * dir;
+    });
+  }
+
+  refreshPosterGroups(): void {
+    if (this.showingCachedPoster()) {
+      this.snapshotChanged();
+      return;
+    }
+    if (this.layoutNow() !== 'poster' || this.status !== 'ready') return;
+    const raw: FolderView = UIUtils.getTarget(this.view);
+    this.posterRows.update(this.isNetwork ? 'server' : 'local', this.rootId, this.path,
+      raw, this.activeChildViews(), this.query.trim() !== '');
+  }
+
+  private refreshChildViews(): void {
+    if (!this.isNetwork || this.status !== 'ready') {
+      this.childScanToken += 1;
+      this.lastChildScanKey = '';
+      this.scannedChildViews = new Map<string, FolderView>();
+      this.refreshPosterGroups();
+      return;
+    }
+    const scanKey: string = this.childScanKey();
+    if (scanKey === this.lastChildScanKey) {
+      this.refreshPosterGroups();
+      return;
+    }
+    this.lastChildScanKey = scanKey;
+    const token: number = ++this.childScanToken;
+    clearTimeout(this.scanFrame);
+    this.scanFrame = -1;
+    this.pendingChildViews = undefined;
+    const cached: Map<string, FolderView> | undefined = this.childViewCache.get(scanKey);
+    this.scannedChildViews = cached ?? new Map<string, FolderView>();
+    this.refreshPosterGroups();
+    if (cached !== undefined || this.view.folders.length === 0) return;
+    const onBatch = (result: Map<string, FolderView>): void => {
+      if (token !== this.childScanToken) return;
+      this.pendingChildViews = result;
+      if (this.scanFrame >= 0) return;
+      this.scanFrame = setTimeout((): void => {
+        this.scanFrame = -1;
+        if (token !== this.childScanToken || this.pendingChildViews === undefined) return;
+        const views: Map<string, FolderView> = this.pendingChildViews;
+        this.pendingChildViews = undefined;
+        this.scannedChildViews = views;
+        this.refreshPosterGroups();
+      }, SCAN_BATCH_THROTTLE_MS);
+    };
+    void this.scanChildren(scanKey, token, onBatch);
+  }
+
+  /** A scan from the last ten minutes is shown at once; the live scan then refreshes it silently (no partial batches). */
+  private async scanChildren(scanKey: string, token: number, onBatch: (result: Map<string, FolderView>) => void): Promise<void> {
+    const folders: ReadonlyArray<FolderEntry> = this.view.folders;
+    const disk: ScanCache = new ScanCache((this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir);
+    const diskKey: string = scanCacheKey(this.rootId, this.path);
+    const stored: Map<string, FolderView> | undefined = await disk.load(diskKey);
+    if (token !== this.childScanToken) return;
+    const silent: boolean = stored !== undefined;
+    if (stored !== undefined) {
+      this.childViewCache.set(scanKey, stored);
+      onBatch(stored);
+    }
+    const result: Map<string, FolderView> = await this.browser.listChildrenOneLevel(
+      this.serverPrefix, folders, (): boolean => token === this.childScanToken, silent ? ((): void => {}) : onBatch);
+    if (token !== this.childScanToken) return;
+    this.childViewCache.set(scanKey, result);
+    onBatch(result);
+    void disk.save(diskKey, result);
+  }
+
+  /** Leaving a directory or server: look-ups that have not started never will, and a grouping in flight is dropped. */
+  private dropPosterSession(): void {
+    this.posterRows.cancelAggregation();
+    this.session?.dispose();
+    this.session = undefined;
+  }
+
+  private posterAvailable(): boolean {
+    return posterLayoutAvailable(this.posterWallEnabled, this.posterKey !== '');
+  }
+
+  private layoutNow(): HomeLayout {
+    return shownLayout(this.layout, this.posterAvailable());
+  }
+
+  private entryKey(path: string): string {
+    return matchKey(this.isNetwork ? 'server' : 'local', this.rootId, path);
+  }
+
+  private ensurePosterSession(): PosterSession | undefined {
+    if (this.layoutNow() !== 'poster') return undefined;
+    const scope: string = `${this.rootId}|${this.path}|${this.posterLanguage}|${this.tmdbApiBaseUrl}|${this.tmdbImageBaseUrl}`;
+    if (this.session === undefined || this.session.scope !== scope) {
+      this.session?.dispose();
+      this.posterNetworkFailed = false;
+      this.session = new PosterSession(
+        scope,
+        this.getUIContext().getHostContext() as common.UIAbilityContext,
+        this.posterKey,
+        this.posterLanguage,
+        { apiBase: this.tmdbApiBaseUrl, imageBase: this.tmdbImageBaseUrl },
+        (key: string): void => {
+          this.posterNetworkFailed = false;
+          this.posterRows.setPoster(key, this.session?.fileOf(key));
+          this.posterRows.setTitle(key, this.session?.titleOf(key));
+          if (this.posterRows.hasMergeCandidate((k: string): PosterMatch | undefined => this.session?.matchOf(k))) {
+            this.posterRows.reapplyGroups();
+          }
+          this.persistPosterSnapshot();
+        },
+        (): void => { this.posterNetworkFailed = true; }
+      );
+    }
+    return this.session;
+  }
+
+  private requestGroupPoster(g: PosterGroup): void {
+    if (this.layoutNow() !== 'poster') return;
+    if (g.kind !== 'tv' && g.kind !== 'movie') return;
+    const session: PosterSession | undefined = this.ensurePosterSession();
+    if (session !== undefined) void session.lookupParsed(g.matchKey, g.parsed);
+  }
+
+  private openRematchFor(key: string, parsed: ParsedTitle, session: PosterSession): void {
+    // Re-created per open so the builder sees this query/year; opened after the long-press menu has closed.
+    this.rematchDialog = new CustomDialogController({
+      builder: RematchDialog({
+        query: parsed.query, year: parsed.year === undefined ? '' : `${parsed.year}`,
+        search: (query: string, year: number | undefined): Promise<Array<TmdbCandidate>> => session.candidates(query, year),
+        thumb: (imagePath: string): Promise<string | undefined> => session.thumb(imagePath),
+        onPick: (candidate: TmdbCandidate): void => {
+          if (this.rematchAlive(session)) session.applyCandidate(key, candidate).catch((): void => {});
+        },
+        onNone: (): void => { session.unmatch(key).then((): void => { if (this.rematchAlive(session)) this.toast('已改为普通卡片'); }).catch((): void => {}); }
+      }),
+      alignment: DialogAlignment.Center,
+      customStyle: true
+    });
+    setTimeout((): void => {
+      if (this.rematchAlive(session)) this.rematchDialog?.open();
+    }, 0);
+  }
+
+  private rematchAlive(session: PosterSession): boolean {
+    return this.alive && this.session === session;
+  }
+
+  private openRematch(path: string, name: string, directory: boolean): void {
+    const session: PosterSession | undefined = this.ensurePosterSession();
+    if (session === undefined) return;
+    const key: string = this.entryKey(path);
+    this.openRematchFor(key, session.parsedOf(key, name, directory), session);
+  }
+
+  private openGroupRematch(g: PosterGroup): void {
+    const session: PosterSession | undefined = this.ensurePosterSession();
+    if (session === undefined) return;
+    this.openRematchFor(g.matchKey, session.parsedOfKey(g.matchKey, g.parsed), session);
+  }
+
+  private unmatchGroup(g: PosterGroup): void {
+    const session: PosterSession | undefined = this.ensurePosterSession();
+    if (session === undefined) return;
+    void session.unmatch(g.matchKey).then((): void => { if (this.rematchAlive(session)) this.toast('已改为普通卡片'); });
+  }
+
+  private layoutItem(mode: HomeLayout, text: string): MenuElement {
+    return { value: text, symbolIcon: this.checkIcon(this.layoutNow() === mode), action: (): void => this.onLayoutChange(mode) };
+  }
+
+  private layoutItems(): Array<MenuElement> {
+    const items: Array<MenuElement> = [this.layoutItem('compact', '小卡片网格'), this.layoutItem('grid', '大卡片网格'), this.layoutItem('list', '列表视图')];
+    if (this.posterAvailable()) items.push(this.layoutItem('poster', '海报墙'));
+    else items.push({ value: '海报墙（去设置开启）', action: (): void => this.onOpenSettings() });
+    return items;
+  }
+
+  @Builder
+  private videoMenu(relativePath: string, name: string) {
+    if (this.selectionMode) {
+      Menu() {
+        MenuItem({ content: this.selectedPaths.includes(relativePath) ? '取消选择' : '选择' })
+          .onClick(() => this.toggleSelected(relativePath))
+      }
+    } else {
+      Menu() {
+        if (this.defaultEngine !== 'avplayer') {
+          MenuItem({ content: '用 AVPlayer 播放' }).onClick(() => this.onPlayWith(relativePath, 'avplayer'))
+        }
+        if (this.defaultEngine !== 'mpv') {
+          MenuItem({ content: '用 MPV 播放' }).onClick(() => this.onPlayWith(relativePath, 'mpv'))
+        }
+        if (this.infoOf(relativePath).completed) {
+          MenuItem({ content: '标记为未看' }).onClick(() => this.onToggleWatched(relativePath, false, false).catch((): void => this.toast('标记失败')))
+        } else {
+          MenuItem({ content: '标记为已看完' }).onClick(() => this.onToggleWatched(relativePath, true, false).catch((): void => this.toast('标记失败')))
+        }
+        if (this.layoutNow() === 'poster') MenuItem({ content: '重新匹配' }).onClick(() => this.openRematch(relativePath, name, false))
+        if (this.layoutNow() !== 'poster' && !this.showingCachedPoster()) MenuItem({ content: '多选' }).onClick(() => this.beginSelection(relativePath))
+        this.fileActions(relativePath, name, false)
+        MenuItem({ content: '文件信息' }).onClick(() => this.onShowInfo(relativePath))
+      }
+    }
+  }
+
+  @Builder
+  private fileActions(path: string, name: string, directory: boolean) {
+    if (this.isNetwork) MenuItem({ content: '复制到本地' }).onClick(() => this.chooseCopy(path, name, directory))
+    MenuItem({ content: '删除' }).contentFontColor(Tokens.danger).onClick(() => this.confirmDelete(path, name, directory))
+  }
+
+  @Builder
+  private folderMenu(path: string, name: string) {
+    Menu() {
+      if (this.layoutNow() === 'poster') MenuItem({ content: '重新匹配' }).onClick(() => this.openRematch(path, name, true))
+      this.fileActions(path, name, true)
+    }
+  }
+
+  @Builder
+  private groupMenu(g: PosterGroup) {
+    Menu() {
+      MenuItem({ content: '重新匹配' }).onClick(() => this.openGroupRematch(g))
+      MenuItem({ content: '不显示海报' }).onClick(() => this.unmatchGroup(g))
+      if (g.deletableTarget !== undefined) {
+        this.fileActions(g.deletableTarget.path, g.deletableTarget.name, g.deletableTarget.directory)
+      }
+    }
+  }
+
+  @Builder
+  private posterMenu(g: PosterGroup) {
+    if (g.kind === 'tv' || g.kind === 'movie') {
+      this.groupMenu(g)
+    } else if (g.folder !== undefined) {
+      this.folderMenu(g.folder.path, g.folder.name)
+    } else if (g.video !== undefined) {
+      this.videoMenu(g.video.relativePath, g.video.name)
+    }
+  }
+
+  // Left glass capsule hugs its content: title pinned to the top, second line below, so the title never moves.
+  @Builder
+  private titleCapsule() {
+    Row() {
+      Column() {
+        Text(this.title)
+          .fontSize(Tokens.fontTitle).fontWeight(FontWeight.Medium).fontColor(Tokens.text)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).height(TITLE_VP)
+        if (!this.navigationOnly()) {
+          if (breadcrumb(this.path).length === 0) {
+            Text(this.layoutNow() === 'poster' || this.showingCachedPoster() ? `${this.posterCount} 组` : `${this.shownVideos().length} 个视频`).fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
+              .height(LINE_VP).maxLines(1)
+          } else {
+            this.crumbs()
+          }
+        }
+      }
+      .constraintSize({ minWidth: 40 })
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.navigationOnly() ? 0 : Tokens.space2 })
+    }
+    .height('100%').alignItems(VerticalAlign.Center)
+    .animation({ curve: Motion.springPanel })
+  }
+
+  @Builder
+  private backButton() {
+    Row() {
+      SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([Tokens.text])
+    }
+    .width('100%').height('100%').justifyContent(FlexAlign.Center)
+    .accessibilityText('返回')
+    .onClick(() => this.onBack())
+  }
+
+  @Builder
+  private sidebarButton() {
+    Row() {
+      SymbolGlyph($r('sys.symbol.line_3_horizontal')).fontSize(20).fontColor([Tokens.text])
+    }
+    .width('100%').height('100%').justifyContent(FlexAlign.Center)
+    .accessibilityText('显示侧栏')
+    .onClick(() => this.onShowSidebar())
+  }
+
+  private onRefreshingChanged(): void {
+    if (!this.refreshing) this.pullRefreshing = false;
+  }
+
+  private triggerButtonRefresh(): void {
+    this.getUIContext().animateTo({ duration: 420, curve: Curve.EaseInOut }, () => { this.refreshSpin += 360; });
+    void this.onRefresh();
+  }
+
+  private navigationOnly(): boolean {
+    return this.status === 'permission-required' || this.status === 'error';
+  }
+
+  private isCompactTools(): boolean {
+    return this.widthVp < 560;
+  }
+
+  private compactItems(): Array<MenuElement> {
+    return [...this.sortItems(), ...this.layoutItems(), { value: '刷新', action: (): void => { void this.onRefresh(); } }];
+  }
+
+  @Builder
+  private searchCapsule() {
+    Row({ space: Tokens.space2 }) {
+      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([Tokens.textSecondary])
+      TextInput({ placeholder: this.layoutNow() === 'poster' ? '搜索作品和剧集' : '搜索当前目录', text: this.query })
+        .height(Tokens.touchMin)
+        .layoutWeight(1)
+        .backgroundColor(Color.Transparent)
+        .padding({ left: 0, right: 0 })
+        .cancelButton({ style: CancelButtonStyle.INPUT })
+        .onChange((value: string) => { this.query = value; })
+    }
+    .width('100%').height('100%').alignItems(VerticalAlign.Center)
+    .padding({ left: Tokens.space4, right: Tokens.space3 })
+  }
+
+  // Compact widths use search and overflow; wide widths pair a dedicated search capsule with a unified actions capsule.
+  @Builder
+  private toolsCapsule() {
+    Row({ space: Tokens.space1 }) {
+      if (this.isCompactTools()) {
+        SymbolButton({ symbol: $r('sys.symbol.magnifyingglass'), a11yLabel: '搜索视频', onTap: () => {
+          this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.searchExpanded = true; });
+        } })
+        Column() {
+          SymbolButton({ symbol: $r('sys.symbol.dot_grid_1x2'), a11yLabel: '更多', onTap: () => {
+            this.refreshKey();
+            this.moreMenuShown = true;
+          } })
+        }
+        .bindMenu(this.moreMenuShown, this.compactItems(), {
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled),
+          onDisappear: () => { this.moreMenuShown = false; }
+        })
+      } else {
+        ImmersivePressSurface({
+          radius: Tokens.touchMin / 2,
+          fixedWidth: Tokens.touchMin,
+          fixedHeight: Tokens.touchMin,
+          a11yLabel: '刷新',
+          onTap: (): void => this.triggerButtonRefresh()
+        }) {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([Tokens.text])
+            .rotate({ angle: this.refreshSpin })
+        }
+        if (!this.isNetwork) {
+          Column() {
+            ImmersivePressSurface({
+              radius: Tokens.touchMin / 2,
+              fixedWidth: Tokens.touchMin,
+              fixedHeight: Tokens.touchMin,
+              a11yLabel: '排序',
+              onTap: (): void => { this.sortMenuShown = !this.sortMenuShown; }
+            }) {
+              SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([Tokens.text])
+            }
+          }
+          .accessibilityText('排序')
+          .bindMenu(this.sortMenuShown, this.sortItems(), {
+            title: '排序',
+            systemMaterial: immersiveMenuMaterial(this.materialEnabled),
+            onDisappear: () => { this.sortMenuShown = false; }
+          })
+        }
+        Column() {
+          ImmersivePressSurface({
+            radius: Tokens.touchMin / 2,
+            fixedWidth: Tokens.touchMin,
+            fixedHeight: Tokens.touchMin,
+            a11yLabel: '切换布局',
+            onTap: (): void => { this.refreshKey(); this.layoutMenuShown = !this.layoutMenuShown; }
+          }) {
+            SymbolGlyph(this.layoutNow() === 'list' ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'))
+              .fontSize(22).fontColor([Tokens.text])
+          }
+        }
+        .accessibilityText('切换布局')
+        .bindMenu(this.layoutMenuShown, this.layoutItems(), {
+          title: '布局',
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled),
+          onDisappear: () => { this.layoutMenuShown = false; }
+        })
+      }
+    }
+    .width('100%').height('100%').alignItems(VerticalAlign.Center)
+    .padding(this.isCompactTools() ? { left: Tokens.space1, right: Tokens.space1 } : { left: Tokens.space2, right: Tokens.space2 })
+  }
+
+  // Keep crumb hit areas within the path row so they cannot cover the title.
+  @Builder
+  private crumbs() {
+    Scroll(this.crumbScroller) {
+      Row() {
+        Text('根目录').fontSize(Tokens.fontCaption).fontColor(Tokens.accent).height(LINE_VP)
+          .padding({ right: CRUMB_PAD })
+          .onClick(() => this.onNavigate(''))
+        ForEach(breadcrumb(this.path), (c: Crumb, i: number) => {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(CHEVRON_VP).fontColor([Tokens.textSecondary])
+            .margin({ right: Tokens.space1 })
+          Text(c.name).fontSize(Tokens.fontCaption).maxLines(1).height(LINE_VP)
+            .fontColor(i === breadcrumb(this.path).length - 1 ? Tokens.textSecondary : Tokens.accent)
+            .padding({ right: CRUMB_PAD })
+            .enabled(i !== breadcrumb(this.path).length - 1)
+            .onClick(() => this.onNavigate(c.path))
+        }, (c: Crumb, _index: number) => c.path)
+      }
+      .height(LINE_VP).alignItems(VerticalAlign.Center)
+      .onAreaChange(() => { this.crumbScroller.scrollEdge(Edge.End); }) // the current folder is always in view
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(CRUMB_FADE_VP) })
+    .height(LINE_VP)
+  }
+
+  @Builder
+  private body() {
+    Scroll(this.bodyScroller) {
+      Column({ space: Tokens.space3 }) {
+        if (this.query.trim() !== '' && this.shownVideos().length === 0 && this.shownFolders().length === 0) {
+          Column() {
+            EmptyState({ symbol: $r('sys.symbol.video_fill'), title: '没有匹配的视频',
+              actionLabel: '清除搜索', onAction: () => this.closeSearch() })
+          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+        } else if (this.layoutNow() !== 'list') {
+          GridRow({
+            columns: 60,
+            gutter: { x: Tokens.space3, y: Tokens.space3 },
+            breakpoints: { value: ['480vp', '720vp', '960vp', '1200vp'], reference: BreakpointsReference.ComponentSize }
+          }) {
+            ForEach(this.shownFolders(), (f: FolderEntry) => {
+              GridCol({ span: this.layoutNow() === 'compact'
+                ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
+                : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
+                FolderTile({ name: f.name, folderCount: f.folderCount ?? -1, videoCount: this.folderVideoCount(f), onTap: () => this.onOpenFolder(f.path) })
+                  .bindContextMenu(this.folderMenu(f.path, f.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+              }
+              .transition(TransitionEffect.OPACITY)
+            }, (f: FolderEntry) => f.path)
+            ForEach(this.shownVideos(), (v: VideoEntry) => {
+              GridCol({ span: this.layoutNow() === 'compact'
+                ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
+                : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
+                Stack({ alignContent: Alignment.TopEnd }) {
+                  VideoTile({
+                    title: v.name,
+                    subtitle: this.infoOf(v.relativePath).subtitle,
+                    badge: this.infoOf(v.relativePath).badge ?? '',
+                    audioBadge: this.infoOf(v.relativePath).audioBadge ?? '',
+                    durationText: this.infoOf(v.relativePath).durationText,
+                    thumbPath: this.infoOf(v.relativePath).thumbPath,
+                    progress: this.infoOf(v.relativePath).progress,
+                    completed: this.infoOf(v.relativePath).completed,
+                    showProgressBar: true,
+                    opening: this.openingVideoKey === v.relativePath,
+                    onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); }
+                  })
+                  if (this.selectionMode) {
+                    SymbolGlyph(this.selectedPaths.includes(v.relativePath)
+                      ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
+                      .fontSize(22).hitTestBehavior(HitTestMode.None)
+                      .accessibilityText(this.selectedPaths.includes(v.relativePath) ? '已选择' : '未选择')
+                      .backgroundColor(Tokens.textSecondary).borderRadius(12)
+                      .fontColor([this.selectedPaths.includes(v.relativePath) ? Tokens.accent : Color.White])
+                      .margin({ top: Tokens.space1, right: Tokens.space1 })
+                  } else {
+                    Button({ type: ButtonType.Circle }) {
+                      SymbolGlyph($r('sys.symbol.more')).fontSize(16).fontColor([Color.White])
+                    }
+                    .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                    .accessibilityText('更多操作')
+                    .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                  }
+                }
+                .bindContextMenu(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+              }
+            }, (v: VideoEntry) => this.entryKey(v.relativePath))
+          }
+        } else {
+          ForEach(this.shownFolders(), (f: FolderEntry) => {
+            ListRow({ symbol: $r('sys.symbol.folder_fill'), title: f.name, trailing: this.folderVideoCount(f) >= 0 ? `${this.folderVideoCount(f)}` : undefined,
+              selected: false, onTap: () => this.onOpenFolder(f.path) })
+                  .bindContextMenu(this.folderMenu(f.path, f.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+              .transition(TransitionEffect.OPACITY)
+          }, (f: FolderEntry) => f.path)
+          ForEach(this.shownVideos(), (v: VideoEntry) => {
+            Row() {
+              ListRow({ symbol: $r('sys.symbol.video_fill'), title: v.name,
+                thumbPath: this.infoOf(v.relativePath).thumbPath, thumbWidth: 72, progress: this.infoOf(v.relativePath).progress ?? 0,
+                badge: this.infoOf(v.relativePath).badge || this.infoOf(v.relativePath).audioBadge || '',
+                detail: this.infoOf(v.relativePath).durationText ?? this.infoOf(v.relativePath).subtitle,
+                trailing: this.infoOf(v.relativePath).completed ? '已看完' : undefined,
+                selecting: this.selectionMode, checked: this.selectedPaths.includes(v.relativePath),
+                selected: this.selectedPaths.includes(v.relativePath),
+                onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); } })
+                .layoutWeight(1)
+              if (this.openingVideoKey === v.relativePath) {
+                LoadingProgress().width(24).height(24).color(Tokens.accent).accessibilityText('正在打开')
+              }
+              if (!this.selectionMode) {
+                Button({ type: ButtonType.Circle }) {
+                  SymbolGlyph($r('sys.symbol.more')).fontSize(20).fontColor([Tokens.textSecondary])
+                }
+                .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                .accessibilityText('更多操作')
+                .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+              }
+            }.width('100%')
+            .bindContextMenu(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+          }, (v: VideoEntry) => this.entryKey(v.relativePath))
+        }
+      }
+      .width('100%')
+      .constraintSize({ minHeight: '100%' }) // a Scroll centres short content; fill it so rows start at the top
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 + (this.selectionMode ? Tokens.touchMin : 0) })
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Off)
+    .opacity(this.contentAlpha)
+    .translate({ x: this.contentOffset })
+    .renderGroup(true)
+    .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  // Placeholder cards with the shape of the current layout; they breathe while the listing loads.
+  @Builder
+  private skeleton() {
+    Scroll() {
+      Column({ space: Tokens.space3 }) {
+        if (this.layoutNow() !== 'list') {
+          GridRow({ columns: 60, gutter: { x: Tokens.space3, y: Tokens.space3 },
+            breakpoints: { value: ['480vp', '720vp', '960vp', '1200vp'], reference: BreakpointsReference.ComponentSize } }) {
+            ForEach(this.skeletonItems(), (i: number) => {
+              GridCol({ span: this.layoutNow() === 'compact'
+                ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
+                : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
+                Column({ space: Tokens.space2 }) {
+                  Column().width('100%').aspectRatio(this.layoutNow() === 'poster' ? 2 / 3 : 16 / 9).borderRadius(Tokens.radiusL).backgroundColor(Tokens.surface)
+                  Column().width('70%').height(14).borderRadius(7).backgroundColor(Tokens.surface)
+                }.alignItems(HorizontalAlign.Start)
+              }
+            }, (i: number) => `${i}`)
+          }
+        } else {
+          ForEach(this.skeletonItems(), (i: number) => {
+            Row({ space: Tokens.space3 }) {
+              Column().width(72).aspectRatio(16 / 9).borderRadius(Tokens.radiusM).backgroundColor(Tokens.surface)
+              Column().layoutWeight(1).height(14).borderRadius(7).backgroundColor(Tokens.surface)
+            }.width('100%').padding(Tokens.space2)
+          }, (i: number) => `${i}`)
+        }
+      }
+      .width('100%')
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 })
+      .opacity(this.pulse)
+      .animation({ duration: Motion.fadeNormal * 4, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate })
+      .onAppear(() => { this.pulse = 0.45; })
+      .onDisAppear(() => { this.pulse = 1; })
+    }
+    .width('100%').height('100%').enableScrollInteraction(false).scrollBar(BarState.Off)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  private skeletonItems(): Array<number> {
+    const items: Array<number> = [];
+    for (let i = 0; i < SKELETON_COUNT; i++) items.push(i);
+    return items;
+  }
+
+  // Two floating glass capsules over the full-height list: content scrolls beneath them.
+  @Builder
+  private topBar() {
+    Row({ space: Tokens.space3 }) {
+      if (this.selectionMode) {
+        Row({ space: Tokens.space1 }) {
+          Button('完成').height(Tokens.touchMin).onClick(() => this.exitSelection())
+          Text(this.fileActionBusy ? '处理中…' : `已选 ${this.selectedPaths.length} 项`)
+            .layoutWeight(1).textAlign(TextAlign.Center).fontColor(Tokens.text)
+          Button(this.selectedPaths.length === this.scopePaths.length ? '取消全选' : '全选')
+            .height(Tokens.touchMin).onClick(() => {
+              this.selectedPaths = this.selectedPaths.length === this.scopePaths.length ? [] : this.scopePaths.slice();
+            })
+        }.width('100%').height(HEADER_VP).backgroundColor(Tokens.bg).enabled(!this.fileActionBusy)
+      } else if (!this.navigationOnly() && this.isCompactTools() && this.searchExpanded) {
+        Column() {
+          GlassSurface({ radius: HEADER_VP / 2, translucent: true, interactive: true }) {
+            Row({ space: Tokens.space2 }) {
+              TextInput({ placeholder: this.layoutNow() === 'poster' ? '搜索作品和剧集' : '搜索当前目录', text: this.query }).layoutWeight(1).defaultFocus(true)
+                .height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                .cancelButton({ style: CancelButtonStyle.INPUT })
+                .onChange((value: string) => { this.query = value; })
+              Button('取消').height(Tokens.touchMin).onClick(() => this.closeSearch())
+            }.width('100%').height(HEADER_VP).padding({ left: Tokens.space3, right: Tokens.space3 })
+          }
+        }
+        .width('100%')
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+          .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }).animation({ curve: Motion.springList })))
+      } else {
+        if (this.showBack) {
+          Row() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.backButton() } }
+            .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
+        }
+        if (this.showSidebarButton) {
+          Row() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.sidebarButton() } }
+            .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
+            .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+              .combine(TransitionEffect.scale({ x: 0.85, y: 0.85 }).animation({ curve: Motion.springPanel })))
+        }
+        Row() { // takes the space left of the tools capsule; the capsule inside hugs its content, left-aligned
+          GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, fitWidth: true, translucent: true, interactive: true }) { this.titleCapsule() }
+        }
+        .layoutWeight(1)
+        .height(HEADER_VP)
+        .justifyContent(FlexAlign.Start)
+        if (!this.navigationOnly()) {
+          if (!this.isCompactTools()) {
+            Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.searchCapsule() } }
+              .width(SEARCH_VP).flexShrink(0).height(HEADER_VP)
+          }
+          Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.toolsCapsule() } }
+            .width(this.isCompactTools() ? NARROW_TOOLS_VP : (this.isNetwork ? NETWORK_ACTIONS_VP : ACTIONS_VP)).flexShrink(0).height(HEADER_VP)
+        }
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+    .padding({ left: Tokens.space3, right: Tokens.space3, top: this.topInset + Tokens.space3 })
+    .zIndex(2)
+    .onAreaChange((_old: Area, area: Area) => { this.barHeight = Number(area.height); })
+  }
+
+  @Builder
+  private batchBar() {
+    Row() {
+      GlassSurface({ radius: Tokens.radiusL, fitWidth: true }) {
+        Row({ space: Tokens.space2 }) {
+          Button('标记已看').height(Tokens.touchMin).fontSize(Tokens.fontCaption).onClick(() => this.batch(true))
+          Button('标记未看').height(Tokens.touchMin).fontSize(Tokens.fontCaption).onClick(() => this.batch(false))
+          Button('删除').height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.danger).backgroundColor(Tokens.card).onClick(() => this.batch())
+        }.padding({ left: Tokens.space2, right: Tokens.space2, top: Tokens.space1, bottom: Tokens.space1 })
+      }
+    }
+    .enabled(!this.fileActionBusy && this.selectedPaths.length > 0)
+    .width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Bottom)
+    .padding({ bottom: this.bottomInset + Tokens.space3 }).hitTestBehavior(HitTestMode.Transparent).zIndex(3)
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.status === 'permission-required') {
+        Column() {
+          EmptyState({ symbol: $r('sys.symbol.lock_fill'), title: '需要重新授权此文件夹', actionLabel: '重新授权',
+            onAction: () => this.onReauthorize() })
+        }.width('100%').height('100%').padding({ top: this.barHeight }).justifyContent(FlexAlign.Center)
+      } else if (this.status === 'error') {
+        Column() {
+          if (this.isNetwork) {
+            EmptyState({ symbol: $r('sys.symbol.info_circle_fill'), title: this.message,
+              actionLabel: '重试', secondaryLabel: '编辑服务器',
+              onAction: () => this.onRetry(), onSecondary: () => this.onEditServer() })
+          } else {
+            EmptyState({ symbol: $r('sys.symbol.info_circle_fill'), title: this.message, actionLabel: '回到根目录',
+              onAction: () => this.onRootFallback() })
+          }
+        }.width('100%').height('100%').padding({ top: this.barHeight }).justifyContent(FlexAlign.Center)
+      } else if (this.status === 'loading' || this.view.exists) {
+        if (this.status === 'loading') {
+          this.skeleton()
+        } else {
+          Refresh({ refreshing: $$this.pullRefreshing }) {
+            if (this.view.videos.length === 0 && this.view.folders.length === 0 && !this.showingCachedPoster()) {
+              Column({ space: Tokens.space3 }) {
+                SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(48).fontColor([Tokens.textSecondary])
+                Text('此文件夹里没有视频').fontSize(Tokens.fontTitle).fontColor(Tokens.textSecondary)
+              }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+            } else if (this.layoutNow() === 'poster' || this.showingCachedPoster()) {
+              PosterWallView({
+                data: this.posterRows, widthVp: this.widthVp,
+                topPadding: this.barHeight + Tokens.space3 + (this.offlinePoster ? Tokens.touchMin + Tokens.space2 : 0),
+                bottomPadding: this.bottomInset + Tokens.space6, openingVideoKey: this.openingVideoKey,
+                onVisible: (g: PosterGroup) => this.requestGroupPoster(g),
+                onHidden: (g: PosterGroup) => this.session?.cancelQueued(g.matchKey),
+                onDetail: (g: PosterGroup) => this.onOpenDetail(g, this.session?.matchOf(g.matchKey)),
+                onFolder: (path: string) => this.onOpenFolder(path),
+                onPlay: (path: string) => this.onPlay(path),
+                menu: this.posterMenu.bind(this)
+              })
+                .opacity(this.contentAlpha).translate({ x: this.contentOffset })
+                .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+            } else {
+              this.body()
+            }
+          }
+          .width('100%').height('100%')
+          .pullDownRatio(0.6).pullToRefresh(!this.selectionMode)
+          .onRefreshing((): void => {
+            if (this.selectionMode || this.refreshing) return;
+            this.pullRefreshing = true;
+            void Promise.resolve().then(() => this.alive ? this.onRefresh() : undefined).finally((): void => {
+              if (this.alive && !this.refreshing) this.pullRefreshing = false;
+            });
+          })
+        }
+        if (this.offlinePoster && this.showingCachedPoster()) {
+          Row() {
+            GlassSurface({ radius: Tokens.radiusM, fitWidth: true }) {
+              Row({ space: Tokens.space2 }) {
+                Text('当前显示离线缓存').fontSize(Tokens.fontCaption).fontColor(Tokens.text)
+                Button('重试').height(Tokens.touchMin).onClick(() => { void this.onRefresh(); })
+              }
+              .padding({ left: Tokens.space3, right: Tokens.space2 })
+            }
+          }
+          .width('100%').justifyContent(FlexAlign.Center)
+          .padding({ top: this.barHeight + Tokens.space2 })
+          .hitTestBehavior(HitTestMode.Transparent).zIndex(2)
+        } else if (this.posterNetworkFailed && this.layoutNow() === 'poster') {
+          Row() {
+            PosterFailureCapsule({
+              message: '无法连接 TMDB',
+              onDismiss: () => { this.posterNetworkFailed = false; }
+            })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .padding({ top: this.barHeight + Tokens.space2 })
+          .hitTestBehavior(HitTestMode.Transparent)
+          .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+            .combine(TransitionEffect.translate({ y: -8 }).animation({ curve: Motion.springList })))
+          .zIndex(2)
+        }
+      }
+      if (this.topInset > 0) { // HomePage skips its own top fade then; explicit zIndex keeps it above the list, below the capsules
+        Column().width('100%').height(this.topInset + Tokens.space6).zIndex(1).hitTestBehavior(HitTestMode.Transparent)
+          .linearGradient({ direction: GradientDirection.Bottom, colors: [[Tokens.bg, 0.0], [Tokens.bgClear, 1.0]] })
+      }
+      this.topBar()
+      if (this.selectionMode) this.batchBar()
+    }
+    .width('100%')
+    .height('100%')
+    .onAreaChange((_old: Area, area: Area) => { this.widthVp = Number(area.width); })
+  }
+}

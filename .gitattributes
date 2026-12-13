@@ -1,0 +1,11 @@
+# Normalise line endings to LF in the working tree.
+#
+# The verify-*.mjs scripts pin several files by raw-byte SHA-256 (see the
+# protectedHashes maps). Those digests are computed over the working copy as
+# readFileSync returns it, which does NOT normalise line endings. With
+# core.autocrlf=true and no attributes file, a fresh checkout on Windows
+# produces CRLF and every baseline fails, even though no source changed.
+#
+# text=auto is required rather than a blanket "text": this repository tracks
+# binaries (.jpeg, .app, .hap, .zip, .p7b) that must never be converted.
+* text=auto eol=lf

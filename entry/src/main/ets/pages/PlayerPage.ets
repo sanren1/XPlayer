@@ -1,0 +1,2320 @@
+import router from '@ohos.router';
+import { Motion } from '../theme/Motion';
+import { common } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { Player } from '@mpv-ohos/mpv-arkts';
+import { MediaItem } from '../media/MediaItem';
+import { BtStreamPlayback, btPlayerPlayback, noteBtPlayerPosition, stopBtPlayerPlayback } from '../media/BtStreamSession';
+import {
+  AutoHideBlockers,
+  autoNextState,
+  clampSeekPosition,
+  ControlsAutoHideMachine,
+  formatPlaybackTime,
+  SeekCommitCoordinator,
+  shouldRevealControlsForError,
+  stepPlaylistIndex,
+  TimeoutDriver
+} from '../player/PlayerControlsModel';
+import {
+  ControllerPlayerPresenter,
+  createEmptyPlayerControlsSnapshot,
+  PlayerControlsSnapshot,
+  PlayerDisplayOrientation,
+  SystemControlLevels,
+  SystemControls
+} from '../player/PlayerControlsPresenter';
+import { systemControlsForPage } from '../player/WindowSystemControls';
+import { PlayerEngineId } from '../player/PlayerEngine';
+import { PlayerController } from '../player/PlayerController';
+import { isPlayerAbilityBackground, PlayerAvSessionAdapter } from '../player/PlayerAvSessionAdapter';
+import { PipControlHandlers, PlayerPipController } from '../player/PlayerPipController';
+import { createLocalPlayerController } from '../player/PlayerRuntime';
+import { WebDavPlaybackLeaseRegistry } from '../media/WebDavPlaybackLease';
+import {
+  pickPreferredAudioTrack,
+  pickPreferredSubtitleTrack,
+  TrackDescriptor,
+  TrackSubtitleCommandContext,
+  TrackSubtitleCommandPort,
+  TrackSubtitlePresenter,
+  TrackSubtitleSnapshot
+} from '../player/TrackSubtitleModel';
+import { MpvTrackSnapshot, MpvTrackSubtitlePort } from '../player/MpvTrackSubtitlePort';
+import { Anime4kShaderFiles } from '../player/Anime4kShaderFiles';
+import { anime4kLabel } from '../player/Anime4kShaderManager';
+import { PlayerState } from '../player/PlayerState';
+import {
+  abLoopRange,
+  activeChapterIndex,
+  canSeekByGesture,
+  ChapterSnapResult,
+  CLOSED_MENU,
+  decodeLabel,
+  doubleTapPlaybackFeedback,
+  formatAudioBadge,
+  formatColorGamutTag,
+  formatPlayerInfoLine,
+  aspectLabel,
+  errorSummary,
+  MpvRenderStats,
+  PlaybackTapFeedback,
+  PlayerErrorKind,
+  openMenuSubPage,
+  PlayerChapter,
+  PlayerMenuRoot,
+  PlayerMenuState,
+  PlayerMenuSubPage,
+  SLEEP_END_OF_EPISODE,
+  snapSeekToChapter,
+  stepBackMenu,
+  supportsBackgroundPlayback,
+  TapZone,
+  toggleMenuRoot,
+  VideoAspectMode,
+  fittedSurface,
+  videoScaleForMode,
+  pipContentSize,
+  snapZoomScale,
+  clampPan,
+  zoomAnchorPan,
+  DEFAULT_MPV_PLAYBACK_AUDIO,
+  MpvPlaybackAudio,
+  boostedSliderValue
+} from '../player/PlayerUiModel';
+import { DocumentViewSubtitlePicker } from '../media/DocumentViewSubtitlePicker';
+import { SubtitleLanguagePreference } from '../data/PreferencesModel';
+import { fileNameOfUri, SiblingAudioFile } from '../media/LocalSubtitleDiscovery';
+import { DocumentViewPickerAdapter } from '../media/DocumentPickerAdapter';
+import { findSiblingSubtitleUris } from '../media/LocalFolderRepository';
+import { PlaybackHistoryStore } from '../data/PlaybackHistory';
+import { NetworkProgressStore } from '../data/NetworkProgressStore';
+import { PlaybackCheckpointGate, PlaybackHistoryRecord, VideoPlaybackPreferences } from '../data/PlaybackHistoryModel';
+import { resumePositionOf, shouldSavePosition, worthRemembering } from '../data/HomePageModel';
+import { continueFrameKey } from '../data/MediaInfoModel';
+import { MediaInfoProbe } from '../media/MediaInfoProbe';
+import { PreferencesLoadResult, PreferencesStore } from '../data/Preferences';
+import { FolderTrackEntry, TrackChoice, choiceOf, parentFolderKey, pickTrack } from '../data/FolderTrackModel';
+import { saveFolderChoice } from '../data/FolderTracks';
+import { IntroOutroEntry, IntroOutroStep, introOutroOf, introOutroStep, introSkipTarget, noticeDue } from '../data/IntroOutroModel';
+import { saveIntroOutro } from '../data/IntroOutros';
+import { AppPreferences, Anime4kPreset, DecodeMode, DEFAULT_PREFERENCES, InterpolationMode, NETWORK_BUFFER_DEFAULT_MB, SUBTITLE_FONT_SIZE_DEFAULT, withPreferences } from '../data/PreferencesModel';
+import { beginDiagnosticSession, currentDiagnosticCorrelationId, recordDiagnostic } from '../diagnostics/DiagnosticLog';
+import { PlayerOverlay } from '../components/player/PlayerOverlay';
+import { PlayerErrorCard } from '../components/player/PlayerErrorCard';
+import { PlayerGestureLayer } from '../components/player/PlayerGestureLayer';
+import { publishMaterialPreferences } from '../components/GlassSurface';
+import { PlayerKeyAction, resolvePlayerKeyAction } from '../player/PlayerKeymapModel';
+import { EXTENDED_PLAYBACK_SPEEDS } from '../player/PlayerUiModel';
+
+const PLAYER_CANVAS: ResourceColor = '#080B10';
+const CONTROL_HIDE_DELAY_MS: number = 3500;
+const ORIENTATION_OPTIONS: ReadonlyArray<PlayerDisplayOrientation> = ['automatic', 'landscape', 'portrait'];
+const ASPECT_OPTIONS: ReadonlyArray<VideoAspectMode> = ['fit', 'fill', 'wide'];
+const LIVE_SEEK_THROTTLE_MS: number = 180;
+const LIVE_SEEK_MIN_DELTA_MS: number = 400;
+
+interface PlayerRoute {
+  readonly media: MediaItem;
+  readonly engineId: PlayerEngineId;
+  readonly resumePositionMs?: number;
+  readonly rememberPlaybackPosition: boolean;
+  readonly historyEntry: boolean;
+  readonly playlist?: ReadonlyArray<MediaItem>;
+  readonly playlistIndex?: number;
+  readonly folderKey?: string;
+}
+
+class AvSurfaceController extends XComponentController {
+  private readonly onCreated: (surfaceId: string) => void;
+  private readonly onDestroyed: (surfaceId: string) => void;
+
+  constructor(onCreated: (surfaceId: string) => void, onDestroyed: (surfaceId: string) => void) {
+    super();
+    this.onCreated = onCreated;
+    this.onDestroyed = onDestroyed;
+  }
+
+  override onSurfaceCreated(surfaceId: string): void {
+    this.onCreated(surfaceId);
+  }
+
+  override onSurfaceDestroyed(surfaceId: string): void {
+    this.onDestroyed(surfaceId);
+  }
+}
+
+@Entry
+@Component
+struct PlayerPage {
+  private injectedSystemControls: SystemControls = systemControlsForPage();
+  @StorageLink('homeTopInsetVp') private playerTopInsetVp: number = 0;
+  @StorageLink('homeBottomInsetVp') private playerBottomInsetVp: number = 0;
+  @StorageLink('homeLeftInsetVp') private playerLeftInsetVp: number = 0;
+  @StorageLink('homeRightInsetVp') private playerRightInsetVp: number = 0;
+  @State private presentation: PlayerControlsSnapshot = createEmptyPlayerControlsSnapshot();
+  @State private infoLine: string = '';
+  @State private colorTag: string = '';
+  @State private audioBadge: string = '';
+  @State private chapters: Array<PlayerChapter> = [];
+  private chapterGeneration: number = -1;
+  private visualGeneration: number = -1;
+  private enhancementsGeneration: number = -1;
+  @State private decodeText: string = '';
+  @State private decodeMode: DecodeMode = 'auto';
+  @State private anime4kPreset: Anime4kPreset = 'off';
+  @State private interpolationMode: InterpolationMode = 'off';
+  @State private showStatsOverlay: boolean = false;
+  @State private renderStats: MpvRenderStats | undefined = undefined;
+  @State private subtitleFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
+  @State private subtitlePos: number = 100;
+  @State private subtitleAssOverride: boolean = false;
+  @State private subtitleCodepage: string = 'auto';
+  @State private secondarySubtitleTrackId: string | null = null;
+  private autoSubtitleGeneration: number = -1;
+  private networkSubtitleGeneration: number = -1;
+  private shaderFiles: Anime4kShaderFiles | undefined = undefined;
+  private statsTimerId: number | undefined = undefined;
+  @State private aspectMode: VideoAspectMode = 'fit';
+  @State private audioDelayMs: number = 0;
+  @State private mpvAudio: MpvPlaybackAudio = DEFAULT_MPV_PLAYBACK_AUDIO;
+  @State private videoScale: number = 1;
+  @State private surfaceWidth: number = 0;
+  @State private surfaceHeight: number = 0;
+  @State private zoomScale: number = 1;
+  @State private panX: number = 0;
+  @State private panY: number = 0;
+  @State private abLoopA: number = -1;
+  @State private abLoopB: number = -1;
+  @State private repeatOne: boolean = false;
+  @State private sleepMinutes: number = 0;
+  private sleepTimerId: number | undefined = undefined;
+  @State private menuState: PlayerMenuState = CLOSED_MENU;
+  @State private routeError: string = '';
+  @State private historyRouteError: boolean = false;
+  @State private historyReselecting: boolean = false;
+  @State private playlistBusy: boolean = false;
+  @State private mpvSurfaceReady: boolean = false;
+  @State private openingBoot: boolean = false;
+  @State private bufferedMs: number = 0;
+  @State private bufferSpeedText: string = '';
+  private gestureOsdTimer: number = -1;
+  @State private osdText: string = '';
+  @State private osdMeterKind: '' | 'brightness' | 'volume' = '';
+  @State private osdMeterPercent: number = 0;
+  @State private osdMeterMax: number = 100;
+  @State private playbackTapFeedback: PlaybackTapFeedback = '';
+  private lastDoubleTapAt: number = 0;
+  private lastDoubleTapZone: TapZone | '' = '';
+  private doubleTapAccumSec: number = 0;
+  private seekStartPosMs: number = 0;
+  private playbackTapPending: boolean = false;
+  @State private ended: boolean = false;
+  @State private autoNext: boolean = false;
+  @State private gesturesEnabled: boolean = true;
+  @State private trackSnapshot: TrackSubtitleSnapshot = new TrackSubtitlePresenter(new MpvTrackSubtitlePort()).getSnapshot();
+
+  @State private avSurfaceMounted: boolean = false;
+  private readonly avSurfaceController: XComponentController = new AvSurfaceController(
+    (surfaceId: string): void => this.onAvSurfaceLoad(surfaceId),
+    (surfaceId: string): void => this.onAvSurfaceDestroy(surfaceId)
+  );
+  private avSurfaceId: string = '';
+  private avSurfaceWaiter: ((ready: boolean) => void) | undefined = undefined;
+  private mpvSurfaceController: Player | undefined = undefined;
+  private readonly pipController: PlayerPipController = new PlayerPipController();
+  @State private pipSupported: boolean = false;
+  @State private pipActive: boolean = false;
+  // True from the PiP request until it ends: the surface is shown unscaled so the small window keeps the video ratio.
+  @State private pipLayout: boolean = false;
+  private pipRequested: boolean = false;
+  private pageShown: boolean = true;
+  private engineSwitchPending: boolean = false;
+  private retryInFlight: boolean = false;
+  private leavingPlayback: boolean = false;
+  private readonly avSessionAdapter: PlayerAvSessionAdapter = new PlayerAvSessionAdapter();
+  private readonly trackCommandPort: MpvTrackSubtitlePort = new MpvTrackSubtitlePort();
+  private readonly trackPresenter: TrackSubtitlePresenter = new TrackSubtitlePresenter(this.trackCommandPort as TrackSubtitleCommandPort);
+  private readonly subtitlePicker: DocumentViewSubtitlePicker = new DocumentViewSubtitlePicker();
+  private readonly videoPicker: DocumentViewPickerAdapter = new DocumentViewPickerAdapter();
+  private readonly controller: PlayerController = createLocalPlayerController(
+    (): string => this.avSurfaceId,
+    (player: Player | undefined): void => {
+      this.mpvSurfaceController = player;
+      this.mpvSurfaceReady = player !== undefined;
+      this.trackCommandPort.attachPlayer(player);
+    },
+    (): void => this.trackCommandPort.releaseExternalAudio()
+  );
+  private readonly presenter: ControllerPlayerPresenter = new ControllerPlayerPresenter(this.controller, this.injectedSystemControls);
+  @State private routePlaylist: Array<MediaItem> = [];
+  @State private routePlaylistIndex: number = -1;
+  private routeMedia: MediaItem | undefined = undefined;
+  private routeFolderKey: string | undefined = undefined;
+  private routeEngineId: PlayerEngineId | undefined = undefined;
+  private routeResumePositionMs: number | undefined = undefined;
+  private routeHasResume: boolean = false;
+  private historyOpenPending: boolean = false;
+  private rememberPlaybackPosition: boolean = true;
+  private btStream: boolean = false;
+  private openStarted: boolean = false;
+  private readonly seekCoordinator: SeekCommitCoordinator = new SeekCommitCoordinator();
+  private readonly checkpointGate: PlaybackCheckpointGate = new PlaybackCheckpointGate(10000);
+  private historyStore: PlaybackHistoryStore | undefined = undefined;
+  private pendingNoticeGeneration: number | undefined = undefined;
+  private pendingResumeNoticeMs: number | undefined = undefined;
+  @State private notice: string = '';
+  @State private noticeActionLabel: string = '';
+  private noticeAction: (() => void) | undefined = undefined;
+  private networkProgressStore: NetworkProgressStore | undefined = undefined;
+  private lastNetworkProgressAt: number = 0;
+  private currentVideoHistory: PlaybackHistoryRecord | undefined = undefined;
+  private currentVideoPrefs: VideoPlaybackPreferences | undefined = undefined;
+  private appliedPrefsGeneration: number = -1;
+  private preferencesLoaded: Promise<void> = Promise.resolve();
+  private prefs: AppPreferences = DEFAULT_PREFERENCES;
+  @State private introOutro: IntroOutroEntry | undefined = undefined;
+  private lastPersistedFingerprint: string = '';
+  private autoHideMachine: ControlsAutoHideMachine | undefined = undefined;
+  private lockAutoHideTimer: number | undefined = undefined;
+  private lastAutoHideBlockerKey: string = '';
+  private lastSystemBarsVisible: boolean | undefined = undefined;
+  private unsubscribePresenter: (() => void) | undefined = undefined;
+  private unsubscribeTrackPresenter: (() => void) | undefined = undefined;
+  private unsubscribeController: (() => void) | undefined = undefined;
+  private trackSessionKey: string = '';
+  private pageActive: boolean = false;
+  private subtitlePickerInFlight: boolean = false;
+  private teardownPending: boolean = false;
+  private teardownCompleted: boolean = false;
+  private completedGeneration: number | undefined = undefined;
+  private introHandled: number | undefined = undefined;
+  private speedBeforeLongPress: number | undefined = undefined;
+  private osdClearTimer: number | undefined = undefined;
+  private noticeClearTimer: number | undefined = undefined;
+  private lastLiveSeekAtMs: number = 0;
+  private lastLiveSeekPosMs: number = -1;
+  private liveSeekInFlight: boolean = false;
+  private lastMetaKey: string = '';
+  private lastPipKey: string = '';
+  private wasPlayingBeforeSeek: boolean = false;
+  private canvasWidthVp: number = 0;
+  private canvasHeightVp: number = 0;
+
+  aboutToAppear(): void {
+    beginDiagnosticSession();
+    recordDiagnostic({ level: 'info', category: 'page', eventCode: 'PAGE_APPEAR' });
+    this.pageActive = true;
+    const route = this.readRoute();
+    if (route === undefined) {
+      this.routeError = '播放页面参数无效，请从首页选择视频和播放引擎。';
+      return;
+    }
+    this.routeError = '';
+    this.routeMedia = route.media;
+    this.btStream = btPlayerPlayback(route.media.uri) !== undefined;
+    const netId = WebDavPlaybackLeaseRegistry.progressIdentity(route.media.uri);
+    this.routeFolderKey = route.folderKey ?? (netId !== undefined
+      ? `net:${netId.serverId}:${netId.path.substring(0, Math.max(0, netId.path.lastIndexOf('/')))}`
+      : parentFolderKey(route.media.uri));
+    this.routeEngineId = route.engineId;
+    this.avSurfaceMounted = route.engineId === 'avplayer';
+    this.routeResumePositionMs = route.resumePositionMs;
+    this.routePlaylist = route.playlist ? route.playlist.slice() : [];
+    this.routePlaylistIndex = route.playlistIndex ?? -1;
+    this.routeHasResume = route.resumePositionMs !== undefined;
+    this.historyOpenPending = route.historyEntry || this.routeHasResume;
+    this.historyRouteError = false;
+    this.rememberPlaybackPosition = route.rememberPlaybackPosition;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      const ctx: common.UIAbilityContext = hostContext as common.UIAbilityContext;
+      this.historyStore = new PlaybackHistoryStore(ctx);
+      this.pipSupported = this.pipController.isAvailable();
+      void this.avSessionAdapter.start(ctx, {
+        onPlay: () => this.setSystemPlayback(true),
+        onPause: () => this.setSystemPlayback(false),
+        onPlayNext: () => { void this.movePlaylist(1, true); },
+        onPlayPrevious: () => { void this.movePlaylist(-1, true); },
+        onSeek: (positionMs: number) => {
+          if (!this.canUseSystemPlayback() || !Number.isFinite(positionMs) || positionMs < 0) return;
+          void this.presenter.commitSeek(positionMs).catch((): void => {});
+        }
+      });
+      this.shaderFiles = new Anime4kShaderFiles(ctx);
+      this.preferencesLoaded = new PreferencesStore(ctx).load().then((loaded: PreferencesLoadResult): void => {
+        if (!this.pageActive) return;
+        this.prefs = loaded.settings;
+        WebDavPlaybackLeaseRegistry.setDefaultBufferMb(loaded.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB);
+        this.introOutro = this.routeFolderKey === undefined ? undefined : introOutroOf(loaded.settings.introOutros, this.routeFolderKey);
+        this.gesturesEnabled = loaded.settings.gesturesEnabled ?? true;
+        this.decodeMode = loaded.settings.decodeMode ?? 'auto';
+        this.anime4kPreset = loaded.settings.anime4kPreset ?? 'off';
+        this.interpolationMode = loaded.settings.interpolationMode ?? 'off';
+        this.showStatsOverlay = loaded.settings.showStatsOverlay ?? false;
+        this.subtitleFontSize = loaded.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
+        this.trackCommandPort.setPreferredDecodeMode(this.decodeMode);
+        this.trackCommandPort.applySubtitleStyle(loaded.settings);
+        this.trackCommandPort.setInterpolation(this.interpolationMode);
+        this.mpvAudio = this.trackCommandPort.resetPlaybackAudio(loaded.settings);
+        void this.applyAnime4kPreset(this.anime4kPreset);
+        if (this.mpvSurfaceReady) this.trackCommandPort.setDecodeMode(this.decodeMode);
+        this.syncStatsPolling();
+        publishMaterialPreferences(loaded.settings.immersiveMaterialEnabled ?? true,
+          loaded.settings.immersiveMaterialLevel ?? 'adaptive');
+      }).catch((): void => { this.openingBoot = false; });
+    }
+    this.presentation = this.presenter.getSnapshot();
+    void this.injectedSystemControls.readCurrentLevels?.().then((levels: SystemControlLevels): void => {
+      if (this.pageActive) this.presenter.syncInitialSystemLevels(levels.brightnessPercent, levels.volumePercent);
+    }).catch((): void => { this.openingBoot = false; });
+    const timerDriver: TimeoutDriver = {
+      schedule: (callback: () => void, delayMs: number): number => setTimeout(callback, delayMs),
+      cancel: (handle: number): void => clearTimeout(handle)
+    };
+    this.autoHideMachine = new ControlsAutoHideMachine(timerDriver, (): void => {
+      recordDiagnostic({ level: 'debug', category: 'page', eventCode: 'CONTROLS_AUTO_HIDE', state: 'success' });
+      if (this.pageActive) this.presenter.setControlsVisible(false);
+    });
+    this.unsubscribePresenter = this.presenter.subscribe((snapshot: PlayerControlsSnapshot): void => {
+      this.presentation = snapshot;
+      this.syncSystemBars(snapshot.controlsVisible && !snapshot.locked);
+      if (this.pageActive && shouldRevealControlsForError(snapshot.phase, snapshot.controlsVisible)) {
+        this.presenter.setControlsVisible(true);
+        this.lastAutoHideBlockerKey = '';
+      }
+      if (this.historyOpenPending && snapshot.phase === 'error') {
+        this.historyOpenPending = false;
+        this.historyRouteError = true;
+      } else if (this.historyOpenPending &&
+        (snapshot.phase === 'ready' || snapshot.phase === 'playing' || snapshot.phase === 'paused' || snapshot.phase === 'buffering')) {
+        this.historyOpenPending = false;
+        this.historyRouteError = false;
+      }
+      this.refreshAutoHide();
+      if (snapshot.engineId !== undefined && snapshot.engineId !== this.routeEngineId) {
+        this.routeEngineId = snapshot.engineId;
+      }
+    });
+    void this.presenter.setFullscreen(true);
+    this.unsubscribeTrackPresenter = this.trackPresenter.subscribe((snapshot: TrackSubtitleSnapshot): void => {
+      if (this.pageActive) this.trackSnapshot = snapshot;
+    });
+    this.trackCommandPort.setListener((snapshot: MpvTrackSnapshot | undefined): void => {
+      if (!this.pageActive || snapshot === undefined) return;
+      const context: TrackSubtitleCommandContext | undefined = this.trackPresenter.getCommandContext();
+      if (context !== undefined && context.engineId === 'mpv') {
+        if (snapshot.hasDiscoveredTracks && this.trackPresenter.applyDiscoveredTracks(context,
+          snapshot.audio.concat(snapshot.externalAudio), snapshot.subtitles)) {
+          void this.restoreVideoPreferences(this.controller.getState(), snapshot);
+        }
+      }
+    });
+    this.trackCommandPort.setChapterListener(() => {
+      const state: PlayerState = this.controller.getState();
+      if (this.pageActive && state.engineId === 'mpv' && state.generation === this.chapterGeneration) {
+        this.chapters = this.trackCommandPort.readChapters();
+      }
+    });
+    this.unsubscribeController = this.controller.subscribe((state: PlayerState): void => {
+      this.syncScreenAwake(state);
+      if (state.generation !== this.visualGeneration) {
+        this.visualGeneration = state.generation;
+        this.zoomScale = 1;
+        this.panX = 0;
+        this.panY = 0;
+        this.abLoopA = -1;
+        this.abLoopB = -1;
+        this.trackCommandPort.clearAbLoop();
+        if (this.routeMedia !== undefined) WebDavPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+      }
+      if (state.media !== undefined) {
+        this.avSessionAdapter.updateMetadata(state.media.id, state.media.title, state.durationMs);
+        this.avSessionAdapter.updatePlaybackState(state.phase, state.positionMs, state.playbackRate);
+      }
+      this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(state), state.phase);
+      this.pipController.updatePlaybackState(state.phase === 'playing' || state.phase === 'buffering');
+      const pipKey: string = `${state.generation}|${state.engineId ?? ''}|${state.phase}|${state.mediaPlaybackInfo.videoWidthPx}x${state.mediaPlaybackInfo.videoHeightPx}`;
+      if (pipKey !== this.lastPipKey) {
+        this.lastPipKey = pipKey;
+        this.preparePip(state);
+      }
+      const metaKey: string = `${state.generation}|${state.engineId ?? ''}|${state.mediaPlaybackInfo.videoWidthPx}x${state.mediaPlaybackInfo.videoHeightPx}|${state.mediaPlaybackInfo.videoCodec}|${state.mediaPlaybackInfo.audioCodec}|${state.mediaPlaybackInfo.videoFrameRateHundredths}|${state.mediaPlaybackInfo.videoBitrateBps}|${state.mediaPlaybackInfo.hdrType}|${state.outputInfo.hardwareDecodeEnabled}|${state.outputInfo.videoOutputPrimaries}`;
+      if (metaKey !== this.lastMetaKey) {
+        this.lastMetaKey = metaKey;
+        this.infoLine = formatPlayerInfoLine(state);
+        this.colorTag = formatColorGamutTag(state);
+        this.audioBadge = formatAudioBadge(state);
+        this.decodeText = decodeLabel(state.outputInfo.hardwareDecodeEnabled);
+        this.recomputeVideoScale(state);
+      }
+      this.syncTrackSession(state);
+      if (this.btStream && state.positionMs > 0 && this.routeMedia !== undefined) {
+        noteBtPlayerPosition(this.routeMedia.uri, state.positionMs, state.durationMs);
+      }
+      if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) void this.persistNetworkProgress(state).catch((): void => {});
+      if (state.engineId === 'mpv' && state.generation !== this.chapterGeneration && this.canRestoreVideoPreferences(state)) {
+        this.chapterGeneration = state.generation;
+        this.chapters = this.trackCommandPort.readChapters();
+      }
+      if (state.engineId === 'mpv' && state.generation !== this.enhancementsGeneration && this.canRestoreVideoPreferences(state)) {
+        // MPV publishes ready after file-loaded; the port also observes FPS reported later.
+        this.enhancementsGeneration = state.generation;
+        this.trackCommandPort.reapplyEnhancements();
+        this.trackCommandPort.refresh();
+        if (state.media !== undefined && !this.btStream) void this.trackCommandPort.discoverExternalAudio(state.media).catch((): void => {});
+      }
+      if (state.engineId === 'mpv' && state.generation !== this.autoSubtitleGeneration && this.canRestoreVideoPreferences(state)) {
+        void this.loadAutoSiblingSubtitles(state);
+      }
+      if (state.engineId === 'mpv' && state.generation !== this.networkSubtitleGeneration &&
+        WebDavPlaybackLeaseRegistry.isLeaseUri(state.media?.uri ?? '') && this.canRestoreVideoPreferences(state)) {
+        this.networkSubtitleGeneration = state.generation;
+        void this.loadNetworkSubtitles(state);
+      }
+      if (state.phase === 'playing') this.completedGeneration = undefined; // replay: re-arm the next real ending
+      if (state.phase !== 'ended' && this.completedGeneration !== state.generation) this.ended = false; // outro keeps its end screen
+      this.applyIntroOutro(state);
+      if (noticeDue(this.pendingNoticeGeneration, state.generation, state.phase === 'playing')) {
+        this.pendingNoticeGeneration = undefined;
+        this.showTopNotice('已跳过片头', '回到片头', (): void => {
+          void this.controller.seek(0).catch((): void => {});
+        }, 3500);
+      } else if (this.pendingResumeNoticeMs !== undefined && state.phase === 'playing') {
+        const resumedMs: number = this.pendingResumeNoticeMs;
+        this.pendingResumeNoticeMs = undefined;
+        this.showTopNotice(`已从 ${formatPlaybackTime(resumedMs)} 继续播放`, '从头播放', (): void => {
+          void this.controller.seek(0).then((): Promise<void> => this.controller.play()).catch((): void => {});
+        }, 3500);
+      }
+      if (state.phase === 'ended') this.handlePlaybackEnded(state);
+      else if (state.phase === 'paused' || state.phase === 'error') void this.persistCurrentPlaybackHistory(true);
+      else if (state.phase === 'playing') void this.persistCurrentPlaybackHistory(false);
+    });
+    this.openWhenReady();
+  }
+
+  private syncScreenAwake(state: PlayerState): void {
+    this.injectedSystemControls.setKeepScreenOn?.(this.pageShown && !this.teardownCompleted &&
+      (state.phase === 'playing' || state.phase === 'buffering'));
+  }
+
+  onPageShow(): void {
+    this.pageShown = true;
+    this.syncScreenAwake(this.controller.getState());
+    this.pageActive = true;
+    this.teardownPending = false;
+    this.syncStatsPolling();
+    recordDiagnostic({ level: 'debug', category: 'page', eventCode: 'PAGE_SHOW',
+      controllerGeneration: this.controller.getState().generation });
+  }
+
+  onPageHide(): void {
+    this.pageShown = false;
+    this.injectedSystemControls.setKeepScreenOn?.(false);
+    this.finishAvSurfaceWait(false);
+    this.autoNext = false;
+    this.handleLongPressEnd();
+    this.stopStatsPolling();
+    this.clearOsdTimer();
+    this.osdText = '';
+    if (!this.subtitlePickerInFlight && !this.pipRequested) {
+      void this.persistCurrentPlaybackHistory(true);
+      if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        void this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      }
+      this.pageActive = false;
+    }
+    recordDiagnostic({ level: 'debug', category: 'page', eventCode: 'PAGE_HIDE',
+      controllerGeneration: this.controller.getState().generation });
+  }
+
+  aboutToDisappear(): void {
+    recordDiagnostic({ level: 'info', category: 'page', eventCode: 'PAGE_DISAPPEAR',
+      controllerGeneration: this.controller.getState().generation });
+    if (this.subtitlePickerInFlight) {
+      this.teardownPending = true;
+      return;
+    }
+    this.teardownPlayer();
+  }
+
+  private handleKeyEvent(event: KeyEvent): void {
+    if (event.type !== KeyType.Down) return;
+    const action: PlayerKeyAction | undefined = resolvePlayerKeyAction(event.keyCode, false);
+    if (action === undefined) return;
+    event.stopPropagation();
+    if (this.presentation.locked) {
+      if (action === 'escape') { this.showControls(); this.showTransientOsd('屏幕已锁定'); }
+      return;
+    }
+    if (action === 'escape') {
+      if (!this.consumeInPageBack()) void this.leavePlayback();
+      return;
+    }
+    if (action === 'toggle-play') { void this.toggleFromDoubleTap(); return; }
+    const stepMs: number = (this.prefs.seekStepSeconds ?? 10) * 1000;
+    if (action === 'seek-back' || action === 'seek-forward') {
+      if (!canSeekByGesture(this.presentation.durationMs)) return;
+      this.ended = false;
+      void this.presenter.skipBy(action === 'seek-back' ? -stepMs : stepMs);
+      this.showTransientOsd(action === 'seek-back' ? `后退 ${Math.round(stepMs / 1000)} 秒` : `前进 ${Math.round(stepMs / 1000)} 秒`);
+      return;
+    }
+    if (action === 'volume-up' || action === 'volume-down') {
+      const maxVol: number = this.presentation.engineId === 'mpv' ? this.mpvAudio.boostPercent : 100;
+      const cur: number = this.presentation.volumePercent ?? 50;
+      const next: number = Math.max(0, Math.min(maxVol, cur + (action === 'volume-up' ? 5 : -5)));
+      this.setVolumeFromUi(next);
+      this.showTransientOsd(`音量 ${next}%`);
+      return;
+    }
+    if (action === 'speed-up' || action === 'speed-down') {
+      const rates: ReadonlyArray<number> = EXTENDED_PLAYBACK_SPEEDS;
+      const idx: number = rates.findIndex((r: number): boolean => Math.abs(r - this.presentation.playbackRate) < 0.02);
+      const nextIdx: number = Math.max(0, Math.min(rates.length - 1, (idx >= 0 ? idx : 2) + (action === 'speed-up' ? 1 : -1)));
+      const nextRate: number = rates[nextIdx];
+      void this.presenter.setPlaybackRate(nextRate);
+      this.showTransientOsd(`${nextRate}×`);
+      return;
+    }
+    if (action === 'screenshot') { void this.saveScreenshot(); return; }
+    if (action === 'cycle-aspect') {
+      const i: number = ASPECT_OPTIONS.indexOf(this.aspectMode);
+      const nextMode: VideoAspectMode = ASPECT_OPTIONS[(i + 1) % ASPECT_OPTIONS.length];
+      this.setAspectMode(nextMode);
+      return;
+    }
+    if (action === 'cycle-subtitle' && this.trackSnapshot.subtitles.tracks.length > 0) {
+      const tracks: ReadonlyArray<TrackDescriptor> = this.trackSnapshot.subtitles.tracks;
+      const curIdx: number = tracks.findIndex((t: TrackDescriptor): boolean => t.id === this.trackSnapshot.selectedSubtitleTrackId);
+      const nextTrack: TrackDescriptor = tracks[(curIdx + 1) % tracks.length];
+      void this.trackPresenter.selectSubtitleTrack(nextTrack.id);
+      this.showTransientOsd(`字幕：${nextTrack.displayLabel}`);
+      return;
+    }
+    if (action === 'cycle-audio' && this.trackSnapshot.audio.tracks.length > 0) {
+      const tracks: ReadonlyArray<TrackDescriptor> = this.trackSnapshot.audio.tracks;
+      const curIdx: number = tracks.findIndex((t: TrackDescriptor): boolean => t.id === this.trackSnapshot.selectedAudioTrackId);
+      const nextTrack: TrackDescriptor = tracks[(curIdx + 1) % tracks.length];
+      void this.trackPresenter.selectAudioTrack(nextTrack.id);
+      this.showTransientOsd(`音轨：${nextTrack.displayLabel}`);
+    }
+  }
+
+  onBackPress(): boolean {
+    if (this.consumeInPageBack()) return true;
+    if (this.leavingPlayback) return true;
+    if (!this.pipRequested && !this.pipController.hasWindow() && !this.isNetworkMedia()) return false;
+    void this.leavePlayback();
+    return true;
+  }
+
+  private consumeInPageBack(): boolean {
+    if (this.presentation.locked) {
+      this.showControls();
+      this.getUIContext().getPromptAction().showToast({ message: '屏幕已锁定' });
+      return true;
+    }
+    const step = stepBackMenu(this.menuState);
+    if (step.consumed) {
+      this.menuState = step.next;
+      this.refreshAutoHide(true);
+      return true;
+    }
+    if (this.presentation.fullscreen && !this.pipRequested) {
+      void this.presenter.setFullscreen(false);
+    }
+    return false;
+  }
+
+  private teardownPlayer(): void {
+    if (this.teardownCompleted) return;
+    this.teardownCompleted = true;
+    this.injectedSystemControls.setKeepScreenOn?.(false);
+    if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+    this.pageActive = false;
+    this.finishAvSurfaceWait(false);
+    this.handleLongPressEnd();
+    this.trackCommandPort.cancelExternalAudioLoad();
+    void this.avSessionAdapter.release();
+    this.clearOsdTimer();
+    this.clearLockAutoHide();
+    this.clearSleepTimer();
+    if (this.noticeClearTimer !== undefined) {
+      clearTimeout(this.noticeClearTimer);
+      this.noticeClearTimer = undefined;
+    }
+    this.stopStatsPolling();
+    this.captureContinueFrame();
+    void this.persistCurrentPlaybackHistory(true);
+    if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+      void this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+    }
+    // Synchronously detach UI observers and pause playback immediately so no stale state leaks.
+    void this.controller.pause().catch((): void => {});
+    void this.presenter.restoreSystemControls();
+    this.autoHideMachine?.dispose();
+    this.autoHideMachine = undefined;
+    this.lastAutoHideBlockerKey = '';
+    if (this.unsubscribePresenter !== undefined) this.unsubscribePresenter();
+    this.unsubscribePresenter = undefined;
+    if (this.unsubscribeTrackPresenter !== undefined) this.unsubscribeTrackPresenter();
+    this.unsubscribeTrackPresenter = undefined;
+    if (this.unsubscribeController !== undefined) this.unsubscribeController();
+    this.unsubscribeController = undefined;
+    this.trackCommandPort.setListener(undefined);
+    this.trackCommandPort.setChapterListener(undefined);
+    this.trackCommandPort.setCommandContext(undefined);
+    this.trackCommandPort.attachPlayer(undefined);
+    this.trackSessionKey = '';
+    this.menuState = CLOSED_MENU;
+    this.trackPresenter.dispose();
+    this.presenter.dispose();
+    this.mpvSurfaceController = undefined;
+    this.mpvSurfaceReady = false;
+    this.avSurfaceId = '';
+    this.avSurfaceMounted = false;
+    this.openStarted = false;
+    this.seekCoordinator.cancel();
+    void this.pipController.stop(true).finally((): void => {
+      void this.controller.release().catch((): void => {}).finally((): void => {
+        this.trackCommandPort.release();
+        void this.releaseNetworkLease();
+      });
+    });
+  }
+
+  private canUseSystemPlayback(): boolean {
+    const state: PlayerState = this.controller.getState();
+    return !this.teardownCompleted && !this.teardownPending && !this.playlistBusy && !this.engineSwitchPending && !this.leavingPlayback &&
+      (this.canRestoreVideoPreferences(state) || state.phase === 'ended');
+  }
+
+  private setSystemPlayback(playing: boolean): void {
+    if (!this.canUseSystemPlayback()) return;
+    const phase = this.controller.getState().phase;
+    if (playing && phase !== 'playing') {
+      this.ended = false;
+      const start: Promise<void> = phase === 'ended' ? this.controller.seek(0).then(() => this.controller.play()) : this.controller.play();
+      void start.catch((): void => {});
+    }
+    if (!playing && (phase === 'playing' || phase === 'buffering')) void this.controller.pause().catch((): void => {});
+  }
+
+  private pipHandlers(host: common.UIAbilityContext): PipControlHandlers {
+    return {
+      onPlay: () => this.setSystemPlayback(true),
+      onPause: () => this.setSystemPlayback(false),
+      onRestore: () => {
+        if (!this.teardownCompleted) this.pipActive = false;
+      },
+      onBackground: async (preferMinimize: boolean): Promise<void> => {
+        if (preferMinimize) {
+          try {
+            await (await window.getLastWindow(host)).minimize();
+            return;
+          } catch (_) { /* 801 or no window: use the ability API. */ }
+        }
+        await host.moveAbilityToBackground();
+      },
+      onStateChanged: (active: boolean) => {
+        if (this.teardownCompleted) return;
+        this.pipRequested = active;
+        this.pipActive = active;
+        this.pipLayout = active;
+        const phase = this.controller.getState().phase;
+        this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(this.controller.getState()), phase);
+        if (active) {
+          this.preparePip(this.controller.getState());
+          this.presenter.setControlsVisible(false);
+          this.pipController.updatePlaybackState(phase === 'playing' || phase === 'buffering');
+        } else if (this.pageShown) {
+          this.showControls();
+        } else if (!this.subtitlePickerInFlight) {
+          void this.persistCurrentPlaybackHistory(true);
+          this.pageActive = false;
+        }
+      }
+    };
+  }
+
+  // Created while the page is visible: PiP cannot be created or started from the background.
+  private preparePip(state: PlayerState): void {
+    if (!this.pageActive || !this.pipSupported || !this.canRestoreVideoPreferences(state)) return;
+    const info = state.mediaPlaybackInfo;
+    if (info.videoWidthPx === 'unknown' || info.videoHeightPx === 'unknown') return;
+    if (this.pipRequested) {
+      if (this.pipActive) this.pipController.updateContentSize(info.videoWidthPx, info.videoHeightPx);
+      return;
+    }
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    const component: XComponentController | undefined = state.engineId === 'mpv' ? this.mpvSurfaceController : this.avSurfaceController;
+    if (host === undefined || component === undefined || (state.engineId === 'avplayer' && this.avSurfaceId === '')) return;
+    const size = pipContentSize(state.mediaPlaybackInfo.videoWidthPx, state.mediaPlaybackInfo.videoHeightPx);
+    void this.pipController.prepare(host as common.UIAbilityContext, component, size.width, size.height,
+      this.pipHandlers(host as common.UIAbilityContext));
+  }
+
+  private async startPip(): Promise<void> {
+    if (!this.pageActive || this.pipRequested || !this.canUseSystemPlayback()) return;
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    const component: XComponentController | undefined =
+      this.currentEngineId() === 'mpv' ? this.mpvSurfaceController : this.avSurfaceController;
+    if (!this.pipSupported || host === undefined || component === undefined ||
+      (this.currentEngineId() === 'avplayer' && this.avSurfaceId === '')) {
+      this.showTransientOsd('当前模式暂不支持画中画');
+      return;
+    }
+    const state: PlayerState = this.controller.getState();
+    const size = pipContentSize(state.mediaPlaybackInfo.videoWidthPx, state.mediaPlaybackInfo.videoHeightPx);
+    this.menuState = CLOSED_MENU;
+    this.pipRequested = true;
+    this.pipLayout = true;
+    this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(state), state.phase);
+    const started: boolean = await this.pipController.start(host as common.UIAbilityContext, component,
+      size.width, size.height, this.pipHandlers(host as common.UIAbilityContext));
+    if (!started && !this.teardownCompleted && !this.engineSwitchPending && !this.playlistBusy && !this.leavingPlayback) {
+      this.pipRequested = this.pipController.hasWindow();
+      this.pipLayout = this.pipRequested;
+      const current: PlayerState = this.controller.getState();
+      this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(current), current.phase);
+      if (this.pipRequested) return;
+      if (this.pageShown) this.showTransientOsd('当前模式暂不支持画中画');
+      else if (!this.subtitlePickerInFlight) this.pageActive = false;
+    }
+  }
+
+  private async switchPlaybackEngine(id: PlayerEngineId, retry: boolean = false): Promise<void> {
+    if (!this.pageActive || this.teardownCompleted || this.engineSwitchPending || this.leavingPlayback || this.playlistBusy || this.retryInFlight) return;
+    this.engineSwitchPending = true;
+    this.autoNext = false;
+    this.menuState = CLOSED_MENU;
+    try {
+      if (!(await this.pipController.stop())) {
+        if (this.pageActive) this.showTransientOsd('画中画未关闭');
+        return;
+      }
+      this.pipRequested = false;
+      if (!this.pageActive || !this.pageShown || this.teardownCompleted || this.leavingPlayback) return;
+      if (id === 'avplayer' && (!(await this.waitForAvSurface()) || this.avSurfaceId === '')) {
+        if (this.pageActive) this.showTransientOsd('切换 AVPlayer 超时，请重试');
+        return;
+      }
+      if (!this.pageActive || !this.pageShown || this.teardownCompleted || this.leavingPlayback) return;
+      this.handleLongPressEnd();
+      const previous: PlayerState = this.controller.getState();
+      if (retry) await this.presenter.retryWithMpv();
+      else await this.presenter.switchEngineTo(id);
+      const state: PlayerState = this.controller.getState();
+      if (this.pageActive && this.pageShown && state.generation !== previous.generation && state.engineId === id &&
+        (state.phase === 'playing' || state.phase === 'paused' || state.phase === 'buffering')) {
+        this.showTopNotice(id === 'mpv' ? '已切至 MPV' : '已切至 AVPlayer');
+      }
+    } catch (_) {
+      // The controller publishes the engine failure.
+    } finally {
+      this.engineSwitchPending = false;
+    }
+  }
+
+  private async leavePlayback(): Promise<void> {
+    if (this.leavingPlayback || this.teardownCompleted) return;
+    this.leavingPlayback = true;
+    try {
+      if (!(await this.pipController.stop())) {
+        if (this.pageActive) this.showTransientOsd('画中画未关闭');
+        return;
+      }
+      this.pipRequested = false;
+      if (this.teardownCompleted) return;
+      void this.persistCurrentPlaybackHistory(true);
+      await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+      void router.back();
+    } finally {
+      this.leavingPlayback = false;
+    }
+  }
+
+  private async releaseNetworkLease(): Promise<void> {
+    const media: MediaItem | undefined = this.routeMedia;
+    if (media === undefined) return;
+    const leaseId: string | undefined = WebDavPlaybackLeaseRegistry.leaseIdOf(media.uri);
+    if (leaseId !== undefined) await WebDavPlaybackLeaseRegistry.close(leaseId);
+  }
+
+  private applyIntroOutro(state: PlayerState): void {
+    const step: IntroOutroStep = introOutroStep(this.introHandled, state.generation, state.phase === 'playing', state.positionMs,
+      state.durationMs, true, introOutroOf(this.prefs.introOutros, this.routeFolderKey ?? ''));
+    this.introHandled = step.handled;
+    if (step.outro) { void this.controller.pause().catch((): void => {}); this.handlePlaybackEnded(state); } // natural-end path: next-episode countdown applies
+  }
+
+  /** The intro skip rides on the open position: a seek after the first playing event is lost on MPV. Resume wins. */
+  private async openWithIntro(media: MediaItem, engineId: PlayerEngineId, resumeMs: number | undefined): Promise<void> {
+    const intro: number | undefined = introSkipTarget(0, (resumeMs ?? 0) > 0, this.introOutro);
+    await this.controller.open(media, engineId, intro ?? resumeMs);
+    if (intro !== undefined) this.pendingNoticeGeneration = this.controller.getState().generation;
+  }
+
+  private allowsBackgroundPlayback(state: PlayerState): boolean {
+    return this.prefs.backgroundPlayback === true && supportsBackgroundPlayback(state.engineId) && !this.pipRequested;
+  }
+
+  private handlePlaybackEnded(state: PlayerState): void {
+    if ((!this.pageActive && !(isPlayerAbilityBackground() && this.allowsBackgroundPlayback(state))) ||
+      this.completedGeneration === state.generation) return;
+    this.completedGeneration = state.generation;
+    void this.persistCurrentPlaybackHistory(true, true, state);
+    if (this.btStream && state.media !== undefined) void stopBtPlayerPlayback(state.media.uri, 0).catch((): void => {});
+    if (this.repeatOne && !this.btStream && this.pageActive && !this.teardownCompleted) {
+      this.ended = false;
+      this.autoNext = false;
+      this.completedGeneration = undefined;
+      void this.controller.seek(0).then((): Promise<void> => this.controller.play()).catch((): void => {});
+      return;
+    }
+    if (this.sleepMinutes === SLEEP_END_OF_EPISODE) {
+      this.sleepMinutes = 0;
+      this.autoNext = false;
+      this.ended = true;
+      this.showControls();
+      this.showTransientOsd('定时关闭：本集已播完');
+      return;
+    }
+    this.autoNext = this.pageShown && !isPlayerAbilityBackground() &&
+      autoNextState(this.prefs.autoPlayNext === true, this.playlistTarget(1) !== undefined) === 'countdown';
+    this.ended = true;
+    this.showControls();
+  }
+
+  private async loadCurrentVideoHistory(media: MediaItem): Promise<void> {
+    this.currentVideoHistory = undefined;
+    this.currentVideoPrefs = undefined;
+    if (!this.rememberPlaybackPosition || WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
+    const loaded = await this.historyStore?.load();
+    this.currentVideoHistory = loaded?.records?.find((record: PlaybackHistoryRecord): boolean => record.mediaId === media.id);
+    this.currentVideoPrefs = this.currentVideoHistory?.preferences;
+  }
+
+  private persistCurrentPlaybackHistory(force: boolean, completed: boolean = false, stateOverride?: PlayerState,
+    preferencesChanged: boolean = false): Promise<void> {
+    if (!this.rememberPlaybackPosition) return Promise.resolve();
+    const store: PlaybackHistoryStore | undefined = this.historyStore;
+    const state: PlayerState = stateOverride ?? this.controller.getState();
+    if (store === undefined || state.media === undefined || state.engineId === undefined) return Promise.resolve();
+    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return Promise.resolve();
+    const canSavePosition: boolean = completed ||
+      (this.completedGeneration !== state.generation && shouldSavePosition(state.positionMs, this.currentVideoHistory !== undefined));
+    if (!canSavePosition && !preferencesChanged) return Promise.resolve();
+    const previous: PlaybackHistoryRecord | undefined = this.currentVideoHistory;
+    const positionMs: number = canSavePosition
+      ? (completed && state.durationMs !== undefined ? state.durationMs : state.positionMs)
+      : (previous?.positionMs ?? 0);
+    const record: PlaybackHistoryRecord = {
+      mediaId: state.media.id, uri: state.media.uri, title: state.media.title, positionMs,
+      durationMs: canSavePosition ? state.durationMs : (previous?.durationMs ?? state.durationMs),
+      completed: canSavePosition ? completed : (previous?.completed ?? false),
+      lastPlayedAtMs: Date.now(), preferences: this.currentVideoPrefs
+    };
+    if (!force && !this.checkpointGate.shouldCheckpoint(record)) return Promise.resolve();
+    const prefs: VideoPlaybackPreferences | undefined = record.preferences;
+    const fingerprint: string = `${record.mediaId}:${record.positionMs}:${record.durationMs ?? 'unknown'}:${record.completed}` +
+      `:${prefs?.audioTrackId}:${prefs?.subtitleTrackId}:${prefs?.subtitleDelayMs}:${prefs?.subtitleScalePercent}:${prefs?.audioDelayMs}`;
+    if (fingerprint === this.lastPersistedFingerprint) return Promise.resolve();
+    this.lastPersistedFingerprint = fingerprint;
+    this.checkpointGate.mark(record);
+    this.currentVideoHistory = record;
+    return store.save(record).then((result): void => {
+      if (result.status === 'error' && fingerprint === this.lastPersistedFingerprint) {
+        this.lastPersistedFingerprint = '';
+        this.checkpointGate.reset();
+      }
+    });
+  }
+
+  /** Saves the frame at the current position for the continue-watching tile; local files only, never awaited. */
+  private captureContinueFrame(): void {
+    const state: PlayerState = this.controller.getState();
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (!this.rememberPlaybackPosition || host === undefined || state.media === undefined || state.engineId === undefined) return;
+    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return;
+    if (this.ended || this.completedGeneration === state.generation || !worthRemembering(state.positionMs, false)) return;
+    void new MediaInfoProbe((host as common.UIAbilityContext).cacheDir)
+      .captureFrameAt(state.media.uri, state.positionMs, continueFrameKey(state.media.id)).catch((): void => {});
+  }
+
+  private syncTrackSession(state: PlayerState): void {
+    if (!this.pageActive || state.media === undefined || state.engineId === undefined) return;
+    const key: string = `${state.generation}:${state.media.id}:${state.engineId}`;
+    if (key === this.trackSessionKey) return;
+    this.trackSessionKey = key;
+    this.chapters = [];
+    this.chapterGeneration = -1;
+    if (this.menuState.subPage === 'more-chapters') this.menuState = CLOSED_MENU;
+    this.trackPresenter.beginMediaSession(`player-track-${state.generation}-${state.media.id}`, state.engineId);
+    const commandContext: TrackSubtitleCommandContext | undefined = this.trackPresenter.getCommandContext();
+    this.trackCommandPort.setCommandContext(commandContext);
+    if (state.engineId === 'avplayer') {
+      if (commandContext !== undefined) {
+        this.trackPresenter.setTrackListStatus('audio', 'unavailable', 'AVPlayer 暂不支持切换音轨。', commandContext);
+        this.trackPresenter.setTrackListStatus('subtitle', 'unavailable', 'AVPlayer 暂不支持切换字幕。', commandContext);
+      }
+    }
+  }
+
+  private seekToChapter(index: number): void {
+    const state: PlayerState = this.controller.getState();
+    if (!this.pageActive || this.playlistBusy || state.engineId !== 'mpv' ||
+      state.generation !== this.chapterGeneration || state.phase === 'error') return;
+    const chapter: PlayerChapter | undefined = this.chapters.find((item: PlayerChapter): boolean => item.index === index);
+    if (chapter === undefined) return;
+    this.menuState = CLOSED_MENU;
+    this.ended = false;
+    void this.presenter.commitSeek(chapter.timeMs).then((): void => {
+      if (this.pageActive && state.generation === this.controller.getState().generation && !this.playlistBusy) {
+        this.showTransientOsd(chapter.title);
+      }
+    }).catch((): void => { this.openingBoot = false; });
+    this.refreshAutoHide(true);
+  }
+
+  private canRestoreVideoPreferences(state: PlayerState): boolean {
+    return state.phase === 'ready' || state.phase === 'playing' || state.phase === 'paused' || state.phase === 'buffering';
+  }
+
+  private async restoreVideoPreferences(state: PlayerState, tracks: MpvTrackSnapshot): Promise<void> {
+    if (state.generation === this.appliedPrefsGeneration || !this.canRestoreVideoPreferences(state)) return;
+    this.appliedPrefsGeneration = state.generation;
+    // Per-video choice > per-folder choice > global language preference > media default.
+    const saved: VideoPlaybackPreferences | undefined = this.currentVideoPrefs;
+    const folder: FolderTrackEntry | undefined = this.prefs.folderTracks?.find((e: FolderTrackEntry): boolean => e.key === this.routeFolderKey);
+    const audioTarget: string | null | undefined = pickTrack(tracks.audio, saved?.audioTrackId, folder?.audio,
+      pickPreferredAudioTrack(tracks.audio, this.prefs.audioLanguagePriority));
+    if (typeof audioTarget === 'string' && audioTarget !== this.trackSnapshot.selectedAudioTrackId) {
+      await this.trackPresenter.selectAudioTrack(audioTarget);
+    }
+    if (!this.pageActive || this.controller.getState().generation !== state.generation) return;
+    const subtitle: string | null | undefined = saved?.subtitleTrackId;
+    const subtitleTarget: string | null | undefined = pickTrack(tracks.subtitles, subtitle, folder?.subtitle,
+      pickPreferredSubtitleTrack(tracks.subtitles, this.prefs.subtitleLanguagePriority));
+    const selectedSubtitle: string | null | undefined = this.trackSnapshot.selectedSubtitleTrackId;
+    if (subtitleTarget === null ? (subtitle === null || typeof selectedSubtitle === 'string') :
+      (subtitleTarget !== undefined && subtitleTarget !== selectedSubtitle)) {
+      await this.trackPresenter.selectSubtitleTrack(subtitleTarget);
+    }
+    if (!this.pageActive || this.controller.getState().generation !== state.generation) return;
+    const delay: number = saved?.subtitleDelayMs ?? this.prefs.subtitleDelayMs ?? 0;
+    if (delay !== this.trackSnapshot.subtitleDelayMs) {
+      await this.trackPresenter.adjustSubtitleDelay(delay - this.trackSnapshot.subtitleDelayMs);
+    }
+    if (!this.pageActive || this.controller.getState().generation !== state.generation) return;
+    const scale: number = saved?.subtitleScalePercent ?? this.prefs.subtitleScalePercent ?? 100;
+    if (scale !== this.trackSnapshot.subtitleScalePercent) {
+      await this.trackPresenter.adjustSubtitleScale(scale - this.trackSnapshot.subtitleScalePercent);
+    }
+    this.audioDelayMs = saved?.audioDelayMs ?? 0;
+    this.trackCommandPort.setAudioDelayMs(this.audioDelayMs);
+  }
+
+  private async changeVideoPreference(patch: VideoPlaybackPreferences, apply: () => Promise<void>): Promise<void> {
+    const state: PlayerState = this.controller.getState();
+    if (this.trackPresenter.getSnapshot().commandStatus === 'pending') return;
+    await apply();
+    if (this.trackPresenter.getSnapshot().commandStatus === 'applied' && this.controller.getState().generation === state.generation) this.rememberFolderChoice(patch);
+    if (this.trackPresenter.getSnapshot().commandStatus !== 'applied' || this.controller.getState().generation !== state.generation ||
+      !this.rememberPlaybackPosition || state.media === undefined || state.media.id !== this.routeMedia?.id ||
+      WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri)) return;
+    this.currentVideoPrefs = {
+      audioTrackId: patch.audioTrackId ?? this.currentVideoPrefs?.audioTrackId,
+      subtitleTrackId: patch.subtitleTrackId !== undefined ? patch.subtitleTrackId : this.currentVideoPrefs?.subtitleTrackId,
+      subtitleDelayMs: patch.subtitleDelayMs ?? this.currentVideoPrefs?.subtitleDelayMs,
+      subtitleScalePercent: patch.subtitleScalePercent ?? this.currentVideoPrefs?.subtitleScalePercent,
+      audioDelayMs: patch.audioDelayMs ?? this.currentVideoPrefs?.audioDelayMs
+    };
+    await this.persistCurrentPlaybackHistory(true, false, undefined, true);
+  }
+
+  private rememberFolderChoice(patch: VideoPlaybackPreferences): void {
+    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const sub: string | null | undefined = patch.subtitleTrackId;
+    if (ctx === undefined || this.routeFolderKey === undefined || (patch.audioTrackId === undefined && sub === undefined)) return;
+    const track: TrackDescriptor | undefined = this.trackSnapshot.audio.tracks.concat(this.trackSnapshot.subtitles.tracks)
+      .find((t: TrackDescriptor): boolean => t.id === patch.audioTrackId || t.id === sub);
+    const choice: TrackChoice | null | undefined = sub === null ? null : track === undefined ? undefined : choiceOf(track, this.routeMedia?.title);
+    if (choice === undefined) return;
+    void saveFolderChoice(ctx, this.routeFolderKey, patch.audioTrackId !== undefined ? 'audio' : 'subtitle', choice)
+      .then((next: AppPreferences | undefined): void => { if (next !== undefined) this.prefs = next; }).catch((): void => {});
+  }
+
+  private async persistAudioDelayPreference(): Promise<void> {
+    const state: PlayerState = this.controller.getState();
+    if (!this.rememberPlaybackPosition || state.media === undefined || state.media.id !== this.routeMedia?.id ||
+      WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri)) return;
+    this.currentVideoPrefs = {
+      audioTrackId: this.currentVideoPrefs?.audioTrackId,
+      subtitleTrackId: this.currentVideoPrefs?.subtitleTrackId,
+      subtitleDelayMs: this.currentVideoPrefs?.subtitleDelayMs,
+      subtitleScalePercent: this.currentVideoPrefs?.subtitleScalePercent,
+      audioDelayMs: this.audioDelayMs
+    };
+    await this.persistCurrentPlaybackHistory(true, false, undefined, true);
+  }
+
+  private async persistNetworkProgress(state: PlayerState, force: boolean = false): Promise<void> {
+    if (!this.prefs.rememberPlaybackPosition) return;
+    const durationMs: number | undefined = state.durationMs;
+    if (state.media === undefined || state.media.id !== this.routeMedia?.id || durationMs === undefined || durationMs <= 0) return;
+    const now: number = Date.now();
+    if (state.phase !== 'playing' && state.phase !== 'paused' && state.phase !== 'ended') return;
+    if (!force && now - this.lastNetworkProgressAt < 10000 && state.phase !== 'ended') return;
+    this.lastNetworkProgressAt = now;
+    const identity = WebDavPlaybackLeaseRegistry.progressIdentity(state.media.uri);
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (identity === undefined || host === undefined) return;
+    if (this.networkProgressStore === undefined) this.networkProgressStore = new NetworkProgressStore(host as common.UIAbilityContext);
+    await this.networkProgressStore.save(identity, state.positionMs, durationMs,
+      state.phase === 'ended' || state.positionMs >= durationMs * 0.95, now);
+  }
+
+  private readRoute(): PlayerRoute | undefined {
+    const params: Object = router.getParams();
+    const route: Record<string, Object> = params as Record<string, Object>;
+    if (!this.hasOnlyKeys(route, ['media', 'engineId', 'resumePositionMs', 'rememberPlaybackPosition',
+      'historyEntry', 'playlist', 'playlistIndex', 'folderKey'])) return undefined;
+    const rawMedia: Object | undefined = route['media'];
+    const engineId: Object | undefined = route['engineId'];
+    if (rawMedia === undefined || (engineId !== 'avplayer' && engineId !== 'mpv')) return undefined;
+    const media: Record<string, Object> = rawMedia as Record<string, Object>;
+    if (!this.hasOnlyKeys(media, ['id', 'uri', 'title', 'durationMs', 'displayTitle'])) return undefined;
+    const id: Object | undefined = media['id'];
+    const uri: Object | undefined = media['uri'];
+    const title: Object | undefined = media['title'];
+    const duration: Object | undefined = media['durationMs'];
+    const displayTitle: Object | undefined = media['displayTitle'];
+    if (typeof id !== 'string' || id.length === 0 || typeof uri !== 'string' || uri.length === 0 ||
+      uri.startsWith('preview://') || typeof title !== 'string' || title.length === 0) return undefined;
+    if (duration !== undefined && (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0)) return undefined;
+    if (displayTitle !== undefined && (typeof displayTitle !== 'string' || displayTitle.trim().length === 0)) return undefined;
+    const resumeValue: Object | undefined = route['resumePositionMs'];
+    if (resumeValue !== undefined && (typeof resumeValue !== 'number' || !Number.isFinite(resumeValue) ||
+      resumeValue < 0 || (duration !== undefined && resumeValue > duration))) return undefined;
+    const rememberValue: Object | undefined = route['rememberPlaybackPosition'];
+    if (rememberValue !== undefined && typeof rememberValue !== 'boolean') return undefined;
+    const historyEntryValue: Object | undefined = route['historyEntry'];
+    if (historyEntryValue !== undefined && typeof historyEntryValue !== 'boolean') return undefined;
+    const folderKeyValue: Object | undefined = route['folderKey'];
+    if (folderKeyValue !== undefined && typeof folderKeyValue !== 'string') return undefined;
+    const normalizedMedia: MediaItem = { id, uri, title, durationMs: duration as number | undefined,
+      displayTitle: displayTitle as string | undefined };
+    const leaseId: string | undefined = WebDavPlaybackLeaseRegistry.leaseIdOf(uri);
+    const rawPlaylist: Object | undefined = route['playlist'];
+    const rawPlaylistIndex: Object | undefined = route['playlistIndex'];
+    let playlist: Array<MediaItem> | undefined = undefined;
+    let playlistIndex: number | undefined = undefined;
+    if (rawPlaylist !== undefined || rawPlaylistIndex !== undefined) {
+      if (!Array.isArray(rawPlaylist) || typeof rawPlaylistIndex !== 'number' ||
+        !Number.isInteger(rawPlaylistIndex) || rawPlaylistIndex < 0 || rawPlaylistIndex >= rawPlaylist.length) return undefined;
+      const ids: Set<string> = new Set<string>();
+      playlist = [];
+      for (const rawEntry of rawPlaylist as Array<Object>) {
+        if (rawEntry === null || typeof rawEntry !== 'object') return undefined;
+        const entry: Record<string, Object> = rawEntry as Record<string, Object>;
+        if (!this.hasOnlyKeys(entry, ['id', 'uri', 'title', 'durationMs', 'displayTitle'])) return undefined;
+        const eId: Object | undefined = entry['id'];
+        const eUri: Object | undefined = entry['uri'];
+        const eTitle: Object | undefined = entry['title'];
+        const eDur: Object | undefined = entry['durationMs'];
+        const eDisplayTitle: Object | undefined = entry['displayTitle'];
+        if (typeof eId !== 'string' || eId.length === 0 || ids.has(eId) || typeof eUri !== 'string' ||
+          eUri.length === 0 || eUri.startsWith('preview://') || typeof eTitle !== 'string' || eTitle.length === 0 ||
+          (eDur !== undefined && (typeof eDur !== 'number' || !Number.isFinite(eDur) || eDur < 0))) return undefined;
+        if (WebDavPlaybackLeaseRegistry.leaseIdOf(eUri) !== leaseId) return undefined;
+        if (eDisplayTitle !== undefined && (typeof eDisplayTitle !== 'string' || eDisplayTitle.trim().length === 0)) return undefined;
+        ids.add(eId);
+        playlist.push({ id: eId, uri: eUri, title: eTitle, durationMs: eDur as number | undefined,
+          displayTitle: eDisplayTitle as string | undefined });
+      }
+      if (playlist.length === 0 || playlist[rawPlaylistIndex].id !== normalizedMedia.id) return undefined;
+      playlistIndex = rawPlaylistIndex;
+    }
+    return {
+      media: normalizedMedia, engineId: engineId as PlayerEngineId,
+      resumePositionMs: resumeValue as number | undefined,
+      rememberPlaybackPosition: rememberValue === undefined ? true : rememberValue as boolean,
+      historyEntry: historyEntryValue === true, playlist, playlistIndex, folderKey: folderKeyValue as string | undefined
+    };
+  }
+
+  private hasOnlyKeys(value: Record<string, Object>, allowed: ReadonlyArray<string>): boolean {
+    for (const key of Object.keys(value)) {
+      if (allowed.indexOf(key) < 0) return false;
+    }
+    return true;
+  }
+
+  private async networkResume(media: MediaItem): Promise<number | undefined> {
+    if (!this.prefs.rememberPlaybackPosition) return undefined;
+    const identity = WebDavPlaybackLeaseRegistry.progressIdentity(media.uri);
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (identity === undefined || host === undefined) return undefined;
+    try {
+      const store: NetworkProgressStore = new NetworkProgressStore(host as common.UIAbilityContext);
+      const record = await store.load(await store.key(identity.serverId, identity.path));
+      return record?.completed === false ? resumePositionOf(record.positionMs) : undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private openWhenReady(): void {
+    if (!this.pageActive || this.openStarted || this.routeMedia === undefined || this.routeEngineId === undefined) return;
+    if (this.routeEngineId === 'avplayer' && this.avSurfaceId.length === 0) return;
+    this.openStarted = true;
+    this.openingBoot = true;
+    let resumeMs: number | undefined = this.routeResumePositionMs;
+    const media: MediaItem = this.routeMedia;
+    const engineId: PlayerEngineId = this.routeEngineId;
+    void this.loadCurrentVideoHistory(media).then(async (): Promise<void> => {
+      await this.preferencesLoaded;
+      if (!this.pageActive) return;
+      resumeMs = resumeMs ?? await this.networkResume(media);
+      if (!this.pageActive) return;
+      await this.openWithIntro(media, engineId, resumeMs);
+      this.openingBoot = false;
+      if (!this.pageActive) return;
+      const defaultSpeed: number = this.prefs.defaultSpeed ?? 1;
+      if (Math.abs(defaultSpeed - 1) > 0.01) void this.presenter.setPlaybackRate(defaultSpeed);
+      if (this.controller.getState().phase === 'ready') {
+        await this.controller.play().catch((): void => {});
+      }
+      if (resumeMs !== undefined && resumeMs > 0) {
+        this.pendingResumeNoticeMs = resumeMs;
+        const resumeTargetMs: number = resumeMs;
+        const generation: number = this.controller.getState().generation;
+        setTimeout((): void => {
+          if (!this.pageActive || this.routeMedia?.id !== media.id || this.controller.getState().generation !== generation) return;
+          const pos: number = this.controller.getState().positionMs;
+          if (pos < Math.max(0, resumeTargetMs - 3000)) {
+            void this.controller.seek(resumeTargetMs).catch((): void => {});
+          }
+        }, 250);
+      }
+    }).catch((): void => { this.openingBoot = false; });
+  }
+
+  private playlistTarget(delta: number): number | undefined {
+    const phase = this.presentation.phase;
+    if (this.playlistBusy || phase === 'idle' || phase === 'opening' || phase === 'released') return undefined;
+    return stepPlaylistIndex(this.routePlaylistIndex, delta, this.routePlaylist.length);
+  }
+
+  private async movePlaylist(delta: number, fromSession: boolean = false): Promise<void> {
+    const index: number | undefined = this.playlistTarget(delta);
+    if (index !== undefined) await this.selectPlaylistIndex(index, fromSession);
+  }
+
+  private async selectPlaylistIndex(index: number, fromSession: boolean = false): Promise<void> {
+    if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.teardownPending || this.routeEngineId === undefined || this.engineSwitchPending || this.leavingPlayback || this.retryInFlight || !Number.isInteger(index) ||
+      index === this.routePlaylistIndex || this.playlistTarget(index - this.routePlaylistIndex) !== index) return;
+    const media: MediaItem = this.routePlaylist[index];
+    this.playlistBusy = true;
+    this.menuState = CLOSED_MENU;
+    this.refreshAutoHide(true);
+    try {
+      if (!(await this.pipController.stop())) {
+        if (this.pageActive) this.showTransientOsd('画中画未关闭');
+        return;
+      }
+      this.pipRequested = false;
+      if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
+      this.captureContinueFrame();
+      await this.persistCurrentPlaybackHistory(true);
+      await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
+      this.routePlaylistIndex = index;
+      this.routeMedia = media;
+      this.routeResumePositionMs = undefined;
+      this.routeHasResume = false;
+      this.historyOpenPending = false;
+      this.historyRouteError = false;
+      this.completedGeneration = undefined;
+      this.ended = false;
+      this.lastPersistedFingerprint = '';
+      this.checkpointGate.reset();
+      await this.loadCurrentVideoHistory(media);
+      if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
+      const networkTarget: number | undefined = await this.networkResume(media);
+      const localTarget: number | undefined = !WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri) && this.rememberPlaybackPosition &&
+        this.currentVideoHistory?.completed !== true
+        ? resumePositionOf(this.currentVideoHistory?.positionMs) : undefined;
+      const target: number | undefined = networkTarget ?? localTarget;
+      if (this.teardownCompleted || this.leavingPlayback) return;
+      const sessionRate: number = this.presentation.playbackRate;
+      this.audioDelayMs = 0;
+      this.trackCommandPort.setAudioDelayMs(0);
+      this.mpvAudio = this.trackCommandPort.resetPlaybackAudio(this.prefs);
+      await this.openWithIntro(media, this.routeEngineId, target);
+      if (target !== undefined && target > 0) this.pendingResumeNoticeMs = target;
+      if (Math.abs(sessionRate - 1) > 0.01) {
+        void this.presenter.setPlaybackRate(sessionRate);
+      } else if (this.prefs.defaultSpeed !== undefined && this.prefs.defaultSpeed !== 1) {
+        void this.presenter.setPlaybackRate(this.prefs.defaultSpeed);
+      }
+      if (!this.teardownCompleted && (this.pageActive || fromSession) && this.controller.getState().phase === 'ready') {
+        void this.controller.play().catch((): void => {});
+      }
+    } catch (_) {
+      // Controller publishes error state.
+    } finally {
+      this.playlistBusy = false;
+    }
+  }
+
+  private waitForAvSurface(): Promise<boolean> {
+    if (this.avSurfaceId !== '') return Promise.resolve(true);
+    // Keep the AV surface mounted after its first use so a later switch can reuse the live ID.
+    return new Promise<boolean>((resolve: (ready: boolean) => void): void => {
+      const timer: number = setTimeout((): void => {
+        if (this.avSurfaceWaiter === wrapped) this.finishAvSurfaceWait(false);
+      }, 3000);
+      const wrapped = (ready: boolean): void => { clearTimeout(timer); resolve(ready); };
+      this.avSurfaceWaiter = wrapped;
+      this.avSurfaceMounted = true;
+    });
+  }
+
+  private finishAvSurfaceWait(ready: boolean): void {
+    const waiter: ((ready: boolean) => void) | undefined = this.avSurfaceWaiter;
+    this.avSurfaceWaiter = undefined;
+    waiter?.(ready);
+  }
+
+  private onAvSurfaceLoad(surfaceId: string): void {
+    if (this.teardownCompleted || surfaceId === '') return;
+    const previous: string = this.avSurfaceId;
+    this.avSurfaceId = surfaceId;
+    recordDiagnostic({ level: 'debug', category: 'surface',
+      eventCode: previous.length === 0 ? 'SURFACE_CREATE' : 'SURFACE_CHANGE',
+      engine: 'avplayer', controllerGeneration: this.controller.getState().generation });
+    this.finishAvSurfaceWait(true);
+    this.openWhenReady();
+  }
+
+  private onAvSurfaceDestroy(surfaceId: string): void {
+    if (this.avSurfaceId !== surfaceId) return;
+    this.avSurfaceId = '';
+    this.finishAvSurfaceWait(false);
+    recordDiagnostic({ level: 'debug', category: 'surface', eventCode: 'SURFACE_DESTROY',
+      engine: 'avplayer', controllerGeneration: this.controller.getState().generation });
+  }
+
+  private currentEngineId(): PlayerEngineId | undefined {
+    return this.presentation.engineId ?? this.routeEngineId;
+  }
+
+  private hasPlaybackError(): boolean {
+    return this.routeError.length > 0 || this.historyRouteError || this.presentation.phase === 'error';
+  }
+
+  private isNetworkMedia(): boolean {
+    return this.btStream || (this.routeMedia !== undefined && WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia.uri));
+  }
+
+  private errorKind(): PlayerErrorKind {
+    if (this.historyRouteError) return 'other';
+    if (this.presentation.canRetryWithMpv) return 'use-mpv';
+    if (this.isNetworkMedia()) return 'network';
+    return 'other';
+  }
+
+  private async reselectHistoryMedia(): Promise<void> {
+    if (!this.historyRouteError || this.historyReselecting || this.routeMedia === undefined || this.routeEngineId === undefined) return;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext === undefined) return;
+    this.historyReselecting = true;
+    try {
+      const uri: string | undefined = await this.videoPicker.pickOneVideo(hostContext as common.UIAbilityContext);
+      if (uri === undefined || this.teardownCompleted || this.leavingPlayback) return;
+      if (!(await this.pipController.stop())) {
+        if (this.pageActive) this.showTransientOsd('画中画未关闭');
+        return;
+      }
+      this.pipRequested = false;
+      if (this.teardownCompleted || this.leavingPlayback) return;
+      const prev: MediaItem = this.routeMedia;
+      const media: MediaItem = prev.durationMs === undefined ? { id: prev.id, uri, title: prev.title }
+        : { id: prev.id, uri, title: prev.title, durationMs: prev.durationMs };
+      this.routeMedia = media;
+      this.historyRouteError = false;
+      this.historyOpenPending = true;
+      this.openStarted = true;
+      await this.openWithIntro(media, this.routeEngineId, this.routeResumePositionMs);
+      if (!this.teardownCompleted && this.pageActive && this.controller.getState().phase === 'ready') {
+        void this.controller.play().catch((): void => {});
+      }
+    } catch (_) {
+      // Controller retains error state.
+    } finally {
+      this.historyReselecting = false;
+    }
+  }
+
+  private mpvSubtitleCommandsEnabled(): boolean {
+    return this.currentEngineId() === 'mpv' && this.mpvSurfaceReady &&
+      this.trackSnapshot.commandStatus !== 'pending' && this.trackSnapshot.externalSubtitleStatus !== 'picker-open';
+  }
+
+  private requestExternalSubtitle(): void {
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext === undefined || !this.mpvSubtitleCommandsEnabled()) return;
+    const wasPlaying: boolean = this.controller.getState().phase === 'playing';
+    if (wasPlaying) void this.controller.pause().catch((): void => {});
+    this.subtitlePickerInFlight = true;
+    void this.trackPresenter.requestAddExternalSubtitle(this.subtitlePicker, hostContext).finally((): void => {
+      this.subtitlePickerInFlight = false;
+      if (this.teardownPending) {
+        this.teardownPending = false;
+        this.teardownPlayer();
+      } else if (wasPlaying && this.pageActive && !this.teardownCompleted) {
+        void this.controller.play().catch((): void => {});
+      }
+    });
+  }
+
+  private blockers(): AutoHideBlockers {
+    return {
+      playing: this.presentation.phase === 'playing',
+      seeking: this.presentation.isSeeking,
+      menuOpen: this.menuState.root !== 'none',
+      error: this.hasPlaybackError(),
+      accessibilityFocused: false,
+      locked: this.presentation.locked
+    };
+  }
+
+  private clearLockAutoHide(): void {
+    if (this.lockAutoHideTimer !== undefined) {
+      clearTimeout(this.lockAutoHideTimer);
+      this.lockAutoHideTimer = undefined;
+    }
+  }
+
+  private async retryCurrentPlayback(): Promise<void> {
+    if (this.routeMedia === undefined || this.routeEngineId === undefined || this.teardownCompleted || this.leavingPlayback ||
+      this.engineSwitchPending || this.playlistBusy || this.retryInFlight) return;
+    this.retryInFlight = true;
+    this.routeError = '';
+    this.ended = false;
+    const state: PlayerState = this.controller.getState();
+    try {
+      if (state.error?.operation === 'seek') {
+        await this.controller.open(this.routeMedia, this.routeEngineId, state.positionMs);
+      } else {
+        const resumePos: number | undefined = state.positionMs > 0 ? state.positionMs : this.routeResumePositionMs;
+        await this.openWithIntro(this.routeMedia, this.routeEngineId, resumePos);
+      }
+      if (!this.teardownCompleted && this.pageActive && this.controller.getState().phase === 'ready') {
+        await this.controller.play();
+      }
+    } catch (_) {
+      // Controller publishes error state.
+    } finally {
+      this.retryInFlight = false;
+    }
+  }
+
+  private refreshAutoHide(force: boolean = false): void {
+    const b: AutoHideBlockers = this.blockers();
+    const key: string = `${b.playing}|${b.seeking}|${b.menuOpen}|${b.error}|${b.accessibilityFocused}|${b.locked}`;
+    if (!force && key === this.lastAutoHideBlockerKey) return;
+    this.lastAutoHideBlockerKey = key;
+    this.clearLockAutoHide();
+    if (this.presentation.controlsVisible) {
+      if (b.locked && !b.error) {
+        this.autoHideMachine?.cancel();
+        this.lockAutoHideTimer = setTimeout((): void => {
+          this.lockAutoHideTimer = undefined;
+          if (this.pageActive && this.presentation.locked && this.presentation.controlsVisible) {
+            this.presenter.setControlsVisible(false);
+          }
+        }, 3000);
+      } else {
+        this.autoHideMachine?.showAndSchedule(b, CONTROL_HIDE_DELAY_MS);
+      }
+    } else {
+      this.autoHideMachine?.cancel();
+    }
+  }
+
+  private syncSystemBars(visible: boolean): void {
+    if (this.lastSystemBarsVisible === visible) return;
+    this.lastSystemBarsVisible = visible;
+    void this.injectedSystemControls.setSystemBarsVisible(visible);
+  }
+
+  private showControls(): void {
+    this.presenter.setControlsVisible(true);
+    this.refreshAutoHide(true);
+  }
+
+  private handleCanvasTap(): void {
+    const now: number = Date.now();
+    if (!this.presentation.locked && this.menuState.root === 'none' &&
+      this.lastDoubleTapZone !== '' && now - this.lastDoubleTapAt <= 1200 &&
+      (this.lastDoubleTapZone === 'left' || this.lastDoubleTapZone === 'right')) {
+      this.handleDoubleTap(this.lastDoubleTapZone);
+      return;
+    }
+    if (this.menuState.root !== 'none') {
+      this.menuState = CLOSED_MENU;
+      this.refreshAutoHide(true);
+      return;
+    }
+    if (!this.presentation.controlsVisible) {
+      this.showControls();
+      if (this.presentation.locked) this.showTransientOsd('屏幕已锁定');
+    } else {
+      this.presenter.setControlsVisible(false);
+      this.autoHideMachine?.cancel();
+    }
+  }
+
+  private handleDoubleTap(zone: TapZone): void {
+    if (this.menuState.root !== 'none') {
+      this.menuState = CLOSED_MENU;
+      this.refreshAutoHide(true);
+      return;
+    }
+    const stepMs: number = (this.prefs.seekStepSeconds ?? 10) * 1000;
+    if (zone === 'center') {
+      void this.toggleFromDoubleTap();
+      return;
+    }
+    if (!canSeekByGesture(this.presentation.durationMs)) return;
+    const now: number = Date.now();
+    const stepSec: number = Math.round(stepMs / 1000);
+    if (this.lastDoubleTapZone === zone && now - this.lastDoubleTapAt <= 1200) {
+      this.doubleTapAccumSec += stepSec;
+    } else {
+      this.doubleTapAccumSec = stepSec;
+      this.lastDoubleTapZone = zone;
+    }
+    this.lastDoubleTapAt = now;
+    const delta: number = zone === 'left' ? -stepMs : stepMs;
+    this.ended = false;
+    void this.presenter.skipBy(delta);
+    this.showTransientOsd(zone === 'left' ? `后退 ${this.doubleTapAccumSec} 秒` : `前进 ${this.doubleTapAccumSec} 秒`);
+  }
+
+  private async toggleFromDoubleTap(): Promise<void> {
+    if (this.playbackTapPending) return;
+    const previous: PlayerState = this.controller.getState();
+    this.ended = false;
+    this.playbackTapPending = true;
+    try {
+      await this.presenter.togglePlayback();
+      const state: PlayerState = this.controller.getState();
+      if (!this.pageActive || !this.pageShown || this.presentation.locked || state.generation !== previous.generation) return;
+      const feedback: PlaybackTapFeedback = doubleTapPlaybackFeedback(previous.phase, state.phase);
+      if (feedback !== '') this.showTransientOsd('', feedback);
+    } catch (_) {
+      // The controller publishes playback errors for the existing error UI.
+    } finally {
+      this.playbackTapPending = false;
+    }
+  }
+
+  private handleLongPressStart(): void {
+    if (this.speedBeforeLongPress !== undefined || this.presentation.phase !== 'playing') return;
+    this.speedBeforeLongPress = this.presentation.playbackRate;
+    const preferred: number = this.prefs.longPressSpeed ?? 2;
+    const speed: number = this.speedBeforeLongPress >= preferred
+      ? Math.min(3, Math.max(preferred + 0.5, this.speedBeforeLongPress + 0.5))
+      : preferred;
+    void this.presenter.setPlaybackRate(speed);
+    this.osdMeterKind = '';
+    this.osdText = `${speed.toFixed(1)}× 倍速播放中`;
+  }
+
+  private handleLongPressEnd(): void {
+    if (this.speedBeforeLongPress === undefined) return;
+    const prev: number = this.speedBeforeLongPress;
+    this.speedBeforeLongPress = undefined;
+    void this.presenter.setPlaybackRate(prev);
+    this.osdText = '';
+  }
+
+  private clearOsdTimer(): void {
+    if (this.osdClearTimer !== undefined) {
+      clearTimeout(this.osdClearTimer);
+      this.osdClearTimer = undefined;
+    }
+    this.playbackTapFeedback = '';
+    this.osdMeterKind = '';
+  }
+
+  private showTransientOsd(text: string, feedback: PlaybackTapFeedback = ''): void {
+    this.clearOsdTimer();
+    this.osdText = text;
+    this.playbackTapFeedback = feedback;
+    this.osdClearTimer = setTimeout((): void => {
+      this.osdText = '';
+      this.playbackTapFeedback = '';
+      this.osdClearTimer = undefined;
+    }, feedback === '' ? 900 : 800);
+  }
+
+  private showTopNotice(text: string, actionLabel: string = '', action?: () => void, durationMs: number = 2000): void {
+    if (this.noticeClearTimer !== undefined) clearTimeout(this.noticeClearTimer);
+    this.notice = text;
+    this.noticeActionLabel = actionLabel;
+    this.noticeAction = action;
+    this.noticeClearTimer = setTimeout((): void => {
+      this.notice = '';
+      this.noticeActionLabel = '';
+      this.noticeAction = undefined;
+      this.noticeClearTimer = undefined;
+    }, durationMs);
+  }
+
+  private clearSleepTimer(): void {
+    if (this.sleepTimerId !== undefined) {
+      clearTimeout(this.sleepTimerId);
+      this.sleepTimerId = undefined;
+    }
+  }
+
+  private setSleepMinutes(minutes: number): void {
+    this.clearSleepTimer();
+    this.sleepMinutes = minutes;
+    if (minutes === 0) {
+      this.showTransientOsd('已关闭定时');
+      return;
+    }
+    if (minutes === SLEEP_END_OF_EPISODE) {
+      this.showTransientOsd('播完本集后暂停');
+      return;
+    }
+    this.showTransientOsd(`${minutes} 分钟后暂停播放`);
+    this.sleepTimerId = setTimeout((): void => {
+      this.sleepTimerId = undefined;
+      this.sleepMinutes = 0;
+      if (this.pageActive && !this.teardownCompleted) {
+        void this.controller.pause().catch((): void => {});
+        this.showTransientOsd('定时关闭已暂停播放');
+      }
+    }, minutes * 60 * 1000);
+  }
+
+  private selectVolumeBoost(percent: number): void {
+    this.mpvAudio = this.trackCommandPort.setVolumeBoost(percent);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { volumeBoostPercent: percent });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+  }
+
+  private toggleNightMode(on: boolean): void {
+    this.mpvAudio = this.trackCommandPort.setNightMode(on);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { nightMode: on });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+  }
+
+  private selectDecodeMode(mode: DecodeMode): void {
+    this.menuState = CLOSED_MENU;
+    this.decodeMode = mode;
+    this.trackCommandPort.setDecodeMode(mode);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { decodeMode: mode });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    const label: string = mode === 'sw' ? '软件解码' : mode === 'hw' ? '强制硬解' : '自动硬解';
+    this.showTransientOsd(`已切换为${label}`);
+    this.refreshAutoHide(true);
+  }
+
+  private selectSecondarySubtitle(trackId: string | null): void {
+    if (!this.mpvSubtitleCommandsEnabled()) return;
+    if (this.trackCommandPort.setSecondarySubtitleTrack(trackId)) {
+      this.secondarySubtitleTrackId = trackId;
+      this.showTransientOsd(trackId === null ? '副字幕已关闭' : '副字幕已开启');
+      this.refreshAutoHide(true);
+    }
+  }
+
+  private adjustSubtitleFontSize(fontSize: number): void {
+    if (!this.mpvSubtitleCommandsEnabled()) return;
+    this.subtitleFontSize = fontSize;
+    this.trackCommandPort.setSubtitleFontSize(fontSize);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { subtitleFontSize: fontSize });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    this.refreshAutoHide(true);
+  }
+
+  private sidecarPriority(): Array<SubtitleLanguagePreference> | undefined {
+    const folder = this.prefs.folderTracks?.find((entry: FolderTrackEntry): boolean => entry.key === this.routeFolderKey);
+    if (this.currentVideoPrefs?.subtitleTrackId === null || folder?.subtitle === null || this.subtitlePickerInFlight) return undefined;
+    return this.prefs.subtitleLanguagePriority;
+  }
+
+  private async loadAutoSiblingSubtitles(state: PlayerState): Promise<void> {
+    this.autoSubtitleGeneration = state.generation;
+    this.secondarySubtitleTrackId = null;
+    if (this.prefs.autoLoadSubtitles === false) return;
+    const media: MediaItem | undefined = state.media;
+    if (media === undefined || WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
+    const playback: BtStreamPlayback | undefined = btPlayerPlayback(media.uri);
+    if (playback !== undefined) {
+      this.trackCommandPort.loadAutoSubtitles(playback.subtitleFiles.map((path: string): SiblingAudioFile => {
+        const uri: string = fileUri.getUriFromPath(path);
+        return { name: fileNameOfUri(uri), location: uri };
+      }), this.sidecarPriority());
+      return;
+    }
+    const uris: Array<string> = await findSiblingSubtitleUris(media.uri, this.prefs.subtitleLanguagePriority);
+    if (!this.pageActive || this.controller.getState().generation !== state.generation || uris.length === 0) return;
+    this.trackCommandPort.loadAutoSubtitles(uris.map((uri: string): SiblingAudioFile => ({ name: fileNameOfUri(uri), location: uri })), this.sidecarPriority());
+  }
+
+  private async loadNetworkSubtitles(state: PlayerState): Promise<void> {
+    if (state.media === undefined || this.routeMedia === undefined) return;
+    this.trackCommandPort.loadAutoSubtitles([]);
+    WebDavPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+    if (this.prefs.autoLoadSubtitles === false) return;
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const files: ReadonlyArray<SiblingAudioFile> = await WebDavPlaybackLeaseRegistry.cacheSubtitles(this.routeMedia.uri,
+      (host as common.UIAbilityContext).cacheDir).catch((): ReadonlyArray<SiblingAudioFile> => []);
+    if (!this.pageActive || this.controller.getState().generation !== state.generation) {
+      return;
+    }
+    this.trackCommandPort.loadAutoSubtitles(files, this.sidecarPriority());
+  }
+
+  private async applyAnime4kPreset(preset: Anime4kPreset): Promise<void> {
+    if (preset === 'off') {
+      this.trackCommandPort.setGlslShaders([]);
+      return;
+    }
+    const files: Anime4kShaderFiles | undefined = this.shaderFiles;
+    if (files === undefined) return;
+    try {
+      const shaderPaths: Array<string> = await files.resolveShaderPaths(preset);
+      if (!this.pageActive || this.anime4kPreset !== preset) return;
+      this.trackCommandPort.setGlslShaders(shaderPaths);
+      if (this.showStatsOverlay) this.renderStats = this.trackCommandPort.readRenderStats();
+    } catch (_) {
+      // Ignore extraction failure; playback continues unaffected.
+    }
+  }
+
+  private selectAnime4k(preset: Anime4kPreset): void {
+    this.anime4kPreset = preset;
+    void this.applyAnime4kPreset(preset);
+    const sessionOnly: boolean = this.prefs.enhanceSessionOnly ?? true;
+    if (!sessionOnly) {
+      const nextPrefs: AppPreferences = withPreferences(this.prefs, { anime4kPreset: preset });
+      this.prefs = nextPrefs;
+      const hostContext = this.getUIContext().getHostContext();
+      if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    this.showTransientOsd(sessionOnly ? `Anime4K：${anime4kLabel(preset)}（仅本次播放）` : `Anime4K：${anime4kLabel(preset)}`);
+    this.refreshAutoHide(true);
+  }
+
+  private setVolumeFromUi(percent: number): void {
+    if (this.presentation.engineId === 'mpv') {
+      this.mpvAudio = this.trackCommandPort.setVolumeGain(percent);
+    }
+    void this.presenter.setVolume(percent);
+  }
+
+  private selectInterpolation(mode: InterpolationMode): void {
+    this.interpolationMode = mode;
+    this.trackCommandPort.setInterpolation(mode);
+    const sessionOnly: boolean = this.prefs.enhanceSessionOnly ?? true;
+    if (!sessionOnly) {
+      const nextPrefs: AppPreferences = withPreferences(this.prefs, { interpolationMode: mode });
+      this.prefs = nextPrefs;
+      const hostContext = this.getUIContext().getHostContext();
+      if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    this.showTransientOsd(sessionOnly ? `补帧：${mode === 'on' ? '开' : '关'}（仅本次播放）` : `补帧：${mode === 'on' ? '开' : '关'}`);
+    this.refreshAutoHide(true);
+  }
+
+  private toggleStatsOverlay(enabled: boolean): void {
+    this.showStatsOverlay = enabled;
+    this.syncStatsPolling();
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { showStatsOverlay: enabled });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    this.refreshAutoHide(true);
+  }
+
+  private syncStatsPolling(): void {
+    this.stopStatsPolling();
+    if (!this.showStatsOverlay || !this.pageActive || !this.pageShown) return;
+    this.renderStats = this.trackCommandPort.readRenderStats();
+    this.statsTimerId = setInterval((): void => {
+      if (!this.pageActive || !this.showStatsOverlay) {
+        this.stopStatsPolling();
+        return;
+      }
+      this.renderStats = this.trackCommandPort.readRenderStats();
+    }, 1000);
+  }
+
+  private stopStatsPolling(): void {
+    if (this.statsTimerId !== undefined) {
+      clearInterval(this.statsTimerId);
+      this.statsTimerId = undefined;
+    }
+  }
+
+  private seekPreviewText(targetMs: number, offsetMs: number, skipChapterTitle: boolean = false): string {
+    const chapter: number = skipChapterTitle ? -1 : activeChapterIndex(this.chapters, targetMs);
+    const title: string = chapter >= 0
+      ? (this.chapters.find((item: PlayerChapter): boolean => item.index === chapter)?.title ?? '')
+      : '';
+    const time: string = formatPlaybackTime(targetMs) + ' / ' + formatPlaybackTime(this.presentation.durationMs);
+    return time + '  ' + (offsetMs < 0 ? '−' : '+') + formatPlaybackTime(Math.abs(offsetMs)) + (title ? '\n' + title : '');
+  }
+
+  private handleTimelineSliderChange(value: number, mode: SliderChangeMode, trackWidthVp: number = 0): void {
+    const duration: number = this.presentation.durationMs;
+    const current: number = this.presentation.positionMs;
+    const snapped: ChapterSnapResult = snapSeekToChapter(
+      clampSeekPosition(value, duration),
+      duration,
+      this.chapters,
+      trackWidthVp
+    );
+    if (mode === SliderChangeMode.Begin) {
+      this.ended = false;
+      this.seekCoordinator.begin(current);
+      this.presenter.beginSeekPreview();
+      this.presenter.updateSeekPreview(snapped.timeMs);
+      if (snapped.snappedChapter !== undefined) {
+        this.osdText = `${this.seekPreviewText(snapped.timeMs, snapped.timeMs - current, true)} · ${snapped.snappedChapter.title}`;
+      }
+      this.refreshAutoHide(true);
+    } else if (mode === SliderChangeMode.Moving) {
+      const target: number = this.seekCoordinator.preview(snapped.timeMs, duration, current);
+      this.presenter.updateSeekPreview(target);
+      this.osdText = snapped.snappedChapter !== undefined
+        ? `${this.seekPreviewText(target, target - current, true)} · ${snapped.snappedChapter.title}`
+        : this.seekPreviewText(target, target - current);
+    } else {
+      this.osdText = '';
+      const target: number | undefined = this.seekCoordinator.complete(snapped.timeMs, duration, current);
+      if (target !== undefined) {
+        void this.presenter.commitSeek(target);
+        if (mode === SliderChangeMode.Click && snapped.snappedChapter !== undefined) {
+          this.showTransientOsd(snapped.snappedChapter.title);
+        }
+      } else {
+        this.presenter.cancelSeekPreview();
+      }
+      this.refreshAutoHide(true);
+    }
+  }
+
+  private cycleOrientation(): void {
+    const current: number = ORIENTATION_OPTIONS.indexOf(this.presentation.orientation);
+    const next: PlayerDisplayOrientation = ORIENTATION_OPTIONS[(current + 1) % ORIENTATION_OPTIONS.length];
+    void this.presenter.setOrientation(next);
+    const label: string = next === 'landscape' ? '横屏' : (next === 'portrait' ? '竖屏' : '自动');
+    this.showTransientOsd(`画面方向：${label}`);
+    this.refreshAutoHide(true);
+  }
+
+  private setAspectMode(mode: VideoAspectMode): void {
+    this.aspectMode = mode;
+    this.recomputeVideoScale(this.controller.getState());
+    this.showTransientOsd(`画面比例：${aspectLabel(mode)}`);
+    this.refreshAutoHide(true);
+  }
+
+  private cycleAspectMode(): void {
+    const idx: number = ASPECT_OPTIONS.indexOf(this.aspectMode);
+    this.setAspectMode(ASPECT_OPTIONS[(idx + 1) % ASPECT_OPTIONS.length]);
+  }
+
+  private recomputeVideoScale(state: PlayerState): void {
+    const size = fittedSurface(state.mediaPlaybackInfo.videoWidthPx, state.mediaPlaybackInfo.videoHeightPx,
+      this.canvasWidthVp, this.canvasHeightVp);
+    this.surfaceWidth = size.width;
+    this.surfaceHeight = size.height;
+    this.videoScale = videoScaleForMode(this.aspectMode,
+      state.mediaPlaybackInfo.videoWidthPx, state.mediaPlaybackInfo.videoHeightPx,
+      this.canvasWidthVp, this.canvasHeightVp);
+  }
+
+  // Live pinch step: scale is already clamped, no snapping until release.
+  private setZoom(scale: number, centerX: number, centerY: number): void {
+    const from: number = this.zoomScale;
+    this.panX = clampPan(zoomAnchorPan(this.panX, centerX, this.canvasWidthVp / 2, from, scale), this.canvasWidthVp * (scale - 1));
+    this.panY = clampPan(zoomAnchorPan(this.panY, centerY, this.canvasHeightVp / 2, from, scale), this.canvasHeightVp * (scale - 1));
+    this.zoomScale = scale;
+  }
+
+  private settleZoom(target: number): void {
+    this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+      this.zoomScale = target;
+      this.panX = target === 1 ? 0 : clampPan(this.panX, this.canvasWidthVp * (target - 1));
+      this.panY = target === 1 ? 0 : clampPan(this.panY, this.canvasHeightVp * (target - 1));
+    });
+  }
+
+  private panVideo(x: number, y: number): void {
+    if (this.zoomScale <= 1.01) return;
+    this.panX = clampPan(this.panX + x, this.canvasWidthVp * (this.zoomScale - 1));
+    this.panY = clampPan(this.panY + y, this.canvasHeightVp * (this.zoomScale - 1));
+  }
+
+  private async saveScreenshot(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined || this.presentation.engineId !== 'mpv') {
+      this.showTransientOsd('截图仅支持 MPV 引擎');
+      return;
+    }
+    const tempPath: string = `${(host as common.UIAbilityContext).cacheDir}/player-shot.png`;
+    const wasPlaying: boolean = this.controller.getState().phase === 'playing';
+    if (wasPlaying) void this.controller.pause().catch((): void => {});
+    this.subtitlePickerInFlight = true;
+    try {
+      if (!this.trackCommandPort.captureScreenshot(tempPath)) throw new Error('SCREENSHOT_FAILED');
+      const rawTitle: string = (this.routeMedia?.title ?? 'XPlayer').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+      const timeTag: string = formatPlaybackTime(this.presentation.positionMs).replace(/:/g, '-');
+      const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      options.newFileNames = [`${rawTitle}_${timeTag}.png`];
+      options.fileSuffixChoices = ['PNG Image|.png'];
+      const pickerView: picker.DocumentViewPicker = new picker.DocumentViewPicker(host as common.UIAbilityContext);
+      const uris: Array<string> = await pickerView.save(options);
+      if (uris.length > 0) {
+        fileIo.copyFileSync(tempPath, uris[0]);
+        this.showTransientOsd('截图已保存');
+      }
+    } catch (_) {
+      this.showTransientOsd('截图保存失败');
+    } finally {
+      this.subtitlePickerInFlight = false;
+      try { fileIo.unlinkSync(tempPath); } catch (_) {}
+      if (this.teardownPending) {
+        this.teardownPending = false;
+        this.teardownPlayer();
+      } else if (wasPlaying && this.pageActive && !this.teardownCompleted) {
+        void this.controller.play().catch((): void => {});
+      }
+    }
+  }
+
+  pageTransition(): void {
+    PageTransitionEnter({ duration: Motion.fadeNormal, curve: Curve.EaseOut }).scale({ x: 0.97, y: 0.97 }).opacity(0)
+    PageTransitionExit({ duration: Motion.fadeFast, curve: Curve.EaseIn }).scale({ x: 0.98, y: 0.98 }).opacity(0)
+  }
+
+  @Builder
+  private playerCanvas() {
+    Stack() {
+      if (this.avSurfaceMounted) {
+        XComponent({ id: 'player-avplayer-surface', type: XComponentType.SURFACE, controller: this.avSurfaceController })
+          .width(this.surfaceWidth || '100%').height(this.surfaceHeight || '100%')
+          .scale({ x: this.pipLayout ? 1 : this.videoScale * this.zoomScale, y: this.pipLayout ? 1 : this.videoScale * this.zoomScale })
+          .translate({ x: this.pipLayout ? 0 : this.panX, y: this.pipLayout ? 0 : this.panY })
+          .opacity(this.currentEngineId() === 'avplayer' ? 1 : 0)
+      }
+      if (this.currentEngineId() === 'mpv' && this.mpvSurfaceReady && this.mpvSurfaceController !== undefined) {
+        XComponent({ id: `player-mpv-surface-${this.presentation.engineId ?? 'opening'}`,
+          type: XComponentType.SURFACE, controller: this.mpvSurfaceController })
+          .width(this.surfaceWidth || '100%').height(this.surfaceHeight || '100%')
+          .scale({ x: this.pipLayout ? 1 : this.videoScale * this.zoomScale, y: this.pipLayout ? 1 : this.videoScale * this.zoomScale })
+          .translate({ x: this.pipLayout ? 0 : this.panX, y: this.pipLayout ? 0 : this.panY })
+      }
+    }
+    .width('100%').height('100%').backgroundColor(PLAYER_CANVAS).clip(true)
+    .onAreaChange((_oldVal: Area, newVal: Area): void => {
+      this.canvasWidthVp = Number(newVal.width);
+      this.canvasHeightVp = Number(newVal.height);
+      this.recomputeVideoScale(this.controller.getState());
+    })
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+  }
+
+  build() {
+    Stack() {
+      this.playerCanvas()
+
+      PlayerGestureLayer({
+        locked: this.presentation.locked,
+        gesturesEnabled: this.gesturesEnabled,
+        durationMs: this.presentation.durationMs,
+        positionMs: this.presentation.positionMs,
+        brightnessPercent: this.presentation.brightnessPercent,
+        volumePercent: boostedSliderValue(this.presentation.volumePercent,
+          this.presentation.engineId === 'mpv' ? this.mpvAudio.gainPercent : 100),
+        volumeMaxPercent: this.presentation.engineId === 'mpv' ? this.mpvAudio.boostPercent : 100,
+        zoomScale: this.zoomScale,
+        topInsetVp: this.playerTopInsetVp,
+        bottomInsetVp: this.playerBottomInsetVp,
+        leftInsetVp: this.playerLeftInsetVp,
+        rightInsetVp: this.playerRightInsetVp,
+        onZoom: (scale: number, cx: number, cy: number) => this.setZoom(scale, cx, cy),
+        onZoomEnd: () => this.settleZoom(snapZoomScale(this.zoomScale)),
+        onPan: (x: number, y: number) => this.panVideo(x, y),
+        onSingleTap: () => this.handleCanvasTap(),
+        onDoubleTap: (zone: TapZone) => this.handleDoubleTap(zone),
+        onLongPressStart: () => this.handleLongPressStart(),
+        onLongPressEnd: () => this.handleLongPressEnd(),
+        onSeekStart: () => {
+          this.clearOsdTimer();
+          this.seekStartPosMs = this.presentation.positionMs;
+          this.wasPlayingBeforeSeek = this.controller.getState().phase === 'playing';
+          if (this.wasPlayingBeforeSeek) void this.controller.pause().catch((): void => {});
+          this.lastLiveSeekAtMs = 0;
+          this.lastLiveSeekPosMs = this.presentation.positionMs;
+          this.presenter.beginSeekPreview();
+        },
+        onSeekPreview: (targetMs: number, offsetMs: number) => {
+          this.presenter.updateSeekPreview(targetMs);
+          this.osdText = this.seekPreviewText(targetMs, offsetMs);
+          const now: number = Date.now();
+          if (!this.isNetworkMedia() && !this.liveSeekInFlight && now - this.lastLiveSeekAtMs >= LIVE_SEEK_THROTTLE_MS &&
+            Math.abs(targetMs - this.lastLiveSeekPosMs) >= LIVE_SEEK_MIN_DELTA_MS) {
+            this.lastLiveSeekAtMs = now;
+            this.lastLiveSeekPosMs = targetMs;
+            this.liveSeekInFlight = true;
+            void this.controller.seek(targetMs).catch((): void => {}).finally((): void => {
+              this.liveSeekInFlight = false;
+            });
+          }
+        },
+        onSeekCommit: (targetMs: number) => {
+          this.lastLiveSeekPosMs = targetMs;
+          this.ended = false;
+          const resumePlay: boolean = this.wasPlayingBeforeSeek;
+          this.wasPlayingBeforeSeek = false;
+          void this.presenter.commitSeek(targetMs).finally((): void => {
+            if (resumePlay && this.pageActive) void this.controller.play().catch((): void => {});
+          });
+          this.osdText = '';
+        },
+        onSeekCancel: () => {
+          this.presenter.cancelSeekPreview();
+          if (!this.isNetworkMedia() && this.lastLiveSeekPosMs !== this.seekStartPosMs) {
+            void this.controller.seek(this.seekStartPosMs).catch((): void => {});
+          }
+          this.osdText = '';
+        },
+        onBrightnessPreview: (pct: number) => {
+          this.clearOsdTimer();
+          void this.presenter.setBrightness(pct);
+          this.osdMeterKind = 'brightness';
+          this.osdMeterPercent = pct;
+          this.osdMeterMax = 100;
+          this.osdText = `亮度 ${pct}%`;
+        },
+        onVolumePreview: (pct: number) => {
+          this.clearOsdTimer();
+          this.setVolumeFromUi(pct);
+          this.osdMeterKind = 'volume';
+          this.osdMeterPercent = pct;
+          this.osdMeterMax = this.presentation.engineId === 'mpv' ? this.mpvAudio.boostPercent : 100;
+          this.osdText = `音量 ${pct}%`;
+        },
+        onGestureEnd: () => {
+          if (this.wasPlayingBeforeSeek) {
+            this.wasPlayingBeforeSeek = false;
+            if (this.pageActive) void this.controller.play().catch((): void => {});
+          }
+          clearTimeout(this.gestureOsdTimer);
+          this.gestureOsdTimer = setTimeout((): void => {
+            if (!this.pageActive) return;
+            this.osdMeterKind = '';
+            this.osdText = '';
+          }, 600);
+        }
+      })
+
+      PlayerOverlay({
+        snapshot: this.presentation,
+        openingBoot: this.openingBoot,
+        bufferedMs: this.bufferedMs,
+        bufferSpeedText: this.bufferSpeedText,
+        infoLine: this.infoLine,
+        colorTag: this.colorTag,
+        audioBadge: this.audioBadge,
+        chapters: this.chapters,
+        onSelectChapter: (index: number) => this.seekToChapter(index),
+        introOutro: this.introOutro,
+        notice: this.notice,
+        noticeActionLabel: this.noticeActionLabel,
+        onNoticeAction: () => {
+          const fn = this.noticeAction;
+          this.notice = '';
+          this.noticeActionLabel = '';
+          this.noticeAction = undefined;
+          fn?.();
+        },
+        onIntroOutro: (kind: 'intro' | 'outro', clear: boolean) => {
+          const key: string | undefined = this.routeFolderKey;
+          void saveIntroOutro(this.getUIContext().getHostContext() as common.UIAbilityContext | undefined, key, kind, clear,
+            this.controller.getState().positionMs, this.controller.getState().durationMs).then((next: AppPreferences | undefined): void => {
+              if (next !== undefined && this.pageActive && key !== undefined) {
+                this.prefs = next;
+                this.introOutro = introOutroOf(next.introOutros, key);
+              }
+            }).catch((): void => { this.openingBoot = false; });
+        },
+        decodeText: this.decodeText,
+        decodeMode: this.decodeMode,
+        anime4kPreset: this.anime4kPreset,
+        interpolationMode: this.interpolationMode,
+        showStatsOverlay: this.showStatsOverlay,
+        renderStats: this.renderStats,
+        subtitleFontSize: this.subtitleFontSize,
+        subtitlePos: this.subtitlePos,
+        subtitleAssOverride: this.subtitleAssOverride,
+        subtitleCodepage: this.subtitleCodepage,
+        secondarySubtitleTrackId: this.secondarySubtitleTrackId,
+        aspectMode: this.aspectMode,
+        activeMenuRoot: this.menuState.root,
+        menuSubPage: this.menuState.subPage,
+        trackSnapshot: this.trackSnapshot,
+        mpvCommandsEnabled: this.mpvSubtitleCommandsEnabled(),
+        audioDelayMs: this.audioDelayMs,
+        mpvAudio: this.mpvAudio,
+        onSelectBoost: (p: number) => { this.selectVolumeBoost(p); },
+        onToggleNight: (on: boolean) => { this.toggleNightMode(on); },
+        mpvToolsEnabled: this.presentation.engineId === 'mpv',
+        abLoopA: this.abLoopA,
+        abLoopB: this.abLoopB,
+        repeatOne: this.repeatOne,
+        canRepeatOne: !this.btStream,
+        sleepMinutes: this.sleepMinutes,
+        onToggleRepeatOne: (on: boolean) => {
+          this.repeatOne = on;
+          this.showTransientOsd(on ? '已开启单集循环' : '已关闭单集循环');
+        },
+        onSelectSleepMinutes: (mins: number) => { this.setSleepMinutes(mins); },
+        zoomScale: this.zoomScale,
+        canPrev: this.playlistTarget(-1) !== undefined,
+        canNext: this.playlistTarget(1) !== undefined,
+        playlist: this.routePlaylist,
+        playlistIndex: this.routePlaylistIndex,
+        topInsetVp: this.playerTopInsetVp,
+        bottomInsetVp: this.playerBottomInsetVp,
+        leftInsetVp: this.playerLeftInsetVp,
+        rightInsetVp: this.playerRightInsetVp,
+        osdText: this.osdText,
+        osdMeterKind: this.osdMeterKind,
+        osdMeterPercent: this.osdMeterPercent,
+        osdMeterMax: this.osdMeterMax,
+        speedBoost: this.speedBeforeLongPress !== undefined,
+        playbackTapFeedback: this.playbackTapFeedback,
+        phase: this.presentation.phase,
+        correlationId: currentDiagnosticCorrelationId(),
+        onBack: () => { if (!this.consumeInPageBack()) void this.leavePlayback(); },
+        pipSupported: this.pipSupported,
+        onStartPip: () => { void this.startPip(); },
+        ended: this.ended,
+        autoNext: this.autoNext,
+        onCancelAutoNext: () => { this.autoNext = false; },
+        onReplay: () => { this.ended = false;
+          if (this.btStream) { void this.leavePlayback(); return; }
+          void this.controller.seek(0).then((): Promise<void> => this.controller.play()).catch((): void => {}); this.refreshAutoHide(true);
+        },
+        onTogglePlay: () => { this.ended = false;
+          if (this.btStream && btPlayerPlayback(this.routeMedia?.uri ?? '') === undefined) { void this.leavePlayback(); return; }
+          void this.presenter.togglePlayback(); this.refreshAutoHide(true);
+        },
+        onPrev: () => { void this.movePlaylist(-1); },
+        onNext: () => { void this.movePlaylist(1); },
+        onSelectPlaylistIndex: (index: number) => { void this.selectPlaylistIndex(index); },
+        onSliderChange: (v: number, m: SliderChangeMode, w?: number) => this.handleTimelineSliderChange(v, m, w ?? 0),
+        onToggleMenu: (root: PlayerMenuRoot) => {
+          this.menuState = toggleMenuRoot(this.menuState, root);
+          this.showControls();
+        },
+        onSelectEngine: (id: 'avplayer' | 'mpv') => { void this.switchPlaybackEngine(id); },
+        onSelectDecodeMode: (mode: DecodeMode) => { this.selectDecodeMode(mode); },
+        onSelectAnime4k: (preset: Anime4kPreset) => { this.selectAnime4k(preset); },
+        onSelectInterpolation: (mode: InterpolationMode) => { this.selectInterpolation(mode); },
+        onToggleStatsOverlay: (enabled: boolean) => { this.toggleStatsOverlay(enabled); },
+        onCloseMenu: () => {
+          this.menuState = CLOSED_MENU;
+          this.refreshAutoHide(true);
+        },
+        onOpenSubPage: (sub: PlayerMenuSubPage) => {
+          this.getUIContext().animateTo({ curve: Motion.springPanel }, (): void => {
+            this.menuState = openMenuSubPage(this.menuState, sub);
+          });
+          this.refreshAutoHide(true);
+        },
+        onStepBackMenu: () => {
+          const step = stepBackMenu(this.menuState);
+          this.getUIContext().animateTo({ curve: Motion.springPanel }, (): void => {
+            this.menuState = step.next;
+          });
+          this.refreshAutoHide(true);
+        },
+        onCycleAspectMode: () => this.cycleAspectMode(),
+        onToggleLock: () => {
+          this.menuState = CLOSED_MENU;
+          this.presenter.setLocked(!this.presentation.locked);
+          this.refreshAutoHide(true);
+        },
+        onSelectAudio: (id: string) => {
+          if (this.trackSnapshot.audio.tracks.some((track: TrackDescriptor): boolean => track.id === id && track.source === 'embedded')) {
+            void this.changeVideoPreference({ audioTrackId: id }, () => this.trackPresenter.selectAudioTrack(id));
+          } else {
+            void this.trackPresenter.selectAudioTrack(id);
+          }
+        },
+        onSetAudioDelay: (ms: number) => {
+          this.audioDelayMs = Math.max(-5000, Math.min(5000, Math.round(ms / 50) * 50));
+          this.trackCommandPort.setAudioDelayMs(this.audioDelayMs);
+          void this.persistAudioDelayPreference();
+        },
+        onSetAbA: () => {
+          this.abLoopA = this.presentation.positionMs;
+          this.abLoopB = -1;
+          this.trackCommandPort.clearAbLoop();
+          this.trackCommandPort.setAbLoopA(this.abLoopA);
+          this.showTransientOsd('已设置 A 点');
+        },
+        onSetAbB: () => {
+          if (this.abLoopA < 0) { this.showTransientOsd('请先设置 A 点'); return; }
+          if (this.presentation.positionMs <= this.abLoopA + 200) {
+            this.showTransientOsd('B 点需晚于 A 点');
+            return;
+          }
+          const range = abLoopRange(this.abLoopA, this.presentation.positionMs);
+          if (range === undefined) { this.showTransientOsd('请先设置 A 点'); return; }
+          this.abLoopA = range.aMs;
+          this.abLoopB = range.bMs;
+          this.trackCommandPort.setAbLoopA(this.abLoopA);
+          this.trackCommandPort.setAbLoopB(this.abLoopB);
+          this.showTransientOsd('已设置 B 点');
+        },
+        onFrameStep: (forward: boolean) => {
+          if (!this.trackCommandPort.frameStep(forward)) this.showTransientOsd('逐帧控制不可用');
+        },
+        onCaptureScreenshot: () => { void this.saveScreenshot(); },
+        onClearAb: () => {
+          this.abLoopA = -1;
+          this.abLoopB = -1;
+          this.trackCommandPort.clearAbLoop();
+          this.showTransientOsd('已清除 A-B 循环');
+        },
+        onResetZoom: () => this.settleZoom(1),
+        onSelectSubtitle: (id: string) => {
+          if (this.trackSnapshot.subtitles.tracks.some((track: TrackDescriptor): boolean => track.id === id && track.source === 'embedded')) {
+            void this.changeVideoPreference({ subtitleTrackId: id }, () => this.trackPresenter.selectSubtitleTrack(id));
+          } else {
+            void this.trackPresenter.selectSubtitleTrack(id);
+          }
+        },
+        onDisableSubtitle: () => {
+          void this.changeVideoPreference({ subtitleTrackId: null }, () => this.trackPresenter.selectSubtitleTrack(null));
+        },
+        onSelectSecondarySubtitle: (id: string | null) => this.selectSecondarySubtitle(id),
+        onPickExternalSubtitle: () => this.requestExternalSubtitle(),
+        onAdjustSubtitleDelay: (ms: number) => {
+          void this.changeVideoPreference({ subtitleDelayMs: ms }, () => ms === 0
+            ? this.trackPresenter.resetSubtitleDelay() : this.trackPresenter.adjustSubtitleDelay(ms - this.trackSnapshot.subtitleDelayMs));
+        },
+        onAdjustSubtitleScale: (pct: number) => {
+          void this.changeVideoPreference({ subtitleScalePercent: pct },
+            () => this.trackPresenter.adjustSubtitleScale(pct - this.trackSnapshot.subtitleScalePercent));
+        },
+        onAdjustSubtitleFontSize: (size: number) => this.adjustSubtitleFontSize(size),
+        onAdjustSubtitlePos: (pos: number) => {
+          this.subtitlePos = pos;
+          this.trackCommandPort.setSubtitlePos(pos);
+        },
+        onToggleSubtitleAssOverride: (on: boolean) => {
+          this.subtitleAssOverride = on;
+          this.trackCommandPort.setSubtitleAssOverride(on ? 'force' : 'no');
+        },
+        onSelectSubtitleCodepage: (cp: string) => {
+          this.subtitleCodepage = cp;
+          this.trackCommandPort.setSubtitleCodepage(cp);
+        },
+        onSelectRate: (rate: number) => {
+          void this.presenter.setPlaybackRate(rate);
+          this.menuState = CLOSED_MENU;
+          this.refreshAutoHide(true);
+        },
+        onSetBrightness: (pct: number) => { void this.presenter.setBrightness(pct); },
+        onSetVolume: (pct: number) => { this.setVolumeFromUi(pct); },
+        onSetOrientation: (o: PlayerDisplayOrientation) => {
+          void this.presenter.setOrientation(o);
+          const label: string = o === 'landscape' ? '横屏' : (o === 'portrait' ? '竖屏' : '自动');
+          this.showTransientOsd(`画面方向：${label}`);
+        },
+        onSetAspectMode: (m: VideoAspectMode) => this.setAspectMode(m)
+      })
+
+      if (this.pipActive) {
+        Column({ space: 16 }) {
+          Text('正在画中画播放')
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Color.White)
+          Button('返回全屏播放')
+            .height(44)
+            .padding({ left: 24, right: 24 })
+            .backgroundColor('#2F7BF5')
+            .fontColor(Color.White)
+            .onClick(() => { void this.pipController.stop(); })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor('#EE0A0D14')
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
+      }
+
+      if (!this.presentation.locked && this.hasPlaybackError()) {
+        PlayerErrorCard({
+          summary: this.routeError.length > 0 ? this.routeError : errorSummary(this.errorKind()),
+          canRetry: !this.historyRouteError && this.routeMedia !== undefined,
+          canRetryWithMpv: this.presentation.canRetryWithMpv,
+          canRetryWithAvPlayer: !this.historyRouteError && this.routeMedia !== undefined && this.presentation.engineId === 'mpv',
+          technicalDetail: `引擎：${this.presentation.engineId} · 关联码：${currentDiagnosticCorrelationId()}`,
+          historyRouteError: this.historyRouteError,
+          historyReselecting: this.historyReselecting,
+          hasResume: this.routeHasResume,
+          onRetry: () => { void this.retryCurrentPlayback(); },
+          onRetryMpv: () => { void this.switchPlaybackEngine('mpv', true); },
+          onRetryAvPlayer: () => { void this.switchPlaybackEngine('avplayer', false); },
+          onReselectHistory: () => { void this.reselectHistoryMedia(); },
+          onBack: () => { void this.leavePlayback(); }
+        })
+      }
+    }
+    .width('100%').height('100%').backgroundColor(PLAYER_CANVAS)
+    .focusable(true).defaultFocus(true)
+    .onKeyEvent((event: KeyEvent): void => this.handleKeyEvent(event))
+  }
+}

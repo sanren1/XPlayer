@@ -1,0 +1,143 @@
+# XPlayer
+
+面向 HarmonyOS 平板的开源视频播放器。选一个本地文件夹就能开始播放，也可以把家里的 NAS、网络共享和本地视频放在同一个界面里浏览。
+
+**HarmonyOS 6.1 · API 26 · arm64-v8a**　|　版本 `1.0.0`　|　[GPL-3.0](LICENSE)
+
+[快速上手](#快速上手) · [订阅源与版权](#订阅源与版权) · [网络与隐私](#网络与隐私) · [从源码构建](#从源码构建) · [参与贡献](#参与贡献)
+
+## 快速上手
+
+1. **添加媒体**　从侧边栏选择「添加文件夹」，通过系统选择器授权。只想看一个视频时，选择「打开文件」即可。
+2. **连接服务器**　在「网络」下选择「添加服务器」，填写 WebDAV、FTP 或 SMB 连接信息。可以直接播放，也可以复制到已授权的本地目录。
+3. **浏览和续播**　在文件夹中切换列表、卡片或海报墙。要自动匹配海报和剧集信息，请在「设置 → 海报墙」配置自己的 TMDB 凭据。下次打开应用时，可以从「继续观看」返回上次的播放位置。
+
+本地播放无需配置 TMDB、服务器或订阅源。
+
+## 播放与下载
+
+| 想做什么 | 在 XPlayer 中如何操作 |
+| --- | --- |
+| 选择播放引擎 | 使用系统 AVPlayer 或 mpv。AVPlayer 无法播放时，可手动选择用 mpv 重试。 |
+| 切换音轨和字幕 | 用 mpv 选择音轨、加载外挂字幕、调整字幕大小和延迟。启用自动加载并设置语言优先级后，无内嵌字幕的视频可自动选用匹配的外挂字幕。 |
+| 连续看剧 | 在播放页选集或切换上下集。开启「播完自动下一集」后，有下一集时会显示可取消的 3 秒倒计时。 |
+| 调整画面 | 支持画中画、播放速度和画面比例调整。使用 mpv 时还可选择 Anime4K、插帧并查看渲染统计。 |
+| 选择 BT 文件 | 从搜索结果、磁力链接或种子文件进入，勾选视频，查看总大小和保存路径。支持边下边播。 |
+| 指定保存位置 | 已设置默认目录时，「直接下载」使用该目录，「选择目录」可为本次任务另选位置。在下载管理中可暂停、继续、修改保存目录或移动已完成文件。 |
+
+**兼容性**　主要测试设备为 HUAWEI MatePad Pro（MRDI-W10）。解码、HDR 显示和插帧效果取决于片源、设备及播放引擎。格式标签只描述片源，实际输出请以播放信息为准。FTP 使用被动模式，建议仅在可信网络中使用明文连接。
+
+## 订阅源与版权
+
+### 添加和管理订阅
+
+在「设置 → BT 与下载 → 订阅源管理」选择「添加订阅源」，输入兼容 Animeko 格式的 **HTTPS JSON 订阅地址**。也可以点「填入 Animeko 社区源」查看预设地址，确认来源后再添加。
+
+- 订阅文件是一组站点检索规则。当前支持其中的 RSS 规则，网页选择器规则暂未启用。单个站点可通过「手动添加站点」单独配置。
+- 在「数据源管理」中按需启用或关闭站点。点开已添加的订阅可刷新、修改地址或删除。刷新会重新读取第三方规则，请留意新增站点和地址变化。
+- 搜索词会发送给参与检索的站点。只添加可信来源，避免公开带有私人令牌、账号或访问密钥的订阅链接。
+
+### 使用和分享前请确认授权
+
+**XPlayer 的开源许可证适用于项目代码，不授予第三方订阅规则、影视作品、字幕、海报或其他内容的使用权。** 社区订阅由第三方维护。应用能解析订阅或显示搜索结果，不代表项目已核实内容来源或取得传播许可。
+
+- **添加或分享订阅源**　请遵守维护者的许可和目标站点的服务条款。将规则复制到自己的仓库、修改后再发布或随应用分发前，请确认许可范围，并按要求保留署名和许可声明。
+- **播放或下载内容**　请确认拟进行的使用符合所在地法律及权利人的授权范围。可公开访问的链接不等于作品已进入公有领域。关于授权与例外，可参阅[世界知识产权组织的版权常见问题](https://www.wipo.int/zh/web/copyright/faq-copyright)。
+- **使用 BitTorrent**　下载和边下边播期间，客户端可能同时向其他节点上传已获取的文件片段。若授权仅限个人观看，或无法确认是否允许向他人分享，请勿通过 BT 传输该内容。
+
+发现疑似侵权内容时，可先停用相应来源，并联系内容提供方或订阅维护者。若问题涉及本仓库中的代码、资源或预设地址，请通过 GitHub Issues 提供相关文件路径、问题说明及可公开核实的依据。请勿在公开讨论中附上侵权文件、私人凭据或身份证明材料。
+
+## 网络与隐私
+
+「设置 → BT 与下载 → 允许 BT 传输使用系统代理」只控制 BT 传输。**资源站搜索、订阅更新、种子文件和 Tracker 列表请求始终允许使用系统代理。**
+
+| 开关状态 | BT 节点和 Tracker 连接 |
+| --- | --- |
+| 关闭（默认） | 尝试绑定非 VPN 网络直连。若系统不允许建立直连，应用会提示连接失败。 |
+| 开启 | 允许使用系统 HTTP 代理或 VPN。实际路由取决于系统配置、代理规则和协议支持。 |
+
+直连可能向其他节点暴露网络出口 IP，也可能消耗移动数据。切换开关时，现有 BT 节点会重新连接。
+
+应用通过系统选择器获取文件夹授权，服务器密码保存在系统凭据存储中。模块声明的权限可在 [module.json5](entry/src/main/module.json5) 中核对。
+
+| 权限 | 用途 |
+| --- | --- |
+| `INTERNET` | 访问网络共享、元数据服务、订阅站点和 BT 网络 |
+| `GET_NETWORK_INFO` | 识别可用网络，为 BT 直连选择非 VPN 网络 |
+| `FILE_ACCESS_PERSIST` | 保留用户选择的文件夹授权 |
+| `KEEP_BACKGROUND_RUNNING` | 在后台维持播放和传输任务 |
+
+## 从源码构建
+
+以下步骤适用于 Windows PowerShell。请安装带有 HarmonyOS API 26 SDK、Native 工具链和 JBR 的 DevEco Studio，并确保可以运行 `curl.exe` 和 `tar.exe`。项目使用 ArkTS、ArkUI 和 C++，mpv 依赖版本见 [entry/oh-package.json5](entry/oh-package.json5)。
+
+### 1. 准备工程和原生依赖
+
+在仓库根目录打开 PowerShell，将 `$deveco` 改为实际安装路径。首次构建需联网下载并校验 libsmb2、libtorrent、Boost 和 LibreSSL 的源码。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$deveco = 'E:/Software/DevEco Studio'
+$env:DEVECO_SDK_HOME = "$deveco/sdk"
+$env:JAVA_HOME = "$deveco/jbr"
+$env:PATH = "$deveco/jbr/bin;$deveco/tools/node;$env:PATH"
+$native = "$deveco/sdk/default/openharmony/native"
+
+if (!(Test-Path ./build-profile.json5)) {
+    Copy-Item ./build-profile.example.json5 ./build-profile.json5
+}
+& ./third_party/smb2/build-ohos-smb2.ps1 -SdkNative $native
+& ./third_party/libtorrent/build-ohos-libtorrent.ps1 -SdkNative $native
+```
+
+### 2. 安装模块依赖并构建
+
+在同一个 PowerShell 窗口执行。请从 `entry` 安装模块依赖，构建使用 DevEco Studio 自带的 Hvigor 插件。在根目录直接运行 `ohpm install` 可能因找不到该插件而失败。
+
+```powershell
+Push-Location entry
+try {
+    & "$deveco/tools/ohpm/bin/ohpm.bat" install --no-install_all
+    if ($LASTEXITCODE -ne 0) { throw 'ohpm install failed' }
+} finally {
+    Pop-Location
+}
+
+& "$deveco/tools/node/node.exe" "$deveco/tools/hvigor/bin/hvigorw.js" `
+    assembleHap --mode module -p product=default -p module=entry -p buildMode=debug --no-daemon
+if ($LASTEXITCODE -ne 0) { throw 'assembleHap failed' }
+```
+
+构建产物位于 `entry/build/default/outputs/default/`。移动或重命名工程目录后，如果出现模块找不到的错误，请重新执行依赖安装步骤以更新本地链接。
+
+### 3. 真机调试与分发
+
+[构建模板](build-profile.example.json5) 不含签名信息。未配置签名时，可用 `entry-default-unsigned.hap` 验证构建。要安装到真机，请在 DevEco Studio 的 **File → Project Structure → Signing Configs** 中配置自动签名，确认签名与 [应用包名](AppScope/app.json5) 匹配，重新构建后使用 `entry-default-signed.hap`。
+
+请勿提交根目录的 `build-profile.json5`、证书、私钥或密码。公开分发安装包前，请配置发布签名、核验最终产物，并逐项检查[第三方组件的源码和许可材料](THIRD_PARTY_NOTICES.md#distribution-materials)。
+
+## 参与贡献
+
+欢迎通过 Issues 反馈问题，或提交 Pull Request。报告播放问题时，请提供设备型号、系统版本、播放引擎、媒体格式、复现步骤和预期结果。请先隐去日志、截图中的私有路径、服务器地址和密钥。
+
+| 目录 | 主要内容 |
+| --- | --- |
+| [entry/src/main/ets](entry/src/main/ets) | 页面与组件、播放控制、媒体访问、下载任务和偏好设置 |
+| [entry/src/main/cpp](entry/src/main/cpp) | SMB 和 BitTorrent 原生接口 |
+| [third_party](third_party) | 原生依赖的版本、校验值和构建脚本 |
+| [scripts](scripts) | 源码检查和逻辑回归测试 |
+
+在仓库根目录使用 Node.js 24 运行检查。涉及界面、播放或网络行为的改动，请另外说明真机验证结果。
+
+```powershell
+Get-ChildItem scripts/verify-*.mjs | Sort-Object Name | ForEach-Object {
+    node $_.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Verification failed: $($_.Name)" }
+}
+```
+
+## 许可证与致谢
+
+XPlayer 采用 [GNU GPL v3](LICENSE) 发布。第三方组件各自遵循其许可证，来源、构建信息和声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+感谢 mpv、FFmpeg、libsmb2、libtorrent、Anime4K 等开源项目。

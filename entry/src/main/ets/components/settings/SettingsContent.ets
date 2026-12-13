@@ -1,0 +1,692 @@
+import { SettingsChoice } from './rows/NativeSettingsRows';
+import { SheetDialog } from '../SheetDialog';
+import { PlaybackSettingsPage } from './pages/PlaybackSettingsPage';
+import { PictureSettingsPage } from './pages/PictureSettingsPage';
+import { SubtitlesSettingsPage } from './pages/SubtitlesSettingsPage';
+import { PosterSettingsPage } from './pages/PosterSettingsPage';
+import { StorageSettingsPage } from './pages/StorageSettingsPage';
+import { BtSettingsPage } from './pages/BtSettingsPage';
+import { DEFAULT_DMHY_BASE_URL, DEFAULT_MIKAN_BASE_URL, DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
+import { common } from '@kit.AbilityKit';
+import { promptAction } from '@kit.ArkUI';
+import { PlaybackHistoryStore } from '../../data/PlaybackHistory';
+import { BtProgressStore } from '../../data/BtProgressStore';
+import { NetworkProgressStore } from '../../data/NetworkProgressStore';
+import { PreferencesStore } from '../../data/Preferences';
+import type { PlaybackHistorySaveResult } from '../../data/PlaybackHistory';
+import { Tokens } from '../../theme/Tokens';
+import { clearThumbnailCache } from '../../media/MediaInfoProbe';
+import { btStreamCacheBytes, trimBtStreamCache } from '../../media/BtStreamSession';
+import { PosterCache } from '../../data/PosterCache';
+import { clearRatingsCache } from '../../data/RatingCache';
+import { PosterLayoutCache } from '../../data/PosterLayoutCache';
+import { PosterMatchStore } from '../../data/PosterMatchStore';
+import { TmdbDetailCache } from '../../data/TmdbDetailCache';
+import { clearTmdbKey, loadTmdbKey, saveTmdbKey } from '../../data/TmdbKey';
+import { TmdbClient } from '../../media/TmdbClient';
+import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, FALLBACK_TMDB_API_BASE, TmdbTestResult, formatCacheSize } from '../../media/TmdbModel';
+import { TmdbKeyDialog } from './TmdbKeyDialog';
+import { TmdbUrlDialog, TmdbUrlPreset } from './TmdbUrlDialog';
+import { clearDiagnosticEvents, currentDiagnosticCorrelationId } from '../../diagnostics/DiagnosticLog';
+import {
+  ANIME4K_PRESETS,
+  AUDIO_LANGUAGES,
+  DEFAULT_PREFERENCES,
+  POSTER_DETAIL_BACKDROPS,
+  POSTER_LANGUAGES,
+  DECODE_MODES,
+  LONG_PRESS_SPEEDS,
+  NETWORK_BUFFER_DEFAULT_MB,
+  NETWORK_BUFFER_OPTIONS,
+  SUBTITLE_FONT_SIZE_DEFAULT,
+  SUBTITLE_LANGUAGES,
+  VOLUME_BOOST_OPTIONS,
+  withPreferences
+} from '../../data/PreferencesModel';
+import { PLAYBACK_SPEEDS } from '../../player/PlayerUiModel';
+import type { Anime4kPreset, AppPreferences, AudioLanguagePreference, DecodeMode, DefaultEngine, NetworkBufferOption, PreferencesPatch, SubtitleLanguagePreference } from '../../data/PreferencesModel';
+
+const ENGINES: DefaultEngine[] = ['avplayer', 'mpv'];
+const SEEK_STEPS: number[] = [5, 10, 15, 30];
+const TMDB_API_PRESETS: ReadonlyArray<TmdbUrlPreset> = [
+  { label: '官方默认', url: DEFAULT_TMDB_API_BASE },
+  { label: '官方备选', url: FALLBACK_TMDB_API_BASE }
+];
+const TMDB_IMAGE_PRESETS: ReadonlyArray<TmdbUrlPreset> = [
+  { label: '官方默认', url: DEFAULT_TMDB_IMAGE_BASE }
+];
+
+function levelIndex(list: ReadonlyArray<string> | undefined, level: number, all: ReadonlyArray<string>): number {
+  const i: number = all.indexOf(list?.[level] ?? 'default');
+  return i >= 0 ? i : 0;
+}
+
+function trimmedPriority(list: ReadonlyArray<string>): string {
+  return list.join(',').replace(/(,default)+$/, '').replace(/^default$/, '');
+}
+
+/** Trailing empty slots do not count as a change. */
+function samePriority(a: ReadonlyArray<string> | undefined, b: ReadonlyArray<string>): boolean {
+  return trimmedPriority(a ?? []) === trimmedPriority(b);
+}
+
+@CustomDialog
+struct ConfirmSettingsAction {
+  controller: CustomDialogController = new CustomDialogController({ builder: undefined });
+  title: string = '';
+  primaryLabel: string = '清除';
+  message: string = '';
+  onConfirm: () => void = () => {};
+
+  build() {
+    SheetDialog({ title: this.title, primaryLabel: this.primaryLabel, primaryTone: 'danger',
+      onPrimary: (): void => { this.controller.close(); this.onConfirm(); },
+      onClose: (): void => this.controller.close()
+    }) {
+      if (this.message.length > 0) {
+        Text(this.message).fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary)
+          .width('100%').padding({ left: Tokens.space2, right: Tokens.space2 })
+      }
+    }
+  }
+}
+
+@Component
+export struct SettingsContent {
+  @Link @Watch('openCategory') visible: boolean;
+  @Link @Watch('syncFromSettings') settings: AppPreferences;
+  onChange: (next: AppPreferences) => void = () => {};
+  onBtChange: (patch: PreferencesPatch) => void = () => {};
+  @Prop narrow: boolean = false;
+  onHistoryCleared: () => void = () => {};
+  onThumbsCleared: () => void = () => {};
+  @Prop @Watch('openCategory') category: number = 1;
+  @Prop subsection: string = '';
+  onChoice: (choice: SettingsChoice) => void = () => {};
+  onSection: (section: string) => void = () => {};
+  @State correlationId: string = '';
+  @State @Watch('emit') engineIndex: number = 0;
+  @State @Watch('emit') decodeModeIndex: number = 0;
+  @State @Watch('emit') anime4kIndex: number = 0;
+  @State @Watch('emit') interpolationOn: boolean = false;
+  @State @Watch('emit') enhanceSessionOnly: boolean = true;
+  @State @Watch('emit') showStatsOverlay: boolean = false;
+  @State @Watch('emit') boostIndex: number = 0;
+  @State @Watch('emit') nightMode: boolean = false;
+  @State @Watch('emit') remember: boolean = true;
+  @State @Watch('emit') autoPlayNext: boolean = false;
+  @State @Watch('emit') backgroundPlayback: boolean = false;
+  @State @Watch('emit') speedIndex: number = 2;
+  @State @Watch('emit') seekStepIndex: number = 1;
+  @State @Watch('emit') longPressIndex: number = 1;
+  @State @Watch('emit') networkBufferIndex: number = 1;
+  @State @Watch('emit') autoLoadSubtitles: boolean = true;
+  @State @Watch('emit') subFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
+  @State @Watch('emit') subBold: boolean = false;
+  @State @Watch('emit') subColor: string = '#FFFFFF';
+  @State @Watch('emit') subBorderSize: number = 2;
+  @State @Watch('emit') subBorderColor: string = '#000000';
+  @State @Watch('emit') subShadowOffset: number = 1;
+  @State @Watch('emitAudioPriority') audioLang0: number = 0;
+  @State @Watch('emitAudioPriority') audioLang1: number = 0;
+  @State @Watch('emitAudioPriority') audioLang2: number = 0;
+  @State @Watch('emitSubtitlePriority') subLang0: number = 0;
+  @State @Watch('emitSubtitlePriority') subLang1: number = 0;
+  @State @Watch('emitSubtitlePriority') subLang2: number = 0;
+  @State @Watch('emit') posterWall: boolean = false;
+  @State @Watch('emit') posterLangIndex: number = 0;
+  @State @Watch('emit') posterBackdropIndex: number = 0;
+  @State @Watch('emit') tmdbApiBaseUrl: string = DEFAULT_TMDB_API_BASE;
+  @State @Watch('emit') tmdbImageBaseUrl: string = DEFAULT_TMDB_IMAGE_BASE;
+  @State tmdbKeySet: boolean = false;
+  @State tmdbTestStatus: string = '';
+  @State tmdbTesting: boolean = false;
+  private tmdbTestSeq: number = 0;
+  private tmdbKeySeq: number = 0;
+  private posterCacheSeq: number = 0;
+  @State private posterCacheText: string = '';
+  @State private btCacheText: string = '';
+  @State @Watch('emit') gesturesEnabled: boolean = true;
+  private syncing: boolean = false;
+
+  private confirmDialog: CustomDialogController | undefined;
+  private apiUrlDialog: CustomDialogController | undefined = undefined;
+  private imageUrlDialog: CustomDialogController | undefined = undefined;
+  private keyDialog: CustomDialogController = new CustomDialogController({
+    builder: TmdbKeyDialog({
+      onSave: (key: string): void => { void this.saveKey(key); },
+      onClear: (): void => { void this.clearKey(); }
+    }),
+    alignment: DialogAlignment.Center,
+    customStyle: true
+  });
+
+  aboutToAppear(): void {
+    this.openCategory();
+  }
+
+  openCategory(): void {
+    if (!this.visible) return;
+    this.syncFromSettings();
+    if (this.category === 4 || this.category === 6) void this.refreshPosterCacheSize();
+    if (this.category === 6) void this.refreshBtCacheSize();
+    if (this.category === 4) void this.refreshKey();
+  }
+
+  private async refreshKey(): Promise<void> {
+    const seq: number = ++this.tmdbKeySeq;
+    const keySet: boolean = (await loadTmdbKey()) !== undefined;
+    if (seq === this.tmdbKeySeq) this.tmdbKeySet = keySet;
+  }
+
+  private resetTmdbTestStatus(): void {
+    this.tmdbTestSeq += 1;
+    this.tmdbTestStatus = '';
+    this.tmdbTesting = false;
+  }
+
+  private displayHost(url: string): string {
+    return url.replace(/^https:\/\//i, '');
+  }
+
+  private async saveKey(key: string): Promise<void> {
+    const changed: boolean = (await loadTmdbKey()) !== key;
+    if (!changed || await saveTmdbKey(key)) {
+      this.tmdbKeySeq += 1;
+      this.tmdbKeySet = true;
+      if (changed) this.resetTmdbTestStatus();
+      promptAction.showToast({ message: '已保存' });
+    } else promptAction.showToast({ message: '保存失败，请重试' });
+  }
+
+  private async clearKey(): Promise<void> {
+    if (await clearTmdbKey()) {
+      this.tmdbKeySeq += 1;
+      this.tmdbKeySet = false;
+      this.resetTmdbTestStatus();
+      promptAction.showToast({ message: '已清除' });
+    } else promptAction.showToast({ message: '清除失败，请重试' });
+  }
+
+  private openApiUrlDialog(): void {
+    this.apiUrlDialog = new CustomDialogController({
+      builder: TmdbUrlDialog({
+        title: 'API 地址',
+        presets: TMDB_API_PRESETS,
+        initialUrl: this.tmdbApiBaseUrl,
+        onSave: (url: string): void => {
+          if (url === this.tmdbApiBaseUrl) return;
+          this.tmdbApiBaseUrl = url;
+          this.resetTmdbTestStatus();
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      customStyle: true
+    });
+    this.apiUrlDialog.open();
+  }
+
+  private openImageUrlDialog(): void {
+    this.imageUrlDialog = new CustomDialogController({
+      builder: TmdbUrlDialog({
+        title: '图片地址',
+        presets: TMDB_IMAGE_PRESETS,
+        initialUrl: this.tmdbImageBaseUrl,
+        onSave: (url: string): void => {
+          if (url === this.tmdbImageBaseUrl) return;
+          this.tmdbImageBaseUrl = url;
+          this.resetTmdbTestStatus();
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      customStyle: true
+    });
+    this.imageUrlDialog.open();
+  }
+
+  private async testTmdbConnection(): Promise<void> {
+    if (this.tmdbTesting) return;
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const seq: number = ++this.tmdbTestSeq;
+    this.tmdbTesting = true;
+    this.tmdbTestStatus = '测试中…';
+    try {
+      const key: string | undefined = await loadTmdbKey();
+      if (seq !== this.tmdbTestSeq) return;
+      if (key === undefined) {
+        this.tmdbTestStatus = '未设置 API Key';
+        return;
+      }
+      const lang: string = POSTER_LANGUAGES[this.posterLangIndex] ?? 'zh-CN';
+      const client: TmdbClient = new TmdbClient((host as common.UIAbilityContext).cacheDir, key, lang, {
+        apiBase: this.tmdbApiBaseUrl,
+        imageBase: this.tmdbImageBaseUrl
+      });
+      const result: TmdbTestResult = await client.testConnection();
+      if (seq !== this.tmdbTestSeq) return;
+      this.tmdbTestStatus = result === 'ok' ? '可用' : result === 'invalid-key' ? 'Key 无效' : '无法连接';
+    } catch (_) {
+      if (seq === this.tmdbTestSeq) this.tmdbTestStatus = '无法连接';
+    } finally {
+      if (seq === this.tmdbTestSeq) this.tmdbTesting = false;
+    }
+  }
+
+  private confirmClearPosters(): void {
+    this.openConfirmation('清除海报缓存？', (): void => { void this.clearPosters(); }, '清除', '保留手动匹配。');
+  }
+
+  private async clearPosters(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const context: common.UIAbilityContext = host as common.UIAbilityContext;
+    await new TmdbDetailCache(context.cacheDir).clear();
+    await clearRatingsCache(context.cacheDir);
+    await PosterLayoutCache.of(context.cacheDir).clear();
+    await this.posterCache()?.clear();
+    promptAction.showToast({ message: '已清除' });
+    void this.refreshPosterCacheSize();
+  }
+
+  private confirmClearPosterMatches(): void {
+    this.openConfirmation('清除所有手动海报匹配记录？', (): void => { void this.clearPosterMatches(); });
+  }
+
+  private async clearPosterMatches(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const context: common.UIAbilityContext = host as common.UIAbilityContext;
+    await new PosterMatchStore(context).clear();
+    await PosterLayoutCache.of(context.cacheDir).clear();
+    promptAction.showToast({ message: '已清除' });
+  }
+
+  private posterCache(): PosterCache | undefined {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    return host === undefined ? undefined : PosterCache.of((host as common.UIAbilityContext).cacheDir + '/posters');
+  }
+
+  /** Folder size is summed asynchronously (fs.stat per file), so opening settings never blocks the UI. */
+  private async refreshPosterCacheSize(): Promise<void> {
+    const cache: PosterCache | undefined = this.posterCache();
+    if (cache === undefined) return;
+    const seq: number = ++this.posterCacheSeq;
+    const bytes: number | undefined = await cache.usage();
+    if (seq === this.posterCacheSeq) this.posterCacheText = bytes === undefined ? '' : formatCacheSize(bytes);
+  }
+
+  private openConfirmation(title: string, onConfirm: () => void, primaryLabel: string = '清除', message: string = ''): void {
+    this.confirmDialog = new CustomDialogController({
+      builder: ConfirmSettingsAction({ title, primaryLabel, message, onConfirm }),
+      alignment: DialogAlignment.Center, customStyle: true
+    });
+    this.confirmDialog.open();
+  }
+
+  private confirmClearHistory(): void {
+    this.openConfirmation('清除所有播放记录？', (): void => { void this.clearHistory(); });
+  }
+
+  private async clearHistory(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const context: common.UIAbilityContext = host as common.UIAbilityContext;
+    const results: Array<boolean> = await Promise.all([
+      new PlaybackHistoryStore(context).clear().then((result: PlaybackHistorySaveResult): boolean => result.status === 'saved'),
+      new NetworkProgressStore(context).clear().then((): boolean => true, (): boolean => false),
+      new BtProgressStore(context).clear().then((): boolean => true, (): boolean => false)
+    ]);
+    this.onHistoryCleared();
+    promptAction.showToast({ message: results.every((saved: boolean): boolean => saved) ? '已清除' : '部分记录清除失败，请重试' });
+  }
+
+  private confirmClearFolderMemory(): void {
+    this.openConfirmation('清除文件夹记忆？', (): void => { void this.clearFolderMemory(); },
+      '清除', '清除所有文件夹保存的音轨、字幕和片头片尾记忆。');
+  }
+
+  private async clearFolderMemory(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const saved: AppPreferences | undefined = await new PreferencesStore(host as common.UIAbilityContext).clearFolderMemory();
+    if (saved === undefined) {
+      promptAction.showToast({ message: '清除失败，请重试' });
+      return;
+    }
+    this.onChange(withPreferences(this.settings, { folderTracks: [], introOutros: [] }));
+    promptAction.showToast({ message: '已清除' });
+  }
+
+  private async clearThumbnails(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    await clearThumbnailCache((host as common.UIAbilityContext).cacheDir);
+    this.onThumbsCleared();
+    promptAction.showToast({ message: '已清除' });
+  }
+
+  syncFromSettings(): void {
+    if (!this.visible) return;
+    this.syncing = true;
+    this.correlationId = currentDiagnosticCorrelationId();
+    this.engineIndex = this.settings.defaultEngine === 'mpv' ? 1 : 0;
+    const dmIdx: number = DECODE_MODES.indexOf(this.settings.decodeMode ?? 'auto');
+    this.decodeModeIndex = dmIdx >= 0 ? dmIdx : 0;
+    const a4kIdx: number = ANIME4K_PRESETS.indexOf(this.settings.anime4kPreset ?? 'off');
+    this.anime4kIndex = a4kIdx >= 0 ? a4kIdx : 0;
+    this.interpolationOn = (this.settings.interpolationMode ?? 'off') === 'on';
+    this.enhanceSessionOnly = this.settings.enhanceSessionOnly ?? true;
+    this.showStatsOverlay = this.settings.showStatsOverlay ?? false;
+    const bIdx: number = VOLUME_BOOST_OPTIONS.indexOf(this.settings.volumeBoostPercent ?? 100);
+    this.boostIndex = bIdx >= 0 ? bIdx : 0;
+    this.nightMode = this.settings.nightMode ?? false;
+    this.remember = this.settings.rememberPlaybackPosition;
+    this.autoPlayNext = this.settings.autoPlayNext ?? false;
+    this.backgroundPlayback = this.settings.backgroundPlayback ?? false;
+    const spIdx: number = PLAYBACK_SPEEDS.indexOf(this.settings.defaultSpeed ?? 1.0);
+    this.speedIndex = spIdx >= 0 ? spIdx : PLAYBACK_SPEEDS.indexOf(1);
+    const stIdx: number = SEEK_STEPS.indexOf(this.settings.seekStepSeconds ?? 10);
+    this.seekStepIndex = stIdx >= 0 ? stIdx : 1;
+    const lpIdx: number = LONG_PRESS_SPEEDS.indexOf(this.settings.longPressSpeed ?? 2);
+    this.longPressIndex = lpIdx >= 0 ? lpIdx : 1;
+    const nbIdx: number = NETWORK_BUFFER_OPTIONS.indexOf(this.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB);
+    this.networkBufferIndex = nbIdx >= 0 ? nbIdx : 1;
+    this.autoLoadSubtitles = this.settings.autoLoadSubtitles ?? true;
+    this.subFontSize = this.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
+    this.subBold = this.settings.subtitleBold ?? false;
+    this.subColor = this.settings.subtitleColor ?? '#FFFFFF';
+    this.subBorderSize = this.settings.subtitleBorderSize ?? 2;
+    this.subBorderColor = this.settings.subtitleBorderColor ?? '#000000';
+    this.subShadowOffset = this.settings.subtitleShadowOffset ?? 1;
+    const audioPriority: ReadonlyArray<string> | undefined = this.settings.audioLanguagePriority;
+    const subtitlePriority: ReadonlyArray<string> | undefined = this.settings.subtitleLanguagePriority;
+    this.audioLang0 = levelIndex(audioPriority, 0, AUDIO_LANGUAGES);
+    this.audioLang1 = levelIndex(audioPriority, 1, AUDIO_LANGUAGES);
+    this.audioLang2 = levelIndex(audioPriority, 2, AUDIO_LANGUAGES);
+    this.subLang0 = levelIndex(subtitlePriority, 0, SUBTITLE_LANGUAGES);
+    this.subLang1 = levelIndex(subtitlePriority, 1, SUBTITLE_LANGUAGES);
+    this.subLang2 = levelIndex(subtitlePriority, 2, SUBTITLE_LANGUAGES);
+    this.posterWall = this.settings.posterWallEnabled ?? false;
+    const posterLangIdx: number = POSTER_LANGUAGES.indexOf(this.settings.posterLanguage ?? 'zh-CN');
+    this.posterLangIndex = posterLangIdx >= 0 ? posterLangIdx : 0;
+    const pbIdx: number = POSTER_DETAIL_BACKDROPS.indexOf(this.settings.posterDetailBackdrop ?? 'still');
+    this.posterBackdropIndex = pbIdx >= 0 ? pbIdx : 0;
+    const apiBaseUrl: string = this.settings.tmdbApiBaseUrl ?? DEFAULT_TMDB_API_BASE;
+    const imageBaseUrl: string = this.settings.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE;
+    if (apiBaseUrl !== this.tmdbApiBaseUrl || imageBaseUrl !== this.tmdbImageBaseUrl) {
+      this.tmdbApiBaseUrl = apiBaseUrl;
+      this.tmdbImageBaseUrl = imageBaseUrl;
+      this.resetTmdbTestStatus();
+    }
+    this.gesturesEnabled = this.settings.gesturesEnabled ?? true;
+    this.syncing = false;
+  }
+
+  emitAudioPriority(): void {
+    if (this.syncing) return;
+    this.syncing = true;
+    if (this.audioLang0 === 0 || this.audioLang1 === this.audioLang0) this.audioLang1 = 0;
+    if (this.audioLang0 === 0 || this.audioLang2 === this.audioLang0 || this.audioLang2 === this.audioLang1) this.audioLang2 = 0;
+    this.syncing = false;
+    this.emit();
+  }
+
+  emitSubtitlePriority(): void {
+    if (this.syncing) return;
+    this.syncing = true;
+    const off: number = SUBTITLE_LANGUAGES.indexOf('off');
+    if (this.subLang0 === 0 || this.subLang0 === off) {
+      this.subLang1 = 0;
+      this.subLang2 = 0;
+    } else {
+      if (this.subLang1 === this.subLang0) this.subLang1 = 0;
+      if (this.subLang1 === off || this.subLang2 === this.subLang0 || this.subLang2 === this.subLang1) this.subLang2 = 0;
+    }
+    this.syncing = false;
+    this.emit();
+  }
+
+  emit(): void {
+    if (this.syncing) return;
+    const engine: DefaultEngine = ENGINES[this.engineIndex] ?? 'avplayer';
+    const decodeMode: DecodeMode = DECODE_MODES[this.decodeModeIndex] ?? 'auto';
+    const anime4kPreset: Anime4kPreset = ANIME4K_PRESETS[this.anime4kIndex] ?? 'off';
+    const defaultSpeed: number = PLAYBACK_SPEEDS[this.speedIndex] ?? 1.0;
+    const longPressSpeed: number = LONG_PRESS_SPEEDS[this.longPressIndex] ?? 2;
+    const networkBufferMb: NetworkBufferOption = NETWORK_BUFFER_OPTIONS[this.networkBufferIndex] ?? NETWORK_BUFFER_DEFAULT_MB;
+    const volumeBoostPercent: number = VOLUME_BOOST_OPTIONS[this.boostIndex] ?? 100;
+    const seekStepSeconds: number = SEEK_STEPS[this.seekStepIndex] ?? 10;
+    const audioLanguagePriority: AudioLanguagePreference[] =
+      [AUDIO_LANGUAGES[this.audioLang0], AUDIO_LANGUAGES[this.audioLang1], AUDIO_LANGUAGES[this.audioLang2]];
+    const subtitleLanguagePriority: SubtitleLanguagePreference[] =
+      [SUBTITLE_LANGUAGES[this.subLang0], SUBTITLE_LANGUAGES[this.subLang1], SUBTITLE_LANGUAGES[this.subLang2]];
+    if (engine === this.settings.defaultEngine &&
+      decodeMode === (this.settings.decodeMode ?? 'auto') &&
+      anime4kPreset === (this.settings.anime4kPreset ?? 'off') &&
+      this.interpolationOn === ((this.settings.interpolationMode ?? 'off') === 'on') &&
+      this.enhanceSessionOnly === (this.settings.enhanceSessionOnly ?? true) &&
+      this.showStatsOverlay === (this.settings.showStatsOverlay ?? false) &&
+      volumeBoostPercent === (this.settings.volumeBoostPercent ?? 100) &&
+      this.nightMode === (this.settings.nightMode ?? false) &&
+      this.remember === this.settings.rememberPlaybackPosition &&
+      this.autoPlayNext === (this.settings.autoPlayNext ?? false) &&
+      this.backgroundPlayback === (this.settings.backgroundPlayback ?? false) &&
+      defaultSpeed === (this.settings.defaultSpeed ?? 1.0) &&
+      seekStepSeconds === (this.settings.seekStepSeconds ?? 10) &&
+      longPressSpeed === (this.settings.longPressSpeed ?? 2) &&
+      networkBufferMb === (this.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB) &&
+      this.autoLoadSubtitles === (this.settings.autoLoadSubtitles ?? true) &&
+      this.subFontSize === (this.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT) &&
+      this.subBold === (this.settings.subtitleBold ?? false) &&
+      this.subColor === (this.settings.subtitleColor ?? '#FFFFFF') &&
+      this.subBorderSize === (this.settings.subtitleBorderSize ?? 2) &&
+      this.subBorderColor === (this.settings.subtitleBorderColor ?? '#000000') &&
+      this.subShadowOffset === (this.settings.subtitleShadowOffset ?? 1) &&
+      samePriority(this.settings.audioLanguagePriority, audioLanguagePriority) &&
+      samePriority(this.settings.subtitleLanguagePriority, subtitleLanguagePriority) &&
+      this.posterWall === (this.settings.posterWallEnabled ?? false) &&
+      (POSTER_LANGUAGES[this.posterLangIndex] ?? 'zh-CN') === (this.settings.posterLanguage ?? 'zh-CN') &&
+      (POSTER_DETAIL_BACKDROPS[this.posterBackdropIndex] ?? 'still') === (this.settings.posterDetailBackdrop ?? 'still') &&
+      this.tmdbApiBaseUrl === (this.settings.tmdbApiBaseUrl ?? DEFAULT_TMDB_API_BASE) &&
+      this.tmdbImageBaseUrl === (this.settings.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE) &&
+      this.gesturesEnabled === (this.settings.gesturesEnabled ?? true)) return;
+    this.onChange(withPreferences(this.settings, {
+      defaultEngine: engine,
+      decodeMode,
+      anime4kPreset,
+      interpolationMode: this.interpolationOn ? 'on' : 'off',
+      enhanceSessionOnly: this.enhanceSessionOnly,
+      showStatsOverlay: this.showStatsOverlay,
+      volumeBoostPercent,
+      nightMode: this.nightMode,
+      rememberPlaybackPosition: this.remember,
+      autoPlayNext: this.autoPlayNext,
+      backgroundPlayback: this.backgroundPlayback,
+      defaultSpeed,
+      seekStepSeconds,
+      longPressSpeed,
+      networkBufferMb,
+      autoLoadSubtitles: this.autoLoadSubtitles,
+      subtitleFontSize: this.subFontSize,
+      subtitleBold: this.subBold,
+      subtitleColor: this.subColor,
+      subtitleBorderSize: this.subBorderSize,
+      subtitleBorderColor: this.subBorderColor,
+      subtitleShadowOffset: this.subShadowOffset,
+      audioLanguagePriority,
+      subtitleLanguagePriority,
+      posterWallEnabled: this.posterWall,
+      posterLanguage: POSTER_LANGUAGES[this.posterLangIndex] ?? 'zh-CN',
+      posterDetailBackdrop: POSTER_DETAIL_BACKDROPS[this.posterBackdropIndex] ?? 'still',
+      tmdbApiBaseUrl: this.tmdbApiBaseUrl,
+      tmdbImageBaseUrl: this.tmdbImageBaseUrl,
+      gesturesEnabled: this.gesturesEnabled
+    }));
+  }
+
+  private clearDiagnostics(): void {
+    clearDiagnosticEvents();
+    promptAction.showToast({ message: '诊断已清空' });
+  }
+
+  private switchToMpv(): void {
+    this.engineIndex = 1;
+    promptAction.showToast({ message: '已切换默认引擎为 MPV' });
+  }
+
+  private resetSubtitleStyle(): void {
+    this.subFontSize = SUBTITLE_FONT_SIZE_DEFAULT;
+    this.subBold = false;
+    this.subColor = '#FFFFFF';
+    this.subBorderSize = 2;
+    this.subBorderColor = '#000000';
+    this.subShadowOffset = 1;
+    promptAction.showToast({ message: '已恢复默认字幕样式' });
+  }
+
+  private confirmResetDefaults(): void {
+    this.openConfirmation('恢复默认设置？', (): void => { this.resetDefaults(); }, '恢复',
+      '保留文件夹、服务器、文件夹记忆、BT 订阅和 API Key；重置界面布局与排序。');
+  }
+
+  private async refreshBtCacheSize(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    try {
+      const bytes: number = await btStreamCacheBytes((host as common.UIAbilityContext).cacheDir);
+      this.btCacheText = formatCacheSize(bytes);
+    } catch (_) { this.btCacheText = ''; }
+  }
+
+  private async clearBtCache(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    await trimBtStreamCache((host as common.UIAbilityContext).cacheDir, 0);
+    await this.refreshBtCacheSize();
+    promptAction.showToast({ message: 'BT 在线缓冲已清除' });
+  }
+
+  private resetDefaults(): void {
+    const next: AppPreferences = withPreferences(DEFAULT_PREFERENCES, {
+      localFolders: this.settings.localFolders,
+      servers: this.settings.servers,
+      folderTracks: this.settings.folderTracks,
+      introOutros: this.settings.introOutros
+    });
+    this.settings = next;
+    this.onChange(next);
+    promptAction.showToast({ message: '已恢复默认设置' });
+  }
+
+  build() {
+    if (this.category === 1) {
+      PlaybackSettingsPage({
+        engineIndex: this.engineIndex,
+        decodeModeIndex: this.decodeModeIndex,
+        remember: this.remember,
+        autoPlayNext: this.autoPlayNext,
+        backgroundPlayback: this.backgroundPlayback,
+        speedIndex: this.speedIndex,
+        seekStepIndex: this.seekStepIndex,
+        longPressIndex: this.longPressIndex,
+        networkBufferIndex: this.networkBufferIndex,
+        gesturesEnabled: this.gesturesEnabled,
+        onChoice: this.onChoice
+      })
+    } else if (this.category === 2) {
+      PictureSettingsPage({
+        isAvPlayer: this.engineIndex === 0,
+        anime4kIndex: this.anime4kIndex,
+        interpolationOn: this.interpolationOn,
+        enhanceSessionOnly: this.enhanceSessionOnly,
+        showStatsOverlay: this.showStatsOverlay,
+        boostIndex: this.boostIndex,
+        nightMode: this.nightMode,
+        audioLang0: this.audioLang0,
+        audioLang1: this.audioLang1,
+        audioLang2: this.audioLang2,
+        subsection: this.subsection,
+        onChoice: this.onChoice,
+        onSection: this.onSection,
+        onSwitchToMpv: (): void => { this.switchToMpv(); }
+      })
+    } else if (this.category === 3) {
+      SubtitlesSettingsPage({
+        isAvPlayer: this.engineIndex === 0,
+        autoLoadSubtitles: this.autoLoadSubtitles,
+        subFontSize: this.subFontSize,
+        subBold: this.subBold,
+        subColor: this.subColor,
+        subBorderSize: this.subBorderSize,
+        subBorderColor: this.subBorderColor,
+        subShadowOffset: this.subShadowOffset,
+        subLang0: this.subLang0,
+        subLang1: this.subLang1,
+        subLang2: this.subLang2,
+        subsection: this.subsection,
+        onChoice: this.onChoice,
+        onSection: this.onSection,
+        confirmResetStyle: (): void => {
+          this.openConfirmation('恢复默认字幕样式？', (): void => { this.resetSubtitleStyle(); }, '恢复');
+        },
+        onSwitchToMpv: (): void => { this.switchToMpv(); }
+      })
+    } else if (this.category === 4) {
+      PosterSettingsPage({
+        posterWall: this.posterWall,
+        posterLangIndex: this.posterLangIndex,
+        posterBackdropIndex: this.posterBackdropIndex,
+        tmdbApiBaseUrl: this.tmdbApiBaseUrl,
+        tmdbImageBaseUrl: this.tmdbImageBaseUrl,
+        tmdbKeySet: this.tmdbKeySet,
+        tmdbTestStatus: this.tmdbTestStatus,
+        posterCacheText: this.posterCacheText,
+        confirmClearPosters: (): void => { this.confirmClearPosters(); },
+        confirmClearPosterMatches: (): void => { this.confirmClearPosterMatches(); },
+        onChoice: this.onChoice,
+        displayHost: (url: string): string => this.displayHost(url),
+        openKeyDialog: (): void => { this.keyDialog.open(); },
+        openApiUrlDialog: (): void => { this.openApiUrlDialog(); },
+        openImageUrlDialog: (): void => { this.openImageUrlDialog(); },
+        testTmdbConnection: (): void => { void this.testTmdbConnection(); }
+      })
+    } else if (this.category === 5) {
+      BtSettingsPage({
+        mikan: this.settings.mikanBaseUrl ?? DEFAULT_MIKAN_BASE_URL,
+        dmhy: this.settings.dmhyBaseUrl ?? DEFAULT_DMHY_BASE_URL,
+        tracker: this.settings.btTrackerListUrl ?? DEFAULT_TRACKER_LIST_URL,
+        defaultDownloadDirUri: this.settings.btDefaultDownloadDirUri ?? '',
+        cacheLimitMb: this.settings.btStreamCacheLimitMb ?? 2048,
+        maxConcurrent: this.settings.btMaxConcurrentDownloads ?? 2,
+        uploadLimit: this.settings.btUploadLimitKbps ?? 512,
+        downloadLimit: this.settings.btDownloadLimitKbps ?? 0,
+        enableDht: this.settings.btEnableDht ?? true, enableLsd: this.settings.btEnableLsd ?? true,
+        useSystemProxy: this.settings.btUseSystemProxy ?? false,
+        prebufferMb: this.settings.btPrebufferMb ?? 2, narrow: this.narrow,
+        onPatch: this.onBtChange, onChoice: this.onChoice
+      })
+    } else if (this.category === 6) {
+      StorageSettingsPage({
+        posterCacheText: this.posterCacheText,
+        btCacheText: this.btCacheText,
+        correlationId: this.correlationId,
+        subsection: this.subsection,
+        onSection: this.onSection,
+        confirmClearHistory: (): void => { this.confirmClearHistory(); },
+        confirmClearPosters: (): void => { this.confirmClearPosters(); },
+        confirmClearBtCache: (): void => {
+          this.openConfirmation('清除 BT 在线缓冲？', (): void => { void this.clearBtCache(); });
+        },
+        confirmClearFolderMemory: (): void => { this.confirmClearFolderMemory(); },
+        confirmClearThumbnails: (): void => {
+          this.openConfirmation('清除缩略图缓存？', (): void => { void this.clearThumbnails(); });
+        },
+        confirmClearDiagnostics: (): void => {
+          this.openConfirmation('清空诊断？', (): void => { this.clearDiagnostics(); }, '清空');
+        },
+        confirmResetDefaults: (): void => { this.confirmResetDefaults(); }
+      })
+    }
+  }
+}

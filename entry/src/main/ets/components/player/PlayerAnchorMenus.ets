@@ -1,0 +1,1280 @@
+import { Motion } from '../../theme/Motion';
+import { Tokens } from '../../theme/Tokens';
+import { MediaItem } from '../../media/MediaItem';
+import { GlassSurface } from '../GlassSurface';
+import {
+  ANIME4K_PRESETS,
+  SUBTITLE_FONT_SIZE_DEFAULT,
+  SUBTITLE_FONT_SIZE_MAX,
+  SUBTITLE_FONT_SIZE_MIN,
+  SUBTITLE_FONT_SIZE_STEP,
+  VOLUME_BOOST_OPTIONS
+} from '../../data/PreferencesModel';
+import type { Anime4kPreset, DecodeMode, InterpolationMode } from '../../data/PreferencesModel';
+import { anime4kLabel } from '../../player/Anime4kShaderManager';
+import { AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS, DEFAULT_CONTROL_SLIDER_PERCENT, EXTENDED_PLAYBACK_SPEEDS, PlayerChapter, SLEEP_END_OF_EPISODE, aspectLabel, formatAudioCodecBadge, formatSpeed, playlistEpisodeLabel, PLAYBACK_SPEEDS, PlayerMenuSubPage, VideoAspectMode } from '../../player/PlayerUiModel';
+import { formatPlaybackTime } from '../../player/PlayerControlsModel';
+import type { IntroOutro } from '../../data/IntroOutroModel';
+import { PlayerDisplayOrientation } from '../../player/PlayerControlsPresenter';
+import {
+  SUBTITLE_DELAY_MAX_MS,
+  SUBTITLE_DELAY_MIN_MS,
+  SUBTITLE_DELAY_STEP_MS,
+  SUBTITLE_SCALE_MAX_PERCENT,
+  SUBTITLE_SCALE_MIN_PERCENT,
+  SUBTITLE_SCALE_STEP_PERCENT,
+  TrackDescriptor,
+  TrackListState,
+  TrackSubtitleSnapshot
+} from '../../player/TrackSubtitleModel';
+
+const MENU_WIDTH_VP: number = 320;
+const SPEED_MENU_WIDTH_VP: number = 180;
+const MENU_LIST_MAX_HEIGHT_VP: number = 360;
+const ORIENTATION_OPTIONS: Array<PlayerDisplayOrientation> = ['automatic', 'landscape', 'portrait'];
+const ASPECT_OPTIONS: Array<VideoAspectMode> = ['fit', 'fill', 'wide'];
+
+const MENU_TEXT: ResourceColor = Color.White;
+const MENU_TEXT_SEC: ResourceColor = '#B8FFFFFF';
+const MENU_DIVIDER: ResourceColor = '#24FFFFFF';
+const MENU_PILL_BG: ResourceColor = '#22FFFFFF';
+const MENU_ACTIVE_BG: ResourceColor = '#382F7BF5';
+
+function subPageTransition(): TransitionEffect {
+  return TransitionEffect.asymmetric(
+    TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+      .combine(TransitionEffect.translate({ x: 20 }).animation({ curve: Motion.springPanel })),
+    TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseIn })
+      .combine(TransitionEffect.translate({ x: 16 }).animation({ curve: Motion.springQuick }))
+  );
+}
+
+function rootMenuTransition(): TransitionEffect {
+  return TransitionEffect.asymmetric(
+    TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+      .combine(TransitionEffect.translate({ x: -16 }).animation({ curve: Motion.springPanel })),
+    TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseIn })
+      .combine(TransitionEffect.translate({ x: -12 }).animation({ curve: Motion.springQuick }))
+  );
+}
+
+function orientationText(value: PlayerDisplayOrientation): string {
+  if (value === 'landscape') return '横屏';
+  if (value === 'portrait') return '竖屏';
+  return '自动';
+}
+
+function trackDetail(track: TrackDescriptor): string {
+  const parts: Array<string> = [];
+  if (track.language.status === 'known') parts.push(track.language.value);
+  const codec: string = track.codec.status === 'known' ? track.codec.value : '';
+  const badge: string = track.kind === 'audio' ? formatAudioCodecBadge(codec,
+    track.profile.status === 'known' ? track.profile.value : '') : '';
+  if (badge !== '' || codec !== '') parts.push(badge || codec);
+  if (track.source === 'external') parts.push('外挂');
+  return parts.join(' · ');
+}
+
+@Builder
+function menuHeader(title: string, showBack: boolean, onBack: () => void) {
+  Row({ space: Tokens.space2 }) {
+    if (showBack) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([MENU_TEXT])
+      }
+      .width(Tokens.touchMin)
+      .height(Tokens.touchMin)
+      .backgroundColor(Color.Transparent)
+      .accessibilityText('返回上一级')
+      .onClick(() => onBack())
+    }
+    Text(title)
+      .fontSize(Tokens.fontTitle)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(MENU_TEXT)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .layoutWeight(1)
+  }
+  .width('100%')
+  .padding({ left: showBack ? Tokens.space2 : Tokens.space4, right: Tokens.space4, top: Tokens.space3, bottom: Tokens.space2 })
+}
+
+@Builder
+function menuDivider() {
+  Divider().strokeWidth(1).color(MENU_DIVIDER).margin({ left: Tokens.space4, right: Tokens.space4 })
+}
+
+@Builder
+function subPageEntry(title: string, detail: string, onTap: () => void) {
+  Row({ space: Tokens.space2 }) {
+    Column({ space: 2 }) {
+      Text(title).fontSize(Tokens.fontBody).fontColor(MENU_TEXT).maxLines(1)
+      if (detail.length > 0) {
+        Text(detail).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(1)
+    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([MENU_TEXT_SEC])
+  }
+  .width('100%')
+  .constraintSize({ minHeight: Tokens.touchMin })
+  .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+  .borderRadius(Tokens.radiusM)
+  .stateStyles({
+    normal: { .scale({ x: 1, y: 1 }).backgroundColor(Color.Transparent) },
+    pressed: { .scale({ x: 0.98, y: 0.98 }).backgroundColor('#18FFFFFF') }
+  })
+  .animation({ curve: Motion.springQuick })
+  .onClick(() => onTap())
+}
+
+@Builder
+function toolRow(icon: Resource, title: string, onTap: () => void) {
+  Row({ space: Tokens.space3 }) {
+    SymbolGlyph(icon).fontSize(20).fontColor([MENU_TEXT])
+    Text(title).fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+  }
+  .width('100%')
+  .constraintSize({ minHeight: Tokens.touchMin })
+  .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+  .borderRadius(Tokens.radiusM)
+  .stateStyles({
+    normal: { .scale({ x: 1, y: 1 }).backgroundColor(Color.Transparent) },
+    pressed: { .scale({ x: 0.98, y: 0.98 }).backgroundColor('#18FFFFFF') }
+  })
+  .animation({ curve: Motion.springQuick })
+  .onClick(() => onTap())
+}
+
+@Component
+struct PlayerMenuShell {
+  @Prop inSheet: boolean = false;
+  @Prop popupWidth: number = MENU_WIDTH_VP;
+  @BuilderParam body: () => void;
+
+  build() {
+    if (this.inSheet) {
+      Column() {
+        this.body()
+      }.width('100%')
+    } else {
+      Column() {
+        GlassSurface({ radius: Tokens.radiusL, darkGlass: true, inPopup: true }) {
+          this.body()
+        }
+      }.width(this.popupWidth)
+    }
+  }
+}
+
+@Component
+export struct PlayerSubtitleMenu {
+  @Prop inSheet: boolean = false;
+  @Prop @Watch('onSubPageChanged') subPage: PlayerMenuSubPage = 'none';
+  private hasNavigated: boolean = false;
+  @Prop trackSnapshot: TrackSubtitleSnapshot | undefined = undefined;
+  @Prop mpvCommandsEnabled: boolean = false;
+  @Prop subtitleFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
+  @Prop subtitlePos: number = 100;
+  @Prop subtitleAssOverride: boolean = false;
+  @Prop subtitleCodepage: string = 'auto';
+  @Prop secondarySubtitleTrackId: string | null = null;
+  onSelectTrack: (trackId: string) => void = () => {};
+  onDisableSubtitle: () => void = () => {};
+  onSelectSecondaryTrack: (trackId: string | null) => void = () => {};
+  onOpenSubPage: (page: PlayerMenuSubPage) => void = () => {};
+  onStepBack: () => void = () => {};
+  onPickExternal: () => void = () => {};
+  onAdjustDelay: (delayMs: number) => void = () => {};
+  onAdjustScale: (scalePercent: number) => void = () => {};
+  onAdjustFontSize: (fontSize: number) => void = () => {};
+  onAdjustSubPos: (pos: number) => void = () => {};
+  onToggleAssOverride: (on: boolean) => void = () => {};
+  onSelectCodepage: (codepage: string) => void = () => {};
+  onSwitchToMpv: () => void = () => {};
+
+  onSubPageChanged(): void {
+    this.hasNavigated = true;
+  }
+
+  private subList(): TrackListState | undefined {
+    return this.trackSnapshot?.subtitles;
+  }
+
+  private delayMs(): number {
+    return this.trackSnapshot?.subtitleDelayMs ?? 0;
+  }
+
+  private secondaryLabel(): string {
+    if (!this.mpvCommandsEnabled) return '仅 MPV 可用';
+    if (this.secondarySubtitleTrackId === null) return '已关闭';
+    const found: TrackDescriptor | undefined = this.subList()?.tracks.find(
+      (t: TrackDescriptor): boolean => t.id === this.secondarySubtitleTrackId);
+    return found?.displayLabel ?? '已开启';
+  }
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
+        if (this.subPage === 'subtitle-external') {
+          Column({ space: Tokens.space2 }) {
+            menuHeader('外挂字幕', true, () => this.onStepBack())
+            menuDivider()
+            Column({ space: Tokens.space3 }) {
+              Text(this.trackSnapshot?.externalSubtitleMessage ?? '从系统文件选择器加载 SRT / ASS / SSA 字幕。')
+                .fontSize(Tokens.fontCaption)
+                .fontColor(MENU_TEXT_SEC)
+                .width('100%')
+              Button('选择外挂字幕文件')
+                .width('100%')
+                .height(Tokens.touchMin)
+                .enabled(this.mpvCommandsEnabled)
+                .backgroundColor(this.mpvCommandsEnabled ? Tokens.accentFill : MENU_PILL_BG)
+                .fontColor(this.mpvCommandsEnabled ? Color.White : MENU_TEXT_SEC)
+                .onClick(() => this.onPickExternal())
+            }
+            .width('100%')
+            .padding(Tokens.space4)
+          }
+          .width('100%')
+          .transition(subPageTransition())
+        } else if (this.subPage === 'subtitle-style') {
+          Column({ space: Tokens.space2 }) {
+            menuHeader('字幕样式与延迟', true, () => this.onStepBack())
+            menuDivider()
+            Column({ space: Tokens.space3 }) {
+              Row() {
+                Text('字幕延迟').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Text(`${this.delayMs()} ms`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
+              }.width('100%')
+              Row({ space: Tokens.space2 }) {
+                Button('-100ms')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 100)))
+                Button('重置')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && this.delayMs() !== 0)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustDelay(0))
+                Button('+100ms')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 100)))
+              }.width('100%')
+              Row({ space: Tokens.space2 }) {
+                Button('-500ms')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 500)))
+                Button('+500ms')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 500)))
+              }.width('100%')
+
+              Row() {
+                Text('字体缩放').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Text(`${this.trackSnapshot?.subtitleScalePercent ?? 100}%`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
+              }.width('100%').padding({ top: Tokens.space2 })
+              Row({ space: Tokens.space2 }) {
+                Button('-')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) > SUBTITLE_SCALE_MIN_PERCENT)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustScale(Math.max(SUBTITLE_SCALE_MIN_PERCENT, (this.trackSnapshot?.subtitleScalePercent ?? 100) - SUBTITLE_SCALE_STEP_PERCENT)))
+                Button('100%')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) !== 100)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustScale(100))
+                Button('+')
+                  .layoutWeight(1).height(Tokens.touchMin)
+                  .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) < SUBTITLE_SCALE_MAX_PERCENT)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onAdjustScale(Math.min(SUBTITLE_SCALE_MAX_PERCENT, (this.trackSnapshot?.subtitleScalePercent ?? 100) + SUBTITLE_SCALE_STEP_PERCENT)))
+              }.width('100%')
+
+              Row() {
+                Text('字幕字号').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Text(`${this.subtitleFontSize}`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
+                if (this.subtitleFontSize !== SUBTITLE_FONT_SIZE_DEFAULT) {
+                  Text('默认')
+                    .fontSize(Tokens.fontCaption)
+                    .fontColor(Tokens.accentOnDark)
+                    .padding({ left: Tokens.space2 })
+                    .onClick(() => {
+                      if (this.mpvCommandsEnabled) this.onAdjustFontSize(SUBTITLE_FONT_SIZE_DEFAULT);
+                    })
+                }
+              }.width('100%').padding({ top: Tokens.space2 })
+              Slider({
+                value: this.subtitleFontSize,
+                min: SUBTITLE_FONT_SIZE_MIN,
+                max: SUBTITLE_FONT_SIZE_MAX,
+                step: SUBTITLE_FONT_SIZE_STEP
+              })
+                .width('100%')
+                .enabled(this.mpvCommandsEnabled)
+                .trackColor('#3DFFFFFF')
+                .selectedColor(Tokens.accentOnDark)
+                .accessibilityText('字幕字号')
+                .onChange((value: number, mode: SliderChangeMode): void => {
+                  if (mode === SliderChangeMode.Moving || mode === SliderChangeMode.Click || mode === SliderChangeMode.End) {
+                    this.onAdjustFontSize(Math.round(value / SUBTITLE_FONT_SIZE_STEP) * SUBTITLE_FONT_SIZE_STEP);
+                  }
+                })
+              Row() {
+                Text('字幕位置').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Text(`${this.subtitlePos}%`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
+              }.width('100%').padding({ top: Tokens.space2 })
+              Slider({ value: this.subtitlePos, min: 50, max: 100, step: 2 })
+                .width('100%').enabled(this.mpvCommandsEnabled)
+                .trackColor('#3DFFFFFF').selectedColor(Tokens.accentOnDark)
+                .onChange((value: number): void => this.onAdjustSubPos(Math.round(value)))
+              Row() {
+                Text('覆盖 ASS 样式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.subtitleAssOverride })
+                  .enabled(this.mpvCommandsEnabled)
+                  .onChange((on: boolean): void => this.onToggleAssOverride(on))
+              }.width('100%').padding({ top: Tokens.space1 })
+              Row({ space: Tokens.space1 }) {
+                ForEach(['auto', 'utf-8', 'gb18030', 'big5', 'shift_jis'], (cp: string) => {
+                  Button(cp === 'auto' ? '自动' : cp === 'utf-8' ? 'UTF-8' : cp === 'gb18030' ? 'GB18030' : cp === 'big5' ? 'Big5' : 'SJIS')
+                    .layoutWeight(1).height(36).fontSize(11).padding({ left: 4, right: 4 })
+                    .enabled(this.mpvCommandsEnabled)
+                    .backgroundColor(this.subtitleCodepage === cp ? Tokens.accentFill : MENU_PILL_BG)
+                    .fontColor(Color.White)
+                    .onClick((): void => this.onSelectCodepage(cp))
+                }, (cp: string) => cp)
+              }.width('100%')
+            }
+            .width('100%')
+            .padding(Tokens.space4)
+          }
+          .width('100%')
+          .transition(subPageTransition())
+        } else if (this.subPage === 'subtitle-secondary') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('副字幕（双字幕）', true, () => this.onStepBack())
+            menuDivider()
+            Scroll() {
+              Column({ space: Tokens.space1 }) {
+                Row() {
+                  Text('关闭副字幕')
+                    .fontSize(Tokens.fontBody)
+                    .fontColor(this.secondarySubtitleTrackId === null ? Tokens.accentOnDark : MENU_TEXT)
+                    .layoutWeight(1)
+                  if (this.secondarySubtitleTrackId === null) {
+                    SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                  }
+                }
+                .width('100%')
+                .constraintSize({ minHeight: Tokens.touchMin })
+                .padding({ left: Tokens.space4, right: Tokens.space4 })
+                .borderRadius(Tokens.radiusM)
+                .backgroundColor(this.secondarySubtitleTrackId === null ? MENU_ACTIVE_BG : Color.Transparent)
+                .enabled(this.mpvCommandsEnabled)
+                .onClick(() => this.onSelectSecondaryTrack(null))
+
+                if (this.subList() !== undefined && this.subList()!.tracks.length > 0) {
+                  ForEach(this.subList()!.tracks.slice(), (track: TrackDescriptor) => {
+                    Row() {
+                      Column({ space: 2 }) {
+                        Text(track.displayLabel)
+                          .fontSize(Tokens.fontBody)
+                          .fontColor(track.id === this.secondarySubtitleTrackId ? Tokens.accentOnDark : MENU_TEXT)
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (trackDetail(track).length > 0) {
+                          Text(trackDetail(track)).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).maxLines(1)
+                        }
+                      }
+                      .alignItems(HorizontalAlign.Start)
+                      .layoutWeight(1)
+                      if (track.id === this.secondarySubtitleTrackId) {
+                        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                      }
+                    }
+                    .width('100%')
+                    .constraintSize({ minHeight: Tokens.touchMin })
+                    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+                    .borderRadius(Tokens.radiusM)
+                    .backgroundColor(track.id === this.secondarySubtitleTrackId ? MENU_ACTIVE_BG : Color.Transparent)
+                    .enabled(this.mpvCommandsEnabled)
+                    .onClick(() => this.onSelectSecondaryTrack(track.id))
+                  }, (track: TrackDescriptor) => `sec-${track.id}`)
+                }
+              }
+              .width('100%')
+              .padding({ top: Tokens.space1, bottom: Tokens.space2 })
+            }
+            .constraintSize({ maxHeight: MENU_LIST_MAX_HEIGHT_VP })
+            .scrollBar(BarState.Off)
+          }
+          .width('100%')
+          .transition(subPageTransition())
+        } else {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('字幕', false, () => {})
+            menuDivider()
+            Scroll() {
+              Column({ space: Tokens.space1 }) {
+                Row() {
+                  Text('关闭字幕')
+                    .fontSize(Tokens.fontBody)
+                    .fontColor(this.trackSnapshot?.selectedSubtitleTrackId === null ? Tokens.accentOnDark : MENU_TEXT)
+                    .layoutWeight(1)
+                  if (this.trackSnapshot?.selectedSubtitleTrackId === null) {
+                    SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                  }
+                }
+                .width('100%')
+                .constraintSize({ minHeight: Tokens.touchMin })
+                .padding({ left: Tokens.space4, right: Tokens.space4 })
+                .borderRadius(Tokens.radiusM)
+                .backgroundColor(this.trackSnapshot?.selectedSubtitleTrackId === null ? MENU_ACTIVE_BG : Color.Transparent)
+                .enabled(this.mpvCommandsEnabled)
+                .onClick(() => this.onDisableSubtitle())
+
+                if (this.subList() !== undefined && this.subList()!.tracks.length > 0) {
+                  ForEach(this.subList()!.tracks.slice(), (track: TrackDescriptor) => {
+                    Row() {
+                      Column({ space: 2 }) {
+                        Text(track.displayLabel)
+                          .fontSize(Tokens.fontBody)
+                          .fontColor(track.id === this.trackSnapshot?.selectedSubtitleTrackId ? Tokens.accentOnDark : MENU_TEXT)
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (trackDetail(track).length > 0) {
+                          Text(trackDetail(track)).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).maxLines(1)
+                        }
+                      }
+                      .alignItems(HorizontalAlign.Start)
+                      .layoutWeight(1)
+                      if (track.id === this.trackSnapshot?.selectedSubtitleTrackId) {
+                        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                      }
+                    }
+                    .width('100%')
+                    .constraintSize({ minHeight: Tokens.touchMin })
+                    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+                    .borderRadius(Tokens.radiusM)
+                    .backgroundColor(track.id === this.trackSnapshot?.selectedSubtitleTrackId ? MENU_ACTIVE_BG : Color.Transparent)
+                    .onClick(() => this.onSelectTrack(track.id))
+                  }, (track: TrackDescriptor) => track.id)
+                } else {
+                  Text(this.subList()?.message ?? '暂无字幕轨')
+                    .fontSize(Tokens.fontCaption)
+                    .fontColor(MENU_TEXT_SEC)
+                    .width('100%')
+                    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+                }
+
+                menuDivider()
+                if (!this.mpvCommandsEnabled) {
+                  Button('切换至 MPV 以启用完整字幕控制')
+                    .width('100%').height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+                    .backgroundColor(Tokens.accentFill).fontColor(Color.White)
+                    .margin({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space1 })
+                    .onClick(() => this.onSwitchToMpv())
+                }
+                subPageEntry('副字幕（双字幕）', this.secondaryLabel(),
+                  () => this.onOpenSubPage('subtitle-secondary'))
+                subPageEntry('外挂字幕', this.mpvCommandsEnabled ? '加载 SRT / ASS / SSA' : '仅 MPV 可用',
+                  () => this.onOpenSubPage('subtitle-external'))
+                subPageEntry('字幕样式与延迟', `字号 ${this.subtitleFontSize} · ${this.delayMs()} ms`,
+                  () => this.onOpenSubPage('subtitle-style'))
+              }
+              .width('100%')
+              .padding({ top: Tokens.space1, bottom: Tokens.space2 })
+            }
+            .constraintSize(this.inSheet ? {} : { maxHeight: MENU_LIST_MAX_HEIGHT_VP })
+            .scrollBar(BarState.Off)
+          }
+          .width('100%')
+          .transition(this.hasNavigated ? rootMenuTransition() : TransitionEffect.IDENTITY)
+        }
+    }
+  }
+}
+
+@Component
+export struct PlayerAudioMenu {
+  @Prop inSheet: boolean = false;
+  @Prop trackSnapshot: TrackSubtitleSnapshot | undefined = undefined;
+  @Prop audioBadge: string = '';
+  @Prop audioDelayMs: number = 0;
+  @Prop mpvEnabled: boolean = false;
+  @Prop nightMode: boolean = false;
+  onSelectTrack: (trackId: string) => void = () => {};
+  onSetAudioDelay: (delayMs: number) => void = () => {};
+  onToggleNight: (on: boolean) => void = () => {};
+  onSwitchToMpv: () => void = () => {};
+
+  private audioList(): TrackListState | undefined {
+    return this.trackSnapshot?.audio;
+  }
+
+  private audioDetail(track: TrackDescriptor): string {
+    if (track.id !== this.trackSnapshot?.selectedAudioTrackId || this.audioBadge === '') return trackDetail(track);
+    return track.language.status === 'known' ? track.language.value + ' · ' + this.audioBadge : this.audioBadge;
+  }
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
+        Column({ space: Tokens.space1 }) {
+          menuHeader('音轨', false, () => {})
+          menuDivider()
+          Scroll() {
+            Column({ space: Tokens.space1 }) {
+              if (this.audioList() !== undefined && this.audioList()!.tracks.length > 0) {
+                ForEach(this.audioList()!.tracks.slice(), (track: TrackDescriptor) => {
+                  Row() {
+                    Column({ space: 2 }) {
+                      Text(track.displayLabel)
+                        .fontSize(Tokens.fontBody)
+                        .fontColor(track.id === this.trackSnapshot?.selectedAudioTrackId ? Tokens.accentOnDark : MENU_TEXT)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (this.audioDetail(track).length > 0) {
+                        Text(this.audioDetail(track)).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).maxLines(1)
+                      }
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+                    if (track.id === this.trackSnapshot?.selectedAudioTrackId) {
+                      SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                    }
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: Tokens.touchMin })
+                  .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+                  .borderRadius(Tokens.radiusM)
+                  .backgroundColor(track.id === this.trackSnapshot?.selectedAudioTrackId ? MENU_ACTIVE_BG : Color.Transparent)
+                  .accessibilityDescription(track.source === 'external' ? '外挂音轨' : '')
+                  .enabled(this.trackSnapshot?.commandStatus !== 'pending')
+                  .onClick(() => this.onSelectTrack(track.id))
+                }, (track: TrackDescriptor) => track.id)
+              } else {
+                Text(this.audioList()?.message ?? '暂无音轨信息')
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(MENU_TEXT_SEC)
+                  .width('100%')
+                  .padding(Tokens.space4)
+              }
+            }
+            .width('100%')
+            .padding({ top: Tokens.space1, bottom: Tokens.space2 })
+          }
+          .constraintSize(this.inSheet ? {} : { maxHeight: MENU_LIST_MAX_HEIGHT_VP })
+          .scrollBar(BarState.Off)
+          if (this.trackSnapshot?.commandStatus === 'pending' || this.trackSnapshot?.commandStatus === 'error') {
+            Text(this.trackSnapshot?.commandStatus === 'pending' ? '正在切换音轨…' : '无法切换音轨')
+              .fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).padding({ left: Tokens.space4, right: Tokens.space4 })
+          }
+          menuDivider()
+          Column({ space: Tokens.space3 }) {
+            Row() {
+              Text('音频延迟').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+              Text(`${this.audioDelayMs} ms`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
+            }.width('100%')
+            Row({ space: Tokens.space2 }) {
+              Button(`-${AUDIO_DELAY_STEP_MS}ms`)
+                .layoutWeight(1).height(Tokens.touchMin)
+                .enabled(this.mpvEnabled && this.audioDelayMs > AUDIO_DELAY_MIN_MS)
+                .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                .onClick(() => this.onSetAudioDelay(Math.max(AUDIO_DELAY_MIN_MS, this.audioDelayMs - AUDIO_DELAY_STEP_MS)))
+              Button('重置')
+                .layoutWeight(1).height(Tokens.touchMin)
+                .enabled(this.mpvEnabled && this.audioDelayMs !== 0)
+                .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                .onClick(() => this.onSetAudioDelay(0))
+              Button(`+${AUDIO_DELAY_STEP_MS}ms`)
+                .layoutWeight(1).height(Tokens.touchMin)
+                .enabled(this.mpvEnabled && this.audioDelayMs < AUDIO_DELAY_MAX_MS)
+                .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                .onClick(() => this.onSetAudioDelay(Math.min(AUDIO_DELAY_MAX_MS, this.audioDelayMs + AUDIO_DELAY_STEP_MS)))
+            }.width('100%')
+            if (this.mpvEnabled) {
+              Row() {
+                Text('音频夜间模式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.nightMode })
+                  .onChange((on: boolean): void => this.onToggleNight(on))
+              }.width('100%')
+            }
+            if (!this.mpvEnabled) {
+              Row({ space: Tokens.space2 }) {
+                Text('仅 MPV 引擎支持').fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).layoutWeight(1)
+                Text('切至 MPV')
+                  .fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.accentOnDark)
+                  .padding({ left: Tokens.space3, right: Tokens.space3, top: 6, bottom: 6 })
+                  .borderRadius(Tokens.radiusS).backgroundColor(MENU_PILL_BG)
+                  .onClick(() => this.onSwitchToMpv())
+              }.width('100%').alignItems(VerticalAlign.Center)
+            }
+          }.width('100%').padding(Tokens.space4)
+        }
+        .width('100%')
+    }
+  }
+}
+
+@Component
+export struct PlayerEngineMenu {
+  @Prop inSheet: boolean = false;
+  @Prop engineId: string = '';
+  @Prop switchable: boolean = true;
+  @Prop decodeText: string = '';
+  @Prop decodeMode: DecodeMode = 'auto';
+  onSelect: (id: 'avplayer' | 'mpv') => void = () => {};
+  onSelectDecodeMode: (mode: DecodeMode) => void = () => {};
+
+  @Builder
+  private engineRow(id: 'avplayer' | 'mpv', label: string) {
+    Row() {
+      Text(label)
+        .fontSize(Tokens.fontBody)
+        .fontColor(id === this.engineId ? Tokens.accentOnDark : MENU_TEXT)
+        .layoutWeight(1)
+      if (id === this.engineId) {
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: Tokens.touchMin })
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .borderRadius(Tokens.radiusM)
+    .backgroundColor(id === this.engineId ? MENU_ACTIVE_BG : Color.Transparent)
+    .opacity(this.switchable ? 1 : 0.4)
+    .onClick(() => {
+      if (this.switchable) this.onSelect(id);
+    })
+  }
+
+  @Builder
+  private decodeRow(mode: DecodeMode, label: string) {
+    Row() {
+      Text(label)
+        .fontSize(Tokens.fontBody)
+        .fontColor(mode === this.decodeMode ? Tokens.accentOnDark : MENU_TEXT)
+        .layoutWeight(1)
+      if (mode === this.decodeMode) {
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: Tokens.touchMin })
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .borderRadius(Tokens.radiusM)
+    .backgroundColor(mode === this.decodeMode ? MENU_ACTIVE_BG : Color.Transparent)
+    .onClick(() => this.onSelectDecodeMode(mode))
+  }
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: SPEED_MENU_WIDTH_VP }) {
+        Column({ space: Tokens.space1 }) {
+          menuHeader('播放引擎', false, () => {})
+          menuDivider()
+          Column({ space: Tokens.space1 }) {
+            this.engineRow('avplayer', 'AVPlayer')
+            this.engineRow('mpv', 'MPV')
+            if (this.engineId === 'mpv') {
+              menuDivider()
+              Text('MPV 解码方式')
+                .fontSize(Tokens.fontCaption)
+                .fontColor(MENU_TEXT_SEC)
+                .width('100%')
+                .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1 })
+              this.decodeRow('auto', '自动硬解')
+              this.decodeRow('hw', '强制硬解')
+              this.decodeRow('sw', '软件解码')
+            }
+            Text(this.decodeText)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(MENU_TEXT_SEC)
+              .width('100%')
+              .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1 })
+          }
+          .width('100%')
+          .padding({ top: Tokens.space1, bottom: Tokens.space2 })
+        }
+        .width('100%')
+    }
+  }
+}
+
+@Component
+export struct PlayerSpeedMenu {
+  @Prop inSheet: boolean = false;
+  @Prop currentRate: number = 1;
+  onSelectRate: (rate: number) => void = () => {};
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: SPEED_MENU_WIDTH_VP }) {
+        Column({ space: Tokens.space1 }) {
+          menuHeader('倍速', false, () => {})
+          menuDivider()
+          Scroll() {
+            Column({ space: Tokens.space1 }) {
+              ForEach(EXTENDED_PLAYBACK_SPEEDS.slice(), (rate: number) => {
+                Row() {
+                  Text(formatSpeed(rate))
+                    .fontSize(Tokens.fontBody)
+                    .fontColor(Math.abs(this.currentRate - rate) < 0.01 ? Tokens.accentOnDark : MENU_TEXT)
+                    .layoutWeight(1)
+                  if (Math.abs(this.currentRate - rate) < 0.01) {
+                    SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                  }
+                }
+                .width('100%')
+                .constraintSize({ minHeight: Tokens.touchMin })
+                .padding({ left: Tokens.space4, right: Tokens.space4 })
+                .borderRadius(Tokens.radiusM)
+                .backgroundColor(Math.abs(this.currentRate - rate) < 0.01 ? MENU_ACTIVE_BG : Color.Transparent)
+                .onClick(() => this.onSelectRate(rate))
+              }, (rate: number) => String(rate))
+            }.width('100%')
+          }
+          .constraintSize(this.inSheet ? {} : { maxHeight: MENU_LIST_MAX_HEIGHT_VP })
+          .scrollBar(BarState.Off)
+        }
+        .width('100%')
+        .padding({ bottom: Tokens.space2 })
+    }
+  }
+}
+
+@Component
+export struct PlayerOrientationMenu {
+  @Prop inSheet: boolean = false;
+  @Prop currentOrientation: PlayerDisplayOrientation = 'automatic';
+  onSelectOrientation: (orientation: PlayerDisplayOrientation) => void = () => {};
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: SPEED_MENU_WIDTH_VP }) {
+        Column({ space: Tokens.space1 }) {
+          menuHeader('画面方向', false, () => {})
+          menuDivider()
+          ForEach(ORIENTATION_OPTIONS, (opt: PlayerDisplayOrientation) => {
+            Row() {
+              Text(orientationText(opt))
+                .fontSize(Tokens.fontBody)
+                .fontColor(this.currentOrientation === opt ? Tokens.accentOnDark : MENU_TEXT)
+                .layoutWeight(1)
+              if (this.currentOrientation === opt) {
+                SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+              }
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.touchMin })
+            .padding({ left: Tokens.space4, right: Tokens.space4 })
+            .borderRadius(Tokens.radiusM)
+            .backgroundColor(this.currentOrientation === opt ? MENU_ACTIVE_BG : Color.Transparent)
+            .onClick(() => this.onSelectOrientation(opt))
+          }, (opt: PlayerDisplayOrientation) => opt)
+        }
+        .width('100%')
+        .padding({ bottom: Tokens.space2 })
+    }
+  }
+}
+
+@Component
+export struct PlayerPlaylistMenu {
+  @Prop inSheet: boolean = false;
+  @Prop items: ReadonlyArray<MediaItem> = [];
+  @Prop currentIndex: number = -1;
+  @Prop busy: boolean = false;
+  onSelectIndex: (index: number) => void = () => {};
+
+  @Builder
+  private playlistRow(item: MediaItem, index: number) {
+    Row({ space: Tokens.space2 }) {
+      if (playlistEpisodeLabel(item.displayTitle) === undefined) {
+        Text(String(index + 1).padStart(2, '0')).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+      }
+      Text(playlistEpisodeLabel(item.displayTitle) ?? item.displayTitle ?? item.title).fontSize(Tokens.fontBody)
+        .fontColor(index === this.currentIndex ? Tokens.accentOnDark : MENU_TEXT)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+      if (index === this.currentIndex) {
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+      }
+    }
+    .width('100%').constraintSize({ minHeight: Tokens.touchMin })
+    .padding({ left: Tokens.space4, right: Tokens.space4 })
+    .borderRadius(Tokens.radiusM)
+    .backgroundColor(index === this.currentIndex ? MENU_ACTIVE_BG : Color.Transparent)
+    .accessibilitySelected(index === this.currentIndex)
+    .enabled(!this.busy)
+    .onClick(() => this.onSelectIndex(index))
+  }
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
+        Column({ space: Tokens.space1 }) {
+          menuHeader('选集', false, () => {})
+          menuDivider()
+          List({ initialIndex: Math.max(0, this.currentIndex) }) {
+            ForEach(this.items.slice(), (item: MediaItem, index: number) => {
+              ListItem() {
+                this.playlistRow(item, index)
+              }
+            }, (item: MediaItem) => item.id)
+          }
+          .width('100%').constraintSize({ maxHeight: MENU_LIST_MAX_HEIGHT_VP }).scrollBar(BarState.Auto)
+        }
+        .width('100%').padding({ bottom: Tokens.space2 })
+    }
+  }
+}
+
+@Component
+struct EnhanceOption {
+  label: string = '';
+  @Prop selected: boolean = false;
+  onSelect: () => void = () => {};
+
+  build() {
+    Button(this.label)
+      .layoutWeight(1)
+      .height(Tokens.touchMin)
+      .fontSize(Tokens.fontCaption)
+      .backgroundColor(this.selected ? Tokens.accentFill : MENU_PILL_BG)
+      .fontColor(Color.White)
+      .accessibilitySelected(this.selected)
+      .onClick(() => this.onSelect())
+  }
+}
+
+@Component
+export struct PlayerEnhanceMenu {
+  @Prop inSheet: boolean = false;
+  @Prop showBack: boolean = false;
+  @Prop mpvActive: boolean = false;
+  @Prop anime4kPreset: Anime4kPreset = 'off';
+  @Prop interpolationMode: InterpolationMode = 'off';
+  @Prop showStatsOverlay: boolean = false;
+  onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
+  onSelectInterpolation: (mode: InterpolationMode) => void = () => {};
+  onToggleStatsOverlay: (enabled: boolean) => void = () => {};
+  onStepBack: () => void = () => {};
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
+        Column({ space: Tokens.space2 }) {
+          menuHeader('画质增强', this.showBack, () => this.onStepBack())
+          menuDivider()
+          Column({ space: Tokens.space3 }) {
+            if (this.mpvActive) {
+              Column({ space: Tokens.space1 }) {
+                Text('Anime4K 超分').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  ForEach(ANIME4K_PRESETS.slice(), (preset: Anime4kPreset) => {
+                    EnhanceOption({
+                      label: anime4kLabel(preset),
+                      selected: this.anime4kPreset === preset,
+                      onSelect: () => this.onSelectAnime4k(preset)
+                    })
+                  }, (preset: Anime4kPreset) => preset)
+                }.width('100%')
+              }.width('100%')
+
+              Column({ space: Tokens.space1 }) {
+                Row() {
+                  Text('补帧').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.interpolationMode === 'on' })
+                    .selectedColor(Tokens.accentOnDark)
+                    .onChange((on: boolean): void => this.onSelectInterpolation(on ? 'on' : 'off'))
+                }.width('100%')
+              }.width('100%')
+
+            } else {
+              Text('Anime4K 与补帧仅 MPV 可用').fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).width('100%')
+            }
+            Row() {
+              Text('渲染性能浮层').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.showStatsOverlay })
+                .selectedColor(Tokens.accentOnDark)
+                .onChange((on: boolean): void => this.onToggleStatsOverlay(on))
+            }.width('100%')
+          }
+          .width('100%').padding(Tokens.space4)
+        }.width('100%')
+    }
+  }
+}
+
+@Component
+export struct PlayerMoreMenu {
+  @Prop inSheet: boolean = false;
+  @Prop @Watch('onSubPageChanged') subPage: PlayerMenuSubPage = 'none';
+  private hasNavigated: boolean = false;
+  @Prop brightnessPercent: number | undefined = undefined;
+  @Prop volumePercent: number | undefined = undefined;
+  @Prop volumeMaxPercent: number = 100;
+  @Prop boostEnabled: boolean = false;
+  @Prop boostPercent: number = 100;
+  @Prop nightMode: boolean = false;
+  onSelectBoost: (percent: number) => void = () => {};
+  onToggleNight: (on: boolean) => void = () => {};
+  @Prop orientation: PlayerDisplayOrientation = 'automatic';
+  @Prop aspectMode: VideoAspectMode = 'fit';
+  @Prop colorTag: string = '';
+  @Prop chapters: ReadonlyArray<PlayerChapter> = [];
+  @Prop activeChapter: number = -1;
+  onSelectChapter: (index: number) => void = () => {};
+  /** undefined hides the entry (no folder to remember it for). */
+  @Prop introOutro: IntroOutro | undefined = undefined;
+  onIntroOutro: (kind: 'intro' | 'outro', clear: boolean) => void = () => {};
+  @Prop audioBadge: string = '';
+  @Prop infoLine: string = '';
+  @Prop volumeStatus: string = '';
+  @Prop correlationId: string = '';
+  @Prop showCompactControls: boolean = false;
+  @Prop showEnhanceAction: boolean = false;
+  @Prop showPipAction: boolean = false;
+  @Prop engineLabel: string = '';
+  onOpenAudio: () => void = () => {};
+  onOpenEngine: () => void = () => {};
+  @Prop mpvToolsEnabled: boolean = false;
+  @Prop zoomScale: number = 1;
+  @Prop repeatOne: boolean = false;
+  @Prop canRepeatOne: boolean = true;
+  @Prop sleepMinutes: number = 0;
+  onResetZoom: () => void = () => {};
+  onToggleRepeatOne: (on: boolean) => void = () => {};
+  onSelectSleepMinutes: (minutes: number) => void = () => {};
+  onSetAbA: () => void = () => {};
+  onSetAbB: () => void = () => {};
+  onClearAb: () => void = () => {};
+  onFrameStep: (forward: boolean) => void = () => {};
+  onCaptureScreenshot: () => void = () => {};
+  onStartPip: () => void = () => {};
+  @Prop playbackRate: number = 1;
+  onSelectRate: (rate: number) => void = () => {};
+  onSetBrightness: (percent: number) => void = () => {};
+  onSetVolume: (percent: number) => void = () => {};
+  onSetOrientation: (orientation: PlayerDisplayOrientation) => void = () => {};
+  onSetAspectMode: (mode: VideoAspectMode) => void = () => {};
+  onOpenSubPage: (page: PlayerMenuSubPage) => void = () => {};
+  onStepBack: () => void = () => {};
+
+  onSubPageChanged(): void {
+    this.hasNavigated = true;
+  }
+
+  private introOutroValue(kind: 'intro' | 'outro'): number | undefined {
+    return kind === 'intro' ? this.introOutro?.introEndMs : this.introOutro?.outroMs;
+  }
+
+  private introOutroLabel(kind: 'intro' | 'outro'): string {
+    const value: number | undefined = this.introOutroValue(kind);
+    return value === undefined ? '未设置' : formatPlaybackTime(value);
+  }
+
+  @Builder
+  private introOutroRow(kind: 'intro' | 'outro') {
+    Column({ space: Tokens.space2 }) {
+      Row() {
+        Text(kind === 'intro' ? '片头' : '片尾').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+        Text(this.introOutroLabel(kind)).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+      }.width('100%')
+      Row({ space: Tokens.space2 }) {
+        Button('设为当前位置').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+          .onClick(() => this.onIntroOutro(kind, false))
+        Button('清除').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+          .enabled(this.introOutroValue(kind) !== undefined).onClick(() => this.onIntroOutro(kind, true))
+      }.width('100%')
+    }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+  }
+
+  build() {
+    PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
+        if (this.subPage === 'more-chapters') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('章节', true, () => this.onStepBack())
+            menuDivider()
+            List() {
+              ForEach(this.chapters.slice(), (chapter: PlayerChapter) => {
+                ListItem() {
+                  Row({ space: Tokens.space2 }) {
+                    Text(chapter.title).fontSize(Tokens.fontBody)
+                      .fontColor(chapter.index === this.activeChapter ? Tokens.accentOnDark : MENU_TEXT)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                    Text(formatPlaybackTime(chapter.timeMs)).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+                    if (chapter.index === this.activeChapter) {
+                      SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                    }
+                  }
+                  .width('100%').constraintSize({ minHeight: Tokens.touchMin })
+                  .padding({ left: Tokens.space4, right: Tokens.space4 })
+                  .borderRadius(Tokens.radiusM)
+                  .backgroundColor(chapter.index === this.activeChapter ? MENU_ACTIVE_BG : Color.Transparent)
+                  .accessibilitySelected(chapter.index === this.activeChapter)
+                  .onClick(() => this.onSelectChapter(chapter.index))
+                }
+              }, (chapter: PlayerChapter) => String(chapter.index))
+            }
+            .width('100%').constraintSize({ maxHeight: MENU_LIST_MAX_HEIGHT_VP }).scrollBar(BarState.Auto)
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(subPageTransition())
+        } else if (this.subPage === 'more-intro-outro') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('片头片尾', true, () => this.onStepBack())
+            menuDivider()
+            this.introOutroRow('intro')
+            this.introOutroRow('outro')
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(subPageTransition())
+        } else if (this.subPage === 'more-info') {
+          Column({ space: Tokens.space2 }) {
+            menuHeader('播放信息', true, () => this.onStepBack())
+            menuDivider()
+            Column({ space: Tokens.space2 }) {
+              if (this.audioBadge !== '') {
+                Text(this.audioBadge).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT)
+              }
+              if (this.colorTag.length > 0) {
+                Row({ space: Tokens.space2 }) {
+                  Text('动态范围 / 色域').fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+                  Text(this.colorTag).fontSize(Tokens.fontCaption).fontColor(Color.White)
+                    .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                    .backgroundColor(Tokens.accentFill).borderRadius(6)
+                }.width('100%')
+              }
+              Text(this.infoLine.length > 0 ? this.infoLine : '等待媒体信息…')
+                .fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+              if (this.volumeStatus.length > 0) {
+                Text(this.volumeStatus).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).width('100%')
+              }
+              Text(`关联码：${this.correlationId}`)
+                .fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).width('100%')
+            }
+            .width('100%')
+            .padding(Tokens.space4)
+          }
+          .width('100%')
+          .transition(subPageTransition())
+
+        } else if (this.subPage === 'more-sound') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('声音', true, () => this.onStepBack())
+            menuDivider()
+            ForEach(VOLUME_BOOST_OPTIONS.slice(), (p: number) => {
+              Row({ space: Tokens.space2 }) {
+                Text(`音量增强 ${p}%`).fontSize(Tokens.fontBody)
+                  .fontColor(this.boostPercent === p ? Tokens.accentOnDark : MENU_TEXT).layoutWeight(1)
+                if (this.boostPercent === p) {
+                  SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                }
+              }
+              .width('100%').constraintSize({ minHeight: Tokens.touchMin })
+              .padding({ left: Tokens.space4, right: Tokens.space4 })
+              .borderRadius(Tokens.radiusM)
+              .backgroundColor(this.boostPercent === p ? MENU_ACTIVE_BG : Color.Transparent)
+              .accessibilitySelected(this.boostPercent === p)
+              .onClick(() => this.onSelectBoost(p))
+            }, (p: number) => `${p}`)
+            menuDivider()
+            Row() {
+              Text('夜间模式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.nightMode })
+                .selectedColor(Tokens.accentOnDark)
+                .accessibilityText('夜间模式')
+                .onChange((on: boolean): void => this.onToggleNight(on))
+            }
+            .width('100%').constraintSize({ minHeight: Tokens.touchMin })
+            .padding({ left: Tokens.space4, right: Tokens.space4 })
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(subPageTransition())
+        } else if (this.subPage === 'more-picture') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('画面', true, () => this.onStepBack())
+            menuDivider()
+            Column({ space: Tokens.space3 }) {
+              Column({ space: Tokens.space1 }) {
+                Text('画面比例').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  ForEach(ASPECT_OPTIONS, (opt: VideoAspectMode) => {
+                    Button(aspectLabel(opt))
+                      .layoutWeight(1)
+                      .height(Tokens.touchMin)
+                      .backgroundColor(this.aspectMode === opt ? Tokens.accentFill : MENU_PILL_BG)
+                      .fontColor(Color.White)
+                      .onClick(() => this.onSetAspectMode(opt))
+                  }, (opt: VideoAspectMode) => opt)
+                }.width('100%')
+              }.width('100%')
+
+              Column({ space: Tokens.space1 }) {
+                Text('画面方向').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  ForEach(ORIENTATION_OPTIONS, (opt: PlayerDisplayOrientation) => {
+                    Button(orientationText(opt))
+                      .layoutWeight(1)
+                      .height(Tokens.touchMin)
+                      .backgroundColor(this.orientation === opt ? Tokens.accentFill : MENU_PILL_BG)
+                      .fontColor(Color.White)
+                      .onClick(() => this.onSetOrientation(opt))
+                  }, (opt: PlayerDisplayOrientation) => opt)
+                }.width('100%')
+              }.width('100%')
+
+              if (this.showCompactControls) {
+                Column({ space: Tokens.space1 }) {
+                  Text('倍速').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                  Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+                    ForEach(EXTENDED_PLAYBACK_SPEEDS.slice(), (rate: number) => {
+                      Button(formatSpeed(rate))
+                        .width('31%')
+                        .height(Tokens.touchMin)
+                        .margin({ bottom: Tokens.space2 })
+                        .fontSize(Tokens.fontCaption)
+                        .backgroundColor(Math.abs(this.playbackRate - rate) < 0.01 ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .onClick(() => this.onSelectRate(rate))
+                    }, (rate: number) => String(rate))
+                  }.width('100%')
+                }.width('100%')
+              }
+              if (Math.abs(this.zoomScale - 1) > 0.01) {
+                Button(`重置缩放（${this.zoomScale.toFixed(1)}×）`)
+                  .width('100%').height(Tokens.touchMin)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .onClick(() => this.onResetZoom())
+              }
+            }
+            .width('100%')
+            .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+          }
+          .width('100%')
+          .transition(subPageTransition())
+        } else if (this.subPage === 'more-tools') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('工具', true, () => this.onStepBack())
+            menuDivider()
+            if (this.canRepeatOne) {
+              Row() {
+                Text('单集循环').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.repeatOne })
+                  .accessibilityText('单集循环')
+                  .onChange((on: boolean) => this.onToggleRepeatOne(on))
+              }.width('100%').constraintSize({ minHeight: Tokens.touchMin })
+                .padding({ left: Tokens.space4, right: Tokens.space4 })
+            }
+            Column({ space: Tokens.space2 }) {
+              Text('定时关闭').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+              Row({ space: Tokens.space1 }) {
+                ForEach([0, SLEEP_END_OF_EPISODE, 15, 30, 60], (mins: number) => {
+                  Button(mins === 0 ? '关闭' : (mins === SLEEP_END_OF_EPISODE ? '本集' : `${mins}分`))
+                    .layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+                    .backgroundColor(this.sleepMinutes === mins ? Tokens.accentFill : MENU_PILL_BG)
+                    .fontColor(Color.White)
+                    .onClick(() => this.onSelectSleepMinutes(mins))
+                }, (mins: number) => String(mins))
+              }.width('100%')
+            }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space2 })
+            if (this.mpvToolsEnabled) {
+              Column({ space: Tokens.space2 }) {
+                Text('A-B 循环').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  Button('设 A').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .onClick(() => this.onSetAbA())
+                  Button('设 B').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .onClick(() => this.onSetAbB())
+                  Button('清除').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .onClick(() => this.onClearAb())
+                }.width('100%')
+              }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+              Column({ space: Tokens.space2 }) {
+                Text('逐帧').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  Button('上一帧').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .onClick(() => this.onFrameStep(false))
+                  Button('下一帧').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .onClick(() => this.onFrameStep(true))
+                }.width('100%')
+              }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+              toolRow($r('sys.symbol.camera_fill'), '截图', () => this.onCaptureScreenshot())
+            }
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(subPageTransition())
+        } else {
+          Column({ space: Tokens.space2 }) {
+            menuHeader('更多', false, () => {})
+            menuDivider()
+            Scroll() {
+              Column({ space: Tokens.space1 }) {
+                Column({ space: Tokens.space3 }) {
+                  Column({ space: Tokens.space1 }) {
+                    Row() {
+                      Text('亮度').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                      Text(this.brightnessPercent === undefined ? '系统默认' : `${Math.round(this.brightnessPercent)}%`).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+                    }.width('100%')
+                    Slider({ value: this.brightnessPercent ?? DEFAULT_CONTROL_SLIDER_PERCENT, min: 0, max: 100, step: 1 })
+                      .trackColor('#3DFFFFFF')
+                      .selectedColor(Tokens.accentOnDark)
+                      .onChange((value: number, mode: SliderChangeMode): void => {
+                        if (mode === SliderChangeMode.Moving || mode === SliderChangeMode.Click || mode === SliderChangeMode.End) this.onSetBrightness(Math.round(value));
+                      })
+                  }.width('100%')
+
+                  Column({ space: Tokens.space1 }) {
+                    Row() {
+                      Text('应用音量').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                      Text(this.volumePercent === undefined ? '—' : `${Math.round(this.volumePercent)}%`).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+                    }.width('100%')
+                    Slider({ value: this.volumePercent ?? DEFAULT_CONTROL_SLIDER_PERCENT, min: 0, max: this.volumeMaxPercent, step: 1 })
+                      .trackColor('#3DFFFFFF')
+                      .selectedColor(Tokens.accentOnDark)
+                      .accessibilityText('应用音量')
+                      .onChange((value: number, mode: SliderChangeMode): void => {
+                        if (mode === SliderChangeMode.Moving || mode === SliderChangeMode.Click || mode === SliderChangeMode.End) this.onSetVolume(Math.round(value));
+                      })
+                  }.width('100%')
+                }
+                .width('100%')
+                .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space1 })
+
+                menuDivider()
+                if (this.showCompactControls) {
+                  subPageEntry('音轨', this.audioBadge, () => this.onOpenAudio())
+                  subPageEntry('播放引擎', this.engineLabel, () => this.onOpenEngine())
+                }
+                if (this.boostEnabled) {
+                  subPageEntry('声音', '', () => this.onOpenSubPage('more-sound'))
+                }
+                subPageEntry('画面', '', () => this.onOpenSubPage('more-picture'))
+                subPageEntry('工具', this.sleepMinutes === SLEEP_END_OF_EPISODE ? '播完本集' : (this.sleepMinutes > 0 ? `${this.sleepMinutes} 分` : (this.repeatOne ? '循环' : '')), () => this.onOpenSubPage('more-tools'))
+                if (this.showEnhanceAction) {
+                  subPageEntry('画质增强', '', () => this.onOpenSubPage('more-enhance'))
+                }
+                if (this.showPipAction) {
+                  subPageEntry('画中画', '', () => this.onStartPip())
+                }
+                if (this.chapters.length > 0) {
+                  subPageEntry('章节', `${this.chapters.length} 章`, () => this.onOpenSubPage('more-chapters'))
+                }
+                if (this.introOutro !== undefined) {
+                  subPageEntry('片头片尾', '', () => this.onOpenSubPage('more-intro-outro'))
+                }
+                subPageEntry('播放信息与色域', this.colorTag.length > 0 ? this.colorTag : this.infoLine,
+                  () => this.onOpenSubPage('more-info'))
+              }.width('100%')
+            }
+            .width('100%').constraintSize(this.inSheet ? {} : { maxHeight: MENU_LIST_MAX_HEIGHT_VP }).scrollBar(BarState.Auto)
+          }
+          .width('100%')
+          .padding({ bottom: Tokens.space2 })
+          .transition(this.hasNavigated ? rootMenuTransition() : TransitionEffect.IDENTITY)
+        }
+    }
+  }
+}

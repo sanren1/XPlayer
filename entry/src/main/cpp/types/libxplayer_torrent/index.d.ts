@@ -1,0 +1,63 @@
+export interface TorrentFileInfo {
+  readonly index: number;
+  readonly path: string;
+  readonly size: number;
+  readonly isVideo: boolean;
+}
+
+export interface TorrentMetadata {
+  readonly infoHash: string;
+  readonly name: string;
+  readonly totalSize: number;
+  readonly files: Array<TorrentFileInfo>;
+}
+
+export interface TorrentStatus {
+  readonly fileBytes?: Array<number>;
+  readonly state: 'checking' | 'metadata' | 'downloading' | 'seeding' | 'paused' | 'error';
+  readonly progress: number;
+  readonly downloadRate: number;
+  readonly uploadRate: number;
+  readonly numPeers: number;
+  readonly infoHash: string;
+  readonly numSeeds: number;
+  readonly numTrackers: number;
+  readonly workingTrackers: number;
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
+}
+
+export interface TorrentSessionSettings {
+  readonly uploadLimitBytes: number;
+  readonly downloadLimitBytes: number;
+  readonly enableDht: boolean;
+  readonly enableLsd: boolean;
+  readonly allowSystemProxy: boolean;
+}
+
+export interface AddTorrentOptions {
+  readonly magnet?: string;
+  readonly torrentBytes?: ArrayBuffer;
+  // Private stream root (the engine appends the info hash) or one unique download job directory.
+  readonly saveDir: string;
+  readonly trackers: Array<string>;
+  readonly sequential: boolean;
+}
+
+export function initSession(cacheDir: string, listenPort?: number): boolean;
+export function updateSettings(settings: TorrentSessionSettings): void;
+export function addSource(options: AddTorrentOptions): string;
+export function getMetadata(taskId: string, timeoutMs: number): Promise<TorrentMetadata>;
+export function selectFiles(taskId: string, fileIndices: Array<number>, sequential: boolean): void;
+export function prioritizeRange(taskId: string, fileIndex: number, offset: number, length: number): void;
+export function readFileRange(taskId: string, fileIndex: number, offset: number, length: number,
+  timeoutMs: number): Promise<ArrayBuffer>;
+export function getDownloadStatus(taskId: string, includeFileBytes: boolean): Promise<TorrentStatus>;
+export function getStatus(taskId: string, includeFileBytes?: boolean): TorrentStatus | undefined;
+export function pauseTask(taskId: string): void;
+export function resumeTask(taskId: string): void;
+export function removeTask(taskId: string, deleteFiles: boolean): void;
+export function shutdownSession(): void;
+export function allocatedFileSize(path: string): number;
+export function createDownloadPart(path: string): number;
+export function finishDownloadPart(source: string, target: string): boolean;

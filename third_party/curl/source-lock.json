@@ -1,0 +1,79 @@
+{
+  "name": "curl-libcurl",
+  "version": "8.22.0",
+  "tag": "curl-8_22_0",
+  "source": {
+    "archiveUrl": "https://curl.se/download/curl-8.22.0.tar.xz",
+    "archiveSha256": "f7ef3ae8a22e521f289803fe93543eb64c329b58aa73a9e224dfd915a2a5f4f7",
+    "signatureUrl": "https://curl.se/download/curl-8.22.0.tar.xz.asc",
+    "releaseKeyFingerprint": "27ED EAF2 2F3A BCEB 50DB 9A12 5CC9 08FD B71E 12C2",
+    "repository": "https://github.com/curl/curl",
+    "tagUrl": "https://github.com/curl/curl/tree/curl-8_22_0"
+  },
+  "target": {
+    "os": "OpenHarmony",
+    "abi": "arm64-v8a",
+    "apiLevel": 24,
+    "toolchain": "E:/Software/DevEco Studio/sdk/default/openharmony/native/build/cmake/ohos.toolchain.cmake"
+  },
+  "build": {
+    "generator": "Ninja",
+    "configuration": "MinSizeRel",
+    "library": "static",
+    "tls": false,
+    "protocols": ["ftp"],
+    "cmakeOptions": {
+      "BUILD_CURL_EXE": "OFF",
+      "BUILD_EXAMPLES": "OFF",
+      "BUILD_LIBCURL_DOCS": "OFF",
+      "BUILD_MISC_DOCS": "OFF",
+      "BUILD_SHARED_LIBS": "OFF",
+      "BUILD_STATIC_LIBS": "ON",
+      "BUILD_TESTING": "OFF",
+      "CURL_ENABLE_SSL": "OFF",
+      "CURL_USE_GNUTLS": "OFF",
+      "CURL_USE_MBEDTLS": "OFF",
+      "CURL_USE_OPENSSL": "OFF",
+      "CURL_USE_RUSTLS": "OFF",
+      "CURL_USE_SCHANNEL": "OFF",
+      "CURL_USE_WOLFSSL": "OFF",
+      "CURL_USE_LIBPSL": "OFF",
+      "CURL_USE_LIBSSH": "OFF",
+      "CURL_USE_LIBSSH2": "OFF",
+      "CURL_ZLIB": "OFF",
+      "CURL_ZSTD": "OFF",
+      "ENABLE_ARES": "OFF",
+      "ENABLE_UNIX_SOCKETS": "OFF",
+      "USE_NGHTTP2": "OFF",
+      "USE_NGTCP2": "OFF",
+      "USE_QUICHE": "OFF",
+      "CURL_DISABLE_DICT": "ON",
+      "CURL_DISABLE_FILE": "ON",
+      "CURL_DISABLE_GOPHER": "ON",
+      "CURL_DISABLE_HTTP": "ON",
+      "CURL_DISABLE_IMAP": "ON",
+      "CURL_DISABLE_LDAP": "ON",
+      "CURL_DISABLE_LDAPS": "ON",
+      "CURL_DISABLE_MQTT": "ON",
+      "CURL_DISABLE_POP3": "ON",
+      "CURL_DISABLE_PROXY": "ON",
+      "CURL_DISABLE_RTSP": "ON",
+      "CURL_DISABLE_SMTP": "ON",
+      "CURL_DISABLE_TELNET": "ON",
+      "CURL_DISABLE_TFTP": "ON",
+      "CURL_ENABLE_SMB": "OFF",
+      "CURL_CA_BUNDLE": "none",
+      "CURL_CA_PATH": "none"
+    }
+  },
+  "dependencies": {
+    "buildTime": ["OHOS SDK native sysroot", "OHOS clang/LLVM", "CMake", "Ninja"],
+    "runtime": ["OpenHarmony system libc", "OpenHarmony system resolver", "OpenHarmony system sockets"],
+    "tls": []
+  },
+  "licenses": {
+    "libcurl": "curl license (MIT/X derivative; see upstream COPYING)",
+    "transitive": "none expected for FTP-only, no-TLS static archive; verify final link closure before application integration"
+  },
+  "applicationIntegration": false
+}
