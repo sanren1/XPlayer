@@ -606,7 +606,7 @@ struct HomePage {
       }
       SettingsPanel({
         visible: $settingsVisible, settings: $settings, stack: this.settingsStack, split: $settingsSplit,
-        embedded: !this.docked(), topInset: this.homeTopInsetVp, bottomInset: narrowBarClearance(this.homeBottomInsetVp),
+        embedded: !this.docked(), topInset: this.homeTopInsetVp, bottomInset: narrowBarClearance(this.homeBottomInsetVp), safeBottomInset: this.homeBottomInsetVp,
         windowWidth: this.windowWidth, windowHeight: this.windowHeight, onBack: () => this.closeTopLayer(),
         onChange: (next: AppPreferences) => this.applySettings(next),
         onBtChange: (patch: PreferencesPatch): void => this.update(patch),

@@ -98,6 +98,7 @@ export struct SettingsContent {
   onChange: (next: AppPreferences) => void = () => {};
   onBtChange: (patch: PreferencesPatch) => void = () => {};
   @Prop narrow: boolean = false;
+  @Prop bottomClearance: number = 20;
   onHistoryCleared: () => void = () => {};
   onThumbsCleared: () => void = () => {};
   @Prop @Watch('openCategory') category: number = 1;
@@ -592,6 +593,7 @@ export struct SettingsContent {
         longPressIndex: this.longPressIndex,
         networkBufferIndex: this.networkBufferIndex,
         gesturesEnabled: this.gesturesEnabled,
+        bottomClearance: this.bottomClearance,
         onChoice: this.onChoice
       })
     } else if (this.category === 2) {
@@ -607,6 +609,7 @@ export struct SettingsContent {
         audioLang1: this.audioLang1,
         audioLang2: this.audioLang2,
         subsection: this.subsection,
+        bottomClearance: this.bottomClearance,
         onChoice: this.onChoice,
         onSection: this.onSection,
         onSwitchToMpv: (): void => { this.switchToMpv(); }
@@ -625,6 +628,7 @@ export struct SettingsContent {
         subLang1: this.subLang1,
         subLang2: this.subLang2,
         subsection: this.subsection,
+        bottomClearance: this.bottomClearance,
         onChoice: this.onChoice,
         onSection: this.onSection,
         confirmResetStyle: (): void => {
@@ -642,6 +646,7 @@ export struct SettingsContent {
         tmdbKeySet: this.tmdbKeySet,
         tmdbTestStatus: this.tmdbTestStatus,
         posterCacheText: this.posterCacheText,
+        bottomClearance: this.bottomClearance,
         confirmClearPosters: (): void => { this.confirmClearPosters(); },
         confirmClearPosterMatches: (): void => { this.confirmClearPosterMatches(); },
         onChoice: this.onChoice,
@@ -663,7 +668,7 @@ export struct SettingsContent {
         downloadLimit: this.settings.btDownloadLimitKbps ?? 0,
         enableDht: this.settings.btEnableDht ?? true, enableLsd: this.settings.btEnableLsd ?? true,
         useSystemProxy: this.settings.btUseSystemProxy ?? false,
-        prebufferMb: this.settings.btPrebufferMb ?? 2, narrow: this.narrow,
+        prebufferMb: this.settings.btPrebufferMb ?? 2, narrow: this.narrow, bottomClearance: this.bottomClearance,
         onPatch: this.onBtChange, onChoice: this.onChoice
       })
     } else if (this.category === 6) {
@@ -672,6 +677,7 @@ export struct SettingsContent {
         btCacheText: this.btCacheText,
         correlationId: this.correlationId,
         subsection: this.subsection,
+        bottomClearance: this.bottomClearance,
         onSection: this.onSection,
         confirmClearHistory: (): void => { this.confirmClearHistory(); },
         confirmClearPosters: (): void => { this.confirmClearPosters(); },

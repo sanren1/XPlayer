@@ -10,6 +10,7 @@ export struct StorageSettingsPage {
   @Prop btCacheText: string = '';
   @Prop correlationId: string = '';
   @Prop subsection: string = '';
+  @Prop bottomClearance: number = 20;
   @State private versionName: string = '1.0.0';
   onSection: (section: string) => void = () => {};
   confirmClearHistory: () => void = () => {};
@@ -82,6 +83,6 @@ export struct StorageSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
   }
 }

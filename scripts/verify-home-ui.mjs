@@ -149,7 +149,7 @@ console.log('verify-home-ui OK');
     assert.ok(narrow.includes(t), `NarrowHome must contain ${t}`);
   const page = rd('pages/HomePage.ets');
   assert.ok(page.includes('NarrowHome('), 'HomePage must render NarrowHome');
-  assert.equal((narrow.match(/immersiveMenuMaterial\(this\.materialEnabled\)/g) ?? []).length, 3, 'all narrow menus follow the shared material preference');
+  assert.equal((narrow.match(/immersiveMenuMaterial\(this\.materialEnabled\)/g) ?? []).length, 4, 'all narrow menus follow the shared material preference');
   assert.match(page, /await this\.loadHistory\(\);\s*if \(token !== this\.token\) return;\s*this\.narrowTab = tabForLocation\(start, this\.continueList\(\)\.length > 0\); this\.started = true;/, 'wait for history before selecting the initial tab');
   assert.match(page, /else if \(this\.started\) \{ this\.narrow\(\) \}/, 'the narrow tab does not render an intermediate selection');
   assert.match(page, /private async refreshCurrentLocation\(\)[\s\S]*?await this\.open\(loc, true\)[\s\S]*?finally \{\s*this\.refreshing = false/);
@@ -286,7 +286,7 @@ assert.ok(sidebar.includes('${item.id}|${item.title}|${item.needsReauth}'), 'Flo
   for (const f of ['FloatingSidebar', 'NarrowHome']) {
     const s = readFileSync(new URL(dir + f + '.ets', import.meta.url), 'utf8');
     assert.equal((s.match(/\.swipeAction\(/g) ?? []).length, f === 'NarrowHome' ? 0 : 2, `${f}: sidebar keeps swipe actions; narrow cards fold them into the long-press menu`);
-    assert.equal((s.match(/ResponseType\.LongPress/g) ?? []).length, f === 'FloatingSidebar' ? 3 : 2, `${f} provides folder, server, and history removal menus`);
+    assert.equal((s.match(/ResponseType\.LongPress/g) ?? []).length, 3, `${f} provides folder, server, and history removal menus`);
     assert.ok(f === 'FloatingSidebar' ? s.includes('${item.id}|${item.title}|${item.needsReauth}') : s.includes('(item: SidebarEntry) => item.id'), `${f} uses valid folder keys`);
   }
 }
@@ -331,6 +331,8 @@ for (const f of ['FloatingSidebar.ets', 'NarrowHome.ets']) {
   const cards = narrow.match(/private cards\(kind: NarrowTab\) \{([\s\S]*?)\n  \}\n/)[1];
   assert.ok(cards.includes('FolderTile(') && cards.includes('GridRow(') && cards.includes('xs: 30, sm: 30, md: 20, lg: 15, xl: 15'), 'narrow local/network home shows FolderTile cards on the directory grid columns');
   assert.ok(cards.includes('需要重新授权') && cards.includes('.detail') && cards.includes('this.removeMenu(item.id)') && cards.includes('this.serverMenu(item.id)'), 'card captions and long-press menus keep every action');
+  assert.doesNotMatch(narrow, /\.bind(?:Context)?Menu\([^)]*\?/, 'NarrowHome never passes a ternary expression to bindMenu/bindContextMenu');
+  assert.doesNotMatch(narrow, /this\.cardMenuButton\(\s*(?:this\.|[^)]*\?)/, 'NarrowHome never eagerly evaluates a @Builder argument when calling cardMenuButton');
   assert.ok(cards.indexOf('GridRow(') < cards.indexOf('添加文件夹') && cards.includes('添加服务器'), 'add row sits below the cards');
   assert.ok(!narrow.includes("Button('+')"), 'the title row has no + button');
   const panel = readFileSync(new URL(dir + 'settings/SettingsPanel.ets', import.meta.url), 'utf8');

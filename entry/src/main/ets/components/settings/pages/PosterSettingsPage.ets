@@ -15,6 +15,7 @@ export struct PosterSettingsPage {
   @Prop tmdbKeySet: boolean = false;
   @Prop tmdbTestStatus: string = '';
   @Prop posterCacheText: string = '';
+  @Prop bottomClearance: number = 20;
   onChoice: (choice: SettingsChoice) => void = () => {};
   displayHost: (url: string) => string = (url: string): string => url;
   openKeyDialog: () => void = () => {};
@@ -57,6 +58,6 @@ export struct PosterSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
   }
 }

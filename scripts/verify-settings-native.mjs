@@ -76,7 +76,7 @@ const stylePage = subtitles.slice(subtitles.indexOf('private stylePage()'), subt
 assert.match(stylePage, /Column\(\{ space: 0 \}\)[\s\S]*?this\.subtitlePreview\(\)[\s\S]*?List\(\{ space: 0 \}\)[\s\S]*?\.layoutWeight\(1\)/);
 assert.match(subtitles, /if \(this\.subLang0 !== SUBTITLES_OFF\) \{[\s\S]*?title: '第二优先'[\s\S]*?title: '第三优先'/);
 assert.match(panel, /Navigation\(this\.stack\)[\s\S]*?\.backgroundColor\(Color\.Transparent\)[\s\S]*?\.navBarWidth\(216\)/, 'Navigation is transparent');
-assert.match(panel, /NavDestination\(\)[\s\S]*?\.backgroundColor\(Tokens\.panel\)[\s\S]*?\.title\(\{ builder: this\.panelTitle\.bind\(this, route\.title\)/, 'NavDestination uses Tokens.panel so subpages never overlap');
+assert.match(panel, /NavDestination\(\)[\s\S]*?\.backgroundColor\(this\.embedded \? Tokens\.bg : Tokens\.panel\)[\s\S]*?\.title\(\{ builder: this\.panelTitle\.bind\(this, route\.title\)/, 'NavDestination uses an opaque background matching embedded/popup mode so subpages never overlap');
 assert.ok(!/#000(000)?['"]/i.test(panel), 'no #000 in SettingsPanel');
 assert.match(panel, /Tokens\.scrimModal/, 'modal scrim token');
 assert.match(panel, /if \(this\.split\) \{\s*Divider\(\)\.vertical\(true\)/, 'split column divider');
@@ -97,7 +97,7 @@ const light = JSON.parse(read('entry/src/main/resources/base/element/color.json'
 const dark = JSON.parse(read('entry/src/main/resources/dark/element/color.json')).color;
 const colorOf = (list, name) => list.find((c) => c.name === name)?.value;
 assert.match(panel, /GlassSurface\(\{[^}]*opaquePanel: true/, 'settings panel is opaque');
-assert.match(panel, /Stack\(\{ alignContent: Alignment.TopEnd \}\)[\s\S]*?\.backgroundColor\(Tokens\.panel\)/, 'panel token fills the surface');
+assert.match(panel, /Stack\(\{ alignContent: Alignment.TopEnd \}\)[\s\S]*?\.backgroundColor\(this\.embedded \? Tokens\.bg : Tokens\.panel\)/, 'panel token fills the popup surface and bg token fills embedded full-page mode');
 assert.match(panel, /Opaque on purpose: a large, text-dense panel/, 'panel explains why it is opaque');
 assert.match(tokens, /static readonly panel: Resource = \$r\('app.color.xp_panel'\)/);
 assert.match(tokens, /static readonly card: Resource = \$r\('app.color.xp_card'\)/);

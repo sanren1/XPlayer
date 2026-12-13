@@ -12,6 +12,7 @@ const SORT_LABELS: string[] = ['名称', '最近观看'];
 @Component
 export struct GeneralSettingsPage {
   @Link @Watch('syncFromSettings') settings: AppPreferences;
+  @Prop bottomClearance: number = 20;
   @State @Watch('apply') materialEnabled: boolean = true;
   @State @Watch('apply') materialLevelIndex: number = 0;
   @State @Watch('apply') layoutIndex: number = 0;
@@ -61,6 +62,6 @@ export struct GeneralSettingsPage {
         ListItem() { SelectRow({ title: '默认排序', options: SORT_LABELS, selectedIndex: this.sortIndex }) }
       }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
       .borderRadius(20).backgroundColor(Tokens.card).clip(true)
-    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
   }
 }

@@ -3,6 +3,7 @@ import { AppPreferences, PreferencesPatch } from '../../data/PreferencesModel';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { GlassSurface } from '../GlassSurface';
+import { EdgeFades } from '../EdgeFades';
 import { SettingsContent } from './SettingsContent';
 import { GeneralSettingsPage } from './pages/GeneralSettingsPage';
 import { ListRow, SettingsChoice } from './rows/NativeSettingsRows';
@@ -30,16 +31,27 @@ export struct SettingsPanel {
   @Prop @Watch('visibleChanged') embedded: boolean = false;
   @Prop topInset: number = 0;
   @Prop bottomInset: number = 0;
+  @Prop safeBottomInset: number = 0;
   @Prop windowWidth: number = 0; // vp; lets split be decided before the first frame
   @Prop windowHeight: number = 0;
 
   stack: NavPathStack = new NavPathStack();
   @Link split: boolean;
   @State private category: number = 0;
+  @State private subpageOpen: boolean = false;
+
+  private syncDepth(): void {
+    this.subpageOpen = this.stack.size() > 0;
+  }
+
+  private subpageBottomClearance(): number {
+    return this.embedded ? this.safeBottomInset + Tokens.fadeEdge : 20;
+  }
 
   visibleChanged(): void {
-    if (!this.visible) { this.stack.clear(false); return; }
+    if (!this.visible) { this.stack.clear(false); this.subpageOpen = false; return; }
     this.setSplit(this.fitsSplit());
+    this.syncDepth();
   }
 
   private fitsSplit(): boolean {
@@ -61,6 +73,7 @@ export struct SettingsPanel {
     if (this.split) this.stack.clear(false);
     const route: SettingsRoute = { category, subsection: '', title: CATEGORY_TITLES[category] };
     this.stack.pushPath({ name: 'category', param: route }, animated);
+    this.syncDepth();
   }
 
   private openSubsection(category: number, subsection: string): void {
@@ -68,11 +81,13 @@ export struct SettingsPanel {
       subsection === 'subtitle-style' ? '字幕样式' : '开源组件';
     const route: SettingsRoute = { category, subsection, title };
     this.stack.pushPath({ name: 'subsection', param: route });
+    this.syncDepth();
   }
 
   private openChoice(category: number, choice: SettingsChoice): void {
     const route: SettingsRoute = { category, subsection: '', title: choice.title, choice };
     this.stack.pushPath({ name: 'choice', param: route });
+    this.syncDepth();
   }
 
   private close(): void {
@@ -113,34 +128,42 @@ export struct SettingsPanel {
               }
             }.width('100%').height(56).padding({ left: 16, right: 16 })
               .accessibilitySelected(index === choice.selected)
-              .onClick((): void => { choice.onSelect(index); this.stack.pop(); })
+              .onClick((): void => { choice.onSelect(index); this.stack.pop(); this.syncDepth(); })
           }
         }, (title: string): string => title)
       }
       .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
       .borderRadius(20).backgroundColor(Tokens.card).clip(true)
-    }.padding({ left: 16, right: 16, top: 8, bottom: 20 }).width('100%').height('100%').scrollBar(BarState.Off)
+    }.padding({ left: 16, right: 16, top: 8 }).contentEndOffset(this.subpageBottomClearance()).width('100%').height('100%').scrollBar(BarState.Off)
   }
 
   @Builder
   private destination(name: string, route: SettingsRoute) {
     NavDestination() {
-      if (name === 'choice' && route.choice !== undefined) {
-        this.choices(route.choice)
-      } else if (route.category === 0) {
-        GeneralSettingsPage({ settings: this.settings, onChange: this.onChange })
-      } else {
-        SettingsContent({
-          visible: this.visible, settings: this.settings, category: route.category, subsection: route.subsection, narrow: this.embedded,
-          onBtChange: this.onBtChange,
-          onChange: this.onChange, onHistoryCleared: this.onHistoryCleared, onThumbsCleared: this.onThumbsCleared,
-          onChoice: (choice: SettingsChoice): void => this.openChoice(route.category, choice),
-          onSection: (section: string): void => this.openSubsection(route.category, section)
-        })
-      }
+      Stack({ alignContent: Alignment.Bottom }) {
+        if (name === 'choice' && route.choice !== undefined) {
+          this.choices(route.choice)
+        } else if (route.category === 0) {
+          GeneralSettingsPage({ settings: this.settings, bottomClearance: this.subpageBottomClearance(), onChange: this.onChange })
+        } else {
+          SettingsContent({
+            visible: this.visible, settings: this.settings, category: route.category, subsection: route.subsection, narrow: this.embedded,
+            bottomClearance: this.subpageBottomClearance(),
+            onBtChange: this.onBtChange,
+            onChange: this.onChange, onHistoryCleared: this.onHistoryCleared, onThumbsCleared: this.onThumbsCleared,
+            onChoice: (choice: SettingsChoice): void => this.openChoice(route.category, choice),
+            onSection: (section: string): void => this.openSubsection(route.category, section)
+          })
+        }
+        if (this.embedded) {
+          EdgeFades({ topInset: 0, bottomInset: this.safeBottomInset, showTop: false, showBottom: true })
+        }
+      }.width('100%').height('100%')
     }
-    .backgroundColor(Tokens.panel)
+    .backgroundColor(this.embedded ? Tokens.bg : Tokens.panel)
     .title({ builder: this.panelTitle.bind(this, route.title), height: TITLE_HEIGHT })
+    .onShown((): void => { this.syncDepth(); })
+    .onDisAppear((): void => { this.syncDepth(); })
     .onBackPressed((): boolean => this.onBack())
     .hideBackButton(name === 'category' && this.split)
     .systemTransition(name === 'category' && this.split ? NavigationSystemTransitionType.NONE : NavigationSystemTransitionType.DEFAULT)
@@ -173,6 +196,9 @@ export struct SettingsPanel {
               .navBarWidth(216)
               .mode(this.split ? NavigationMode.Split : NavigationMode.Stack)
               .navDestination(this.destination)
+              .onNavBarStateChange((isVisible: boolean): void => {
+                if (!this.split) this.subpageOpen = !isVisible && this.stack.size() > 0;
+              })
               .width('100%').height('100%')
               if (this.split) {
                 Divider().vertical(true).color(Tokens.separator).height('100%').position({ x: 216, y: 0 })
@@ -183,7 +209,7 @@ export struct SettingsPanel {
                 }.width(44).height(44).margin({ right: 12, top: (TITLE_HEIGHT - 44) / 2 }).backgroundColor(Color.Transparent)
                   .accessibilityText('关闭设置').onClick((): void => this.close())
               }
-            }.width('100%').height('100%').backgroundColor(Tokens.panel).borderRadius(this.embedded ? 0 : Tokens.radiusXL).clip(true)
+            }.width('100%').height('100%').backgroundColor(this.embedded ? Tokens.bg : Tokens.panel).borderRadius(this.embedded ? 0 : Tokens.radiusXL).clip(true)
           }
         }
         .width(this.embedded ? '100%' : '82%').height(this.embedded ? '100%' : '82%')
@@ -198,7 +224,7 @@ export struct SettingsPanel {
           if (this.onBack()) event.stopPropagation();
         })
       }
-      .width('100%').height(this.embedded ? `calc(100% - ${this.topInset + this.bottomInset}vp)` : '100%')
+      .width('100%').height(this.embedded ? `calc(100% - ${this.topInset + (this.subpageOpen ? 0 : this.bottomInset)}vp)` : '100%')
       .position({ x: 0, y: this.embedded ? this.topInset : 0 })
     }
   }

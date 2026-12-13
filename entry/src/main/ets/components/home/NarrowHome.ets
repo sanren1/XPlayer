@@ -83,7 +83,21 @@ export struct NarrowHome {
   }
 
   @Builder
-  private cardMenuButton(menu: CustomBuilder) {
+  private itemMenu(kind: NarrowTab, id: string) {
+    Menu() {
+      if (kind === 'continue') {
+        MenuItem({ content: '移除播放记录' }).onClick(() => this.onRemoveContinue(id))
+      } else if (kind === 'local') {
+        MenuItem({ content: '移除文件夹' }).onClick(() => this.onRemoveFolder(id))
+      } else {
+        MenuItem({ content: '编辑服务器' }).onClick(() => this.onEditServer(id))
+        MenuItem({ content: '删除服务器' }).contentFontColor(Tokens.danger).onClick(() => this.onDeleteServer(id))
+      }
+    }
+  }
+
+  @Builder
+  private cardMenuButton(kind: NarrowTab, id: string) {
     Stack({ alignContent: Alignment.Center }) {
       Stack({ alignContent: Alignment.Center }) {
         SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(16).fontColor([Color.White])
@@ -93,7 +107,7 @@ export struct NarrowHome {
     }
     .width(Tokens.touchMin).height(Tokens.touchMin)
     .accessibilityText('更多操作')
-    .bindMenu(menu, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+    .bindMenu(this.itemMenu(kind, id), { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
   }
 
   private hdsLevel(): hdsMaterial.MaterialLevel {
@@ -151,7 +165,7 @@ export struct NarrowHome {
                     badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
                     showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
                     .bindContextMenu(this.removeHistory(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
-                  this.cardMenuButton(this.removeHistory(item.id))
+                  this.cardMenuButton('continue', item.id)
                 }
               }
             }, (item: SidebarEntry) => item.id)
@@ -182,16 +196,25 @@ export struct NarrowHome {
           ForEach(kind === 'local' ? this.folders : this.servers, (item: SidebarEntry) => {
             GridCol({ span: { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
               Stack({ alignContent: Alignment.TopEnd }) {
-                FolderTile({
-                  name: this.current(item).title,
-                  symbol: kind === 'local' ? $r('sys.symbol.folder_fill') : $r('sys.symbol.externaldrive_fill'),
-                  summary: kind === 'local'
-                    ? (this.current(item).needsReauth === true ? '需要重新授权' : folderTileSummary(-1, this.current(item).count ?? 0))
-                    : (this.current(item).detail ?? ''),
-                  onTap: () => { if (kind === 'local') this.onSelectFolder(item.id); else this.onSelectServer(item.id); }
-                })
-                  .bindContextMenu(kind === 'local' ? this.removeMenu(item.id) : this.serverMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
-                this.cardMenuButton(kind === 'local' ? this.removeMenu(item.id) : this.serverMenu(item.id))
+                if (kind === 'local') {
+                  FolderTile({
+                    name: this.current(item).title,
+                    symbol: $r('sys.symbol.folder_fill'),
+                    summary: this.current(item).needsReauth === true ? '需要重新授权' : folderTileSummary(-1, this.current(item).count ?? 0),
+                    onTap: () => { this.onSelectFolder(item.id); }
+                  })
+                    .bindContextMenu(this.removeMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                  this.cardMenuButton('local', item.id)
+                } else {
+                  FolderTile({
+                    name: this.current(item).title,
+                    symbol: $r('sys.symbol.externaldrive_fill'),
+                    summary: this.current(item).detail ?? '',
+                    onTap: () => { this.onSelectServer(item.id); }
+                  })
+                    .bindContextMenu(this.serverMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                  this.cardMenuButton('network', item.id)
+                }
               }
             }
           }, (item: SidebarEntry) => item.id)

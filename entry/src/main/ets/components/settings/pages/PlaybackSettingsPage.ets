@@ -23,6 +23,7 @@ export struct PlaybackSettingsPage {
   @Link longPressIndex: number;
   @Link networkBufferIndex: number;
   @Link gesturesEnabled: boolean;
+  @Prop bottomClearance: number = 20;
   onChoice: (choice: SettingsChoice) => void = () => {};
 
   build() {
@@ -64,6 +65,6 @@ export struct PlaybackSettingsPage {
             .padding({ left: 16, right: 16, top: 8, bottom: 4 })
         }
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
   }
 }

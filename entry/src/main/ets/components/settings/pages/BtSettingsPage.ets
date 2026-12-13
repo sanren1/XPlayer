@@ -155,6 +155,7 @@ export struct BtSettingsPage {
   @Prop useSystemProxy: boolean = false;
   @Prop prebufferMb: number = 2;
   @Prop narrow: boolean = false;
+  @Prop bottomClearance: number = 20;
   onPatch: (patch: PreferencesPatch) => void = () => {};
   onChoice: (choice: SettingsChoice) => void = () => {};
   @State private cacheText: string = '';
@@ -472,6 +473,6 @@ export struct BtSettingsPage {
           onTap: (): void => this.confirmClear() }) }
       }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
-    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
   }
 }

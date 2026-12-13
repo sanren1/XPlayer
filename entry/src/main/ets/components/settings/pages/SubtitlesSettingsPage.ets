@@ -28,6 +28,7 @@ const SUBTITLES_OFF: number = SUBTITLE_LANGUAGES.indexOf('off');
 @Component
 export struct SubtitlesSettingsPage {
   @Prop isAvPlayer: boolean = false;
+  @Prop bottomClearance: number = 20;
   @Link autoLoadSubtitles: boolean;
   @Link subFontSize: number;
   @Link subBold: boolean;
@@ -140,7 +141,7 @@ export struct SubtitlesSettingsPage {
           ListItem() { ListRow({ title: '恢复默认样式', action: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.confirmResetStyle() }) }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true).clip(true)
-      }.width('100%').layoutWeight(1).padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+      }.width('100%').layoutWeight(1).padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
     }.width('100%').height('100%')
   }
 
@@ -178,7 +179,7 @@ export struct SubtitlesSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 20 }).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
   }
 
   build() {
