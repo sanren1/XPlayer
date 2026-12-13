@@ -140,7 +140,7 @@ test('SMB devices sharing an endpoint highlight only the row that was picked', (
 });
 
 test('the close button, scrim and system Back all dispatch to the guarded sheet close', () => {
-  assert.ok(/accessibilityText\('关闭'\)[\s\S]{0,100}\.onClick\(\(\) => this\.requestClose\(true\)\)/.test(sheet),
+  assert.ok(/DialogCloseButton\(\{ isEnabled: !this\.busy, onClose: \(\): void => this\.requestClose\(true\)/.test(sheet),
     'close button must dispatch to requestClose');
   assert.ok(/backgroundColor\(Tokens\.scrim\)\.onClick\(\(\) => this\.requestClose\(true\)\)/.test(sheet),
     'scrim must dispatch to requestClose');

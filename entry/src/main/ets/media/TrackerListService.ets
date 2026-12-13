@@ -6,7 +6,7 @@ import {
 } from './TrackerListModel';
 
 const TRACKER_TIMEOUT_MS: number = 10000;
-const TRACKER_USER_AGENT: string = 'XPlayer/1.0.0 (HarmonyOS)';
+const TRACKER_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
 
 interface CachedTrackers {
   readonly url: string;

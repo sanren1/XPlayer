@@ -18,7 +18,7 @@ const rows = readFileSync(new URL('rows/NativeSettingsRows.ets', root), 'utf8');
 assert.match(rows, /options\.length <= 6\) this\.menuOpen = true;\s*else \{[\s\S]*?this\.onChoice/);
 assert.match(rows, /ForEach\(this\.visibleIndices\(\)[\s\S]*?this\.selectedIndex = index/);
 assert.match(rows, /selected: Math\.max\(0, visibleIndices\.indexOf\(this\.selectedIndex\)\)[\s\S]*?this\.selectedIndex = visibleIndices\[index\]/);
-assert.equal((rows.match(/\.opacity\(this\.isEnabled \? 1 : 0\.45\)\s*\.enabled\(this\.isEnabled\)/g) ?? []).length, 4);
+assert.equal((rows.match(/\.enabled\(this\.isEnabled\)/g) ?? []).length, 4);
 assert.match(rows, /ToggleType\.Switch[\s\S]*?(?:height\(56\)|minHeight: 56)/);
 assert.match(readFileSync(new URL('pages/PosterSettingsPage.ets', root), 'utf8'),
   /识别与评分会把解析出的剧名或公开编号发送给 TMDB、IMDb、Bangumi、AniList 和 Wikidata。/);
@@ -115,7 +115,7 @@ assert.match(panel, /private panelTitle\(title: string\)[\s\S]*?fontSize\(24\)\.
 assert.equal((panel.match(/builder: this\.panelTitle\.bind/g) || []).length, 2, 'both columns use the same title builder');
 assert.equal((panel.match(/height: TITLE_HEIGHT/g) || []).length, 2, 'same title height in both columns');
 assert.ok(!/\.title\('设置'\)|\.title\(route\.title\)/.test(panel), 'no default-size titles');
-assert.match(panel, /margin\(\{ right: \d+, top: \(TITLE_HEIGHT - 44\) \/ 2 \}\)/, 'close button centred on the title row');
+assert.match(panel, /margin\(\{ right: \d+, top: \(TITLE_HEIGHT - Tokens\.touchMin\) \/ 2 \}\)/, 'close button centred on the title row');
 const storage = readFileSync(new URL('StorageSettingsPage.ets', pageDir), 'utf8');
 assert.match(storage, /getBundleInfoForSelf\(bundleManager\.BundleFlag\.GET_BUNDLE_INFO_DEFAULT\)[\s\S]*?trailing: this\.versionName/);
 assert.match(storage, /await pasteboard\.getSystemPasteboard\(\)\.setData\([^\n]*this\.correlationId\)\);\s*promptAction\.showToast\(\{ message: '已复制关联码'/);

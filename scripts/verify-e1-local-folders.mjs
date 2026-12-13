@@ -12,7 +12,7 @@ const model = read('../entry/src/main/ets/data/LocalFolderModel.ts');
 const preferences = read('../entry/src/main/ets/data/PreferencesModel.ts');
 
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.match(repository, /DocumentSelectMode\.FOLDER/);
 assert.match(repository, /persistPermission/);
 assert.match(repository, /activatePermission/);

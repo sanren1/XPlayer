@@ -3,7 +3,7 @@ import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { Tokens } from '../../theme/Tokens';
 import { Motion } from '../../theme/Motion';
-import { GlassSurface } from '../GlassSurface';
+import { TouchLightButton } from '../GlassSurface';
 import { PosterMatchStore } from '../../data/PosterMatchStore';
 import { TmdbClient, TmdbEndpoints, TmdbMatchOutcome } from '../../media/TmdbClient';
 import { findLocalBackdropName, findLocalPosterName, parseNfoIds } from '../../media/LocalArtworkResolver';
@@ -283,6 +283,7 @@ export class PosterSession {
 /** 2:3 poster card; falls back to the video thumbnail or the folder icon until (or unless) a poster arrives. */
 @Component
 export struct PosterTile {
+  @Require @Prop groupId: string;
   @Prop title: string = '';
   @Prop posterFile: string | undefined = undefined;
   @Prop thumbPath: string | undefined = undefined;
@@ -299,6 +300,9 @@ export struct PosterTile {
           Image(fileUri.getUriFromPath(this.posterFile)).sourceSize({ width: 500, height: 750 })
             .draggable(false).interpolation(ImageInterpolation.High)
             .width('100%').height('100%').objectFit(ImageFit.Cover)
+            // The shared image travels outside its parent Stack's clip during routing.
+            .borderRadius(Tokens.radiusM).clip(true)
+            .sharedTransition(`poster-${this.groupId}`, { duration: 360, curve: Curve.Friction })
         } else if (this.thumbPath !== undefined) {
           Image(fileUri.getUriFromPath(this.thumbPath)).sourceSize({ width: 640, height: 360 })
             .draggable(false).interpolation(ImageInterpolation.High)
@@ -337,6 +341,8 @@ export struct PosterTile {
       else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.tapping = false;
     })
     .onVisibleAreaChange([0.01], (visible: boolean): void => { if (visible) this.onVisible(); })
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
     .onClick(() => this.onTap())
   }
 }
@@ -348,17 +354,15 @@ export struct PosterFailureCapsule {
   onDismiss: () => void = () => {};
 
   build() {
-    GlassSurface({ radius: Tokens.radiusL, fitWidth: true }) {
+    TouchLightButton({
+      fixedHeight: Tokens.touchMin, horizontalPadding: Tokens.space3,
+      a11yLabel: `${this.message}，关闭提示`, onTap: (): void => this.onDismiss()
+    }) {
       Row({ space: Tokens.space2 }) {
         SymbolGlyph($r('sys.symbol.exclamationmark_circle')).fontSize(16).fontColor([Tokens.accent])
         Text(this.message).fontSize(Tokens.fontCaption).fontColor(Tokens.text)
         SymbolGlyph($r('sys.symbol.xmark')).fontSize(14).fontColor([Tokens.textSecondary])
       }
-      .padding({ left: Tokens.space3, right: Tokens.space3, top: Tokens.space2, bottom: Tokens.space2 })
-      .constraintSize({ minHeight: Tokens.touchMin })
-      .alignItems(VerticalAlign.Center)
-      .accessibilityText(`${this.message}，关闭提示`)
-      .onClick(() => this.onDismiss())
     }
   }
 }

@@ -70,11 +70,11 @@
     },
     {
       "name": "xp_press_glow",
-      "value": "#42CEE2FF"
+      "value": "#66FFFFFF"
     },
     {
       "name": "xp_press_glow_mid",
-      "value": "#16CEE2FF"
+      "value": "#24FFFFFF"
     },
     {
       "name": "xp_dialog_tint",

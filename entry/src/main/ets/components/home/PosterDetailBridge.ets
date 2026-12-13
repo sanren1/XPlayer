@@ -23,6 +23,7 @@ export interface DetailFileFacts {
 
 export interface PosterDetailPayload {
   readonly group: PosterGroup;
+  readonly posterFile?: string;
   match?: PosterMatch;
   readonly isNetwork: boolean;
   readonly language: string;
@@ -65,6 +66,7 @@ export interface SeasonPlaybackContext {
 
 export interface PosterDetailOpenOptions {
   readonly group: PosterGroup;
+  readonly posterFile?: string;
   readonly match?: PosterMatch;
   readonly settings: AppPreferences;
   readonly backdropMode: 'still' | 'poster';
@@ -179,6 +181,7 @@ export function buildPosterDetailPayload(opts: PosterDetailOpenOptions): PosterD
     imageBase: opts.settings.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE };
   return {
     group: opts.group,
+    posterFile: opts.posterFile,
     match: opts.match,
     isNetwork,
     language: opts.settings.posterLanguage ?? 'zh-CN',

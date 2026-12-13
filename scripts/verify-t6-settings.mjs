@@ -93,7 +93,7 @@ assert.match(player, /rememberValue !== undefined && typeof rememberValue !== 'b
 assert.match(player, /rememberValue === undefined \? true/);
 assert.doesNotMatch(`${moduleProfile}\n${packageProfile}`, /WRITE_IMAGEVIDEO/);
 assert.deepEqual(JSON.parse(moduleProfile).module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.match(packageProfile, /"dependencies": \{\s*"@mpv-ohos\/mpv-arkts": "1\.0\.0"/);
 // pages/Index.ets (P0 harness) was deleted in UI rebuild plan 1; its hash pin is retired.
 // SettingsPage carried a "设置已载入 / 使用默认设置 / 读取失败，使用默认设置" status

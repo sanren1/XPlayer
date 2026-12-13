@@ -87,6 +87,13 @@ assert.match(folder, /tmdbImageBaseUrl:\s*string/);
 assert.match(folder, /pathChanged\(\): void \{[\s\S]*?this\.posterNetworkFailed = false;/);
 assert.match(folder, /rootChanged\(\): void \{[\s\S]*?this\.posterNetworkFailed = false;/);
 const view = rd('components/home/PosterWallView.ets');
+const posterCard = view.slice(view.indexOf('PosterTile({'), view.indexOf('} else if (this.row.group?.folder'));
+assert.match(posterCard, /ResponseType\.LongPress, \{ preview: MenuPreviewMode\.NONE/, 'avoid duplicating the pressed poster and title');
+assert.match(posterCard, /ResponseType\.RightClick/);
+const sharedImage = /\.borderRadius\(Tokens\.radiusM\)\.clip\(true\)\s*\.sharedTransition\(`poster-\$\{[^}]+\}`, (\{[^}]+\})\)/;
+const sourceMotion = wall.match(sharedImage);
+assert.ok(sourceMotion, 'the moving image must retain its own clip outside the grid');
+assert.equal(rd('pages/PosterDetailPage.ets').match(sharedImage)?.[1], sourceMotion[1], 'match the rounded image and motion on return');
 assert.match(folder, /endpointsChanged\(\): void \{[\s\S]*?this\.posterRows\.clearPosters\(\);[\s\S]*?this\.posterRows\.retryVisible\(/);
 assert.match(view, /clearPosters\(\)[\s\S]*?this\.posters\.clear\(\)/);
 assert.match(home, /FolderContent\(\{[\s\S]*?tmdbApiBaseUrl:/);
@@ -103,7 +110,7 @@ assert.match(rd('media/PosterAggregateTask.ets'), /aggregatePosterWall\(job\.kin
 assert.match(view, /recognized: Array<PosterGroup>[\s\S]*?g\.kind === 'tv' \|\| g\.kind === 'movie'/);
 assert.match(view, /folders: Array<PosterGroup>[\s\S]*?g\.kind === 'unrecognized-folder'/);
 assert.match(view, /videos: Array<PosterGroup>[\s\S]*?g\.kind === 'unrecognized-video'/);
-assert.match(view, /Grid\(\)[\s\S]*?LazyForEach\(this\.data/);
+assert.match(view, /Grid\(this\.scroller\)[\s\S]*?LazyForEach\(this\.data/);
 assert.match(folder, /private requestGroupPoster\(g: PosterGroup\): void \{[\s\S]*?if \(g\.kind !== 'tv' && g\.kind !== 'movie'\) return;[\s\S]*?lookupParsed\(g\.matchKey, g\.parsed\)/);
 assert.match(folder, /private groupMenu\(g: PosterGroup\)[\s\S]*?重新匹配[\s\S]*?不显示海报[\s\S]*?if \(g\.deletableTarget !== undefined\)[\s\S]*?this\.fileActions\(g\.deletableTarget\.path, g\.deletableTarget\.name, g\.deletableTarget\.directory\)/);
 assert.match(folder, /private alive: boolean = true;/);
@@ -111,9 +118,9 @@ assert.match(folder, /aboutToDisappear\(\): void \{[\s\S]*?this\.alive = false;/
 assert.match(folder, /loadTmdbKey\(\)\.then\([\s\S]*?if \(!this\.alive\) return;/);
 
 // Task C3 & Unrecognized layout: poster wall opens PosterDetailPage for tv/movie and renders FolderTile/VideoTile for unrecognized items
-assert.match(folder, /onOpenDetail:\s*\(group:\s*PosterGroup,\s*match:\s*PosterMatch \| undefined\)\s*=>\s*void/);
+assert.match(folder, /onOpenDetail:\s*\(group:\s*PosterGroup,\s*match:\s*PosterMatch \| undefined, posterFile\?: string\)\s*=>\s*void/);
 assert.match(view, /if \(this\.row\.group\?\.kind === 'tv' \|\| this\.row\.group\?\.kind === 'movie'\) \{[\s\S]*?PosterTile\(\{/);
-assert.match(folder, /onDetail: \(g: PosterGroup\) => this\.onOpenDetail\(g,\s*this\.session\?\.matchOf\(g\.matchKey\)\)/);
+assert.match(folder, /onDetail: \(g: PosterGroup, file\?: string\) => this\.onOpenDetail\(g,\s*this\.session\?\.matchOf\(g\.matchKey\), file\)/);
 assert.equal((view.match(/PosterTile\(/g) ?? []).length, 1);
 assert.ok(view.includes("'其他文件'"), 'the grid must label the unrecognized items section');
 assert.match(view, /else if \(this\.row\.group\?\.folder !== undefined\) \{[\s\S]*?FolderTile\(\{[\s\S]*?this\.onFolder\(/);

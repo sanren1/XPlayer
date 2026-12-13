@@ -46,10 +46,19 @@ export struct PosterSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
         ListItem() {
-          Text('识别与评分会把解析出的剧名或公开编号发送给 TMDB、IMDb、Bangumi、AniList 和 Wikidata。')
-            .fontSize(Tokens.fontCaption)
-            .fontColor(Tokens.textSecondary)
-            .padding({ left: 16, right: 16, top: 10 })
+          Column({ space: 6 }) {
+            if (!this.tmdbKeySet) {
+              Text('尚未配置凭据：点上方「API Key」可查看免费申请步骤并一键复制申请网址。')
+                .fontSize(Tokens.fontCaption)
+                .fontColor(Tokens.accent)
+            }
+            Text('识别与评分会把解析出的剧名或公开编号发送给 TMDB、IMDb、Bangumi、AniList 和 Wikidata。')
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.textSecondary)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 16, right: 16, top: 10 })
         }
         settingsGroupHeader('维护')
         ListItemGroup() {

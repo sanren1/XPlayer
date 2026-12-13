@@ -1,3 +1,4 @@
+import type { MaterialLevelOption } from '../../data/PreferencesModel';
 import { Tokens } from '../../theme/Tokens';
 import { recordPosterMetric } from '../../media/PosterMetrics';
 import { FolderView } from '../../media/FolderBrowseModel';
@@ -277,11 +278,13 @@ export struct PosterWallView {
   data: PosterWallDataSource = new PosterWallDataSource();
   @Prop widthVp: number = 0;
   @Prop topPadding: number = 0;
+  onScrolled: (scrolled: boolean) => void = () => {};
+  private readonly scroller: Scroller = new Scroller();
   @Prop bottomPadding: number = 0;
   @Prop openingVideoKey: string = '';
   onVisible: (g: PosterGroup) => void = () => {};
   onHidden: (g: PosterGroup) => void = () => {};
-  onDetail: (g: PosterGroup) => void = () => {};
+  onDetail: (g: PosterGroup, posterFile?: string) => void = () => {};
   onFolder: (path: string) => void = () => {};
   onPlay: (path: string) => void = () => {};
   @BuilderParam menu: (g: PosterGroup) => void;
@@ -299,7 +302,7 @@ export struct PosterWallView {
   }
 
   build() {
-    Grid() {
+    Grid(this.scroller) {
       LazyForEach(this.data, (row: PosterWallRow) => {
         if (row.id === 'other-files' || row.id === 'empty-search') {
           GridItem() {
@@ -336,6 +339,7 @@ export struct PosterWallView {
     .cachedCount(2)
     .padding({ left: Tokens.space4, right: Tokens.space4, top: this.topPadding, bottom: this.bottomPadding })
     .width('100%').height('100%')
+    .onDidScroll(() => this.onScrolled(this.scroller.currentOffset().yOffset > 0))
     .scrollBar(BarState.Off)
   }
 }
@@ -345,9 +349,10 @@ struct PosterWallCard {
   @ObjectLink row: PosterWallRow;
   @Prop openingVideoKey: string = '';
   onVisible: (g: PosterGroup) => void = () => {};
-  onDetail: (g: PosterGroup) => void = () => {};
+  onDetail: (g: PosterGroup, posterFile?: string) => void = () => {};
   onFolder: (path: string) => void = () => {};
   onPlay: (path: string) => void = () => {};
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @BuilderParam menu: (g: PosterGroup) => void;
 
@@ -355,17 +360,19 @@ struct PosterWallCard {
     if (this.row.group?.kind === 'tv' || this.row.group?.kind === 'movie') {
       PosterTile({
         title: this.row.title ?? this.row.group.title, episode: this.row.watchBadge, folder: this.row.group.folder !== undefined && this.row.group.video === undefined,
-        posterFile: this.row.posterFile, thumbPath: this.row.info.thumbPath,
+        groupId: this.row.group.id, posterFile: this.row.posterFile, thumbPath: this.row.info.thumbPath,
         onVisible: () => { if (this.row.group !== undefined) this.onVisible(this.row.group); },
-        onTap: () => { if (this.row.group !== undefined) this.onDetail(this.row.group); }
+        onTap: () => { if (this.row.group !== undefined) this.onDetail(this.row.group, this.row.posterFile); }
       })
-        .bindContextMenu(this.menu(this.row.group), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+        .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+        .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
     } else if (this.row.group?.folder !== undefined) {
       FolderTile({
         name: this.row.group.folder.name, folderCount: this.row.group.folder.folderCount ?? -1, videoCount: this.row.group.folder.videoCount,
         onTap: () => { if (this.row.group?.folder !== undefined) this.onFolder(this.row.group.folder.path); }
       })
-        .bindContextMenu(this.menu(this.row.group), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+        .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+        .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
     } else if (this.row.group?.video !== undefined) {
       Column() {
         VideoTile({
@@ -376,7 +383,8 @@ struct PosterWallCard {
           onTap: () => { if (this.row.group?.video !== undefined) this.onPlay(this.row.group.video.relativePath); }
         })
       }
-      .bindContextMenu(this.menu(this.row.group), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+      .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+      .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
     }
   }
 }

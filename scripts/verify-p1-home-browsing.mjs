@@ -33,7 +33,7 @@ assert.match(folder, /private readonly bodyScroller:\s*Scroller\s*=\s*new Scroll
 assert.match(folder, /scrollOffsets:\s*Map<string,\s*number>/);
 assert.match(folder, /bodyScroller\.scrollTo\(/);
 assert.match(folder, /posterGroupRecentScore[\s\S]*?lastPlayedAtMs/);
-assert.match(folder, /if \(!this\.isNetwork\)[\s\S]*?accessibilityText\('排序'\)/);
+assert.match(folder, /if \(!this\.isNetwork\)[\s\S]*?this\.headerButton\(\$r\('sys\.symbol\.sort'\),\s*'排序'/);
 assert.match(folder, /海报墙（去设置开启）/);
 assert.match(folder, /selectionMode:\s*boolean\s*=\s*false/);
 assert.match(folder, /selectedPaths:\s*Array<string>/);

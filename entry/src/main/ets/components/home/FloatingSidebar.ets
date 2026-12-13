@@ -1,3 +1,4 @@
+import type { MaterialLevelOption } from '../../data/PreferencesModel';
 import { Tokens } from '../../theme/Tokens';
 import { BtHomeSection } from '../../data/HomePageModel';
 import { GlassSurface, immersiveMenuMaterial } from '../GlassSurface';
@@ -25,6 +26,7 @@ export struct FloatingSidebar {
   @Prop btSection: BtHomeSection | undefined = undefined;
   @StorageProp('btActiveDownloads') private activeDownloads: number = 0;
   onBtSection: (section: BtHomeSection) => void = () => {};
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @State private showAllContinue: boolean = false;
   onRemoveContinue: (id: string) => void = () => {};
@@ -145,7 +147,8 @@ export struct FloatingSidebar {
                   onTap: () => this.onOpenContinue(item.id)
                 })
               }
-              .bindContextMenu(this.removeHistory(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+              .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+              .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
             }, (item: SidebarEntry) =>
               `${item.id}|${item.title}|${item.detail ?? ''}|${item.badge ?? ''}|${item.thumbPath ?? ''}|${Math.round((item.progress ?? 0) * 100)}`)
             if (this.showAllContinue || this.continueItems.length <= 3) {
@@ -179,7 +182,8 @@ export struct FloatingSidebar {
               })
             }
             .swipeAction({ end: { builder: () => { this.folderSwipeActions(item.id); } } })
-            .bindContextMenu(this.removeMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+            .bindContextMenuByResponseType(this.removeMenu(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+            .bindContextMenuByResponseType(this.removeMenu(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
           }, (item: SidebarEntry) => `${item.id}|${item.title}|${item.needsReauth}`)
           ListItem() {
             ListRow({
@@ -207,7 +211,8 @@ export struct FloatingSidebar {
               })
             }
             .swipeAction({ end: { builder: () => { this.serverSwipeActions(item.id); } } })
-            .bindContextMenu(this.serverMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+            .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+            .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
           }, (item: SidebarEntry) => `${item.id}|${item.title}|${item.detail ?? ''}`)
           ListItem() {
             ListRow({

@@ -149,7 +149,7 @@ console.log('verify-home-ui OK');
     assert.ok(narrow.includes(t), `NarrowHome must contain ${t}`);
   const page = rd('pages/HomePage.ets');
   assert.ok(page.includes('NarrowHome('), 'HomePage must render NarrowHome');
-  assert.equal((narrow.match(/immersiveMenuMaterial\(this\.materialEnabled\)/g) ?? []).length, 4, 'all narrow menus follow the shared material preference');
+  assert.equal((narrow.match(/immersiveMenuMaterial\(this\.materialEnabled, this\.materialLevel\)/g) ?? []).length, 7, 'all narrow menus follow the shared material preference');
   assert.match(page, /await this\.loadHistory\(\);\s*if \(token !== this\.token\) return;\s*this\.narrowTab = tabForLocation\(start, this\.continueList\(\)\.length > 0\); this\.started = true;/, 'wait for history before selecting the initial tab');
   assert.match(page, /else if \(this\.started\) \{ this\.narrow\(\) \}/, 'the narrow tab does not render an intermediate selection');
   assert.match(page, /private async refreshCurrentLocation\(\)[\s\S]*?await this\.open\(loc, true\)[\s\S]*?finally \{\s*this\.refreshing = false/);
@@ -174,7 +174,7 @@ console.log('verify-home-ui OK');
   assert.match(folder, /closeLayer[\s\S]*?this\.copyTargetOpen[\s\S]*?this\.searchExpanded[\s\S]*?this\.closeSearch\(\)/, 'copy target closes before search');
   const panel = rd('components/settings/SettingsPanel.ets');
   assert.ok(panel.includes('embedded: boolean = false'), 'SettingsPanel.embedded defaults to false');
-  assert.ok(panel.includes("this.panelTitle.bind(this, '设置')") && /if \(!this\.embedded\) \{\s*Button/.test(panel) &&
+  assert.ok(panel.includes("this.panelTitle.bind(this, '设置')") && /if \(!this\.embedded\) \{\s*DialogCloseButton/.test(panel) &&
     /if \(!this\.embedded\) \{\s*Column\(\).*Tokens\.scrim/.test(panel), 'embedded skips the scrim and the close button');
   assert.ok(/private update\(patch[\s\S]*?pruneMemory/.test(page), 'every settings write prunes removed roots from tab memory');
   assert.ok(rd('components/home/NarrowHome.ets').includes('返回列表'), 'narrow browsing has a back-to-list control');
@@ -211,19 +211,30 @@ console.log('verify-home-ui OK');
   const tools = fc.match(/private toolsCapsule\(\) \{([\s\S]*?)\n  }/)[1];
   const search = fc.match(/private searchCapsule\(\) \{([\s\S]*?)\n  }/)[1];
   assert.ok(search.includes('sys.symbol.magnifyingglass') && search.includes('Color.Transparent')
-    && tools.includes('this.isCompactTools()') && tools.includes("a11yLabel: '搜索视频'")
-    && (tools.includes("accessibilityText('刷新')") || tools.includes("a11yLabel: '刷新'"))
-    && tools.includes("accessibilityText('排序')")
-    && tools.includes("accessibilityText('切换布局')"), 'search capsule + unified refresh/sort/layout actions capsule');
+    && tools.includes('this.isCompactTools()') && tools.includes("'搜索视频'")
+    && tools.includes("a11yLabel: '刷新'") && tools.includes('.rotate({ angle: this.refreshSpin })')
+    && tools.includes("'排序'") && tools.includes("'切换布局'"), 'search and independent refresh/sort/layout buttons');
+  assert.equal((tools.match(/this\.headerButton\(/g) ?? []).length, 4);
+  assert.match(tools, /TouchLightButton\(\{\s*fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '刷新'/);
+  assert.match(tools, /if \(!this\.isNetwork\)[\s\S]*?\.bindMenu\(this\.sortMenuShown/);
+  for (const name of ['FolderContent', 'PosterWallView', 'FloatingSidebar', 'NarrowHome']) {
+    const source = rd('home/' + name + '.ets');
+    assert.doesNotMatch(source, /MenuPreviewMode\.IMAGE/, name + ' should not duplicate pressed rows');
+    const presses = source.match(/ResponseType\.LongPress, \{ preview: MenuPreviewMode\.NONE/g) ?? [];
+    assert.ok(presses.length > 0);
+    assert.equal(presses.length, (source.match(/ResponseType\.RightClick/g) ?? []).length);
+  }
   assert.ok(/const HEADER_VP: number = Tokens\.space2 \+ TITLE_VP \+ LINE_VP/.test(fc) && /TITLE_VP: number = 20/.test(fc) && /LINE_VP: number = 24/.test(fc), 'capsule is 52vp');
-  assert.equal((fc.match(/translucent: true/g) ?? []).length, 6, 'back, sidebar, title, search, expanded search, and actions capsules use translucent glass');
+  assert.equal((fc.match(/translucent: true/g) ?? []).length, 3, 'title, search and expanded search capsules use translucent glass');
   const gs = rd('GlassSurface.ets');
-  assert.ok(gs.includes('translucent') && gs.includes('BlurStyle.COMPONENT_THICK') && gs.includes('xp_glass_edge') && gs.includes('xp_glass_tint') && gs.includes('systemMaterial'), 'translucent glass: thick native blur, tint, hairline edge');
-  assert.equal((fc.match(/GlassSurface\(/g) ?? []).length, 8, 'six header surfaces, offline retry, and multi-select batchBar');
-  const back = fc.match(/private backButton\(\) \{([\s\S]*?)\n  \}/)[1];
-  assert.ok(back.includes('sys.symbol.chevron_left') && back.includes("accessibilityText('返回')") && back.includes('this.onBack()'), 'back button is its own builder');
+  assert.ok(gs.includes('translucent') && gs.includes('uiMaterial.ImmersiveStyle.THICK') && gs.includes('canUseMaterial') && gs.includes('app.color.xp_surface') && gs.includes('xp_glass_edge') && gs.includes('systemMaterial'), 'translucent glass: native material with solid fallback and edge');
+  assert.equal((fc.match(/GlassSurface\(/g) ?? []).length, 5, 'three header surfaces, offline retry, and multi-select batchBar');
+  const navigation = fc.match(/private headerButton\(.*\) \{([\s\S]*?)\n  \}/)[1];
+  assert.match(navigation, /TouchLightButton\(\{ fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: label, onTap: action/);
+  assert.doesNotMatch(navigation, /systemMaterial|GlassSurface/);
   const bar = fc.match(/private topBar\(\) \{([\s\S]*?)\n  \}/)[1];
-  assert.ok(/if \(this\.showBack\) \{[\s\S]*?GlassSurface\(\{ radius: HEADER_VP \/ 2[\s\S]*?this\.backButton\(\)[\s\S]*?\.width\(HEADER_VP\)\.height\(HEADER_VP\)/.test(bar), 'topBar: showBack draws a HEADER_VP round glass button');
+  assert.match(bar, /if \(this\.showBack\) \{\s*Row\(\) \{\s*this\.headerButton\(.*chevron_left.*'返回'.*this\.onBack\(\)/);
+  assert.match(bar, /if \(this\.showSidebarButton\) \{\s*Row\(\) \{\s*this\.headerButton\(.*'显示侧栏'.*this\.onShowSidebar\(\)/);
   const bld = fc.slice(fc.indexOf('  build() {'));
   assert.ok(/status === 'loading' \|\| this\.view\.exists/.test(bld) && bld.includes('this.skeleton()') && !bld.includes('LoadingProgress'), 'loading keeps the header and shows placeholder cards');
   assert.ok(/private skeleton\(\)[\s\S]*?GridRow\([\s\S]*?aspectRatio\(16 \/ 9\)[\s\S]*?\.animation\(\{ duration: Motion\.fadeNormal/.test(fc), 'placeholder cards breathe at the fadeNormal pace');
@@ -296,8 +307,8 @@ assert.ok(sidebar.includes('${item.id}|${item.title}|${item.needsReauth}'), 'Flo
   const fc = readFileSync(new URL(dir + 'FolderContent.ets', import.meta.url), 'utf8');
   const poster = readFileSync(new URL(dir + 'PosterWallView.ets', import.meta.url), 'utf8');
   assert.ok(fc.includes('.bindMenu(this.videoMenu(v.relativePath, v.name)') &&
-    (fc.match(/bindContextMenu\(this\.videoMenu/g) ?? []).length === 2, 'grid and list expose the video menu');
-  assert.match(poster, /VideoTile\([\s\S]*?bindContextMenu\(this\.menu\(this\.row\.group\)/);
+    (fc.match(/bindContextMenuByResponseType\(this\.videoMenu/g) ?? []).length === 4, 'grid and list expose the video menu');
+  assert.match(poster, /VideoTile\([\s\S]*?bindContextMenuByResponseType\(this\.menu\(this\.row\.group\)/);
   assert.match(fc, /menu: this\.posterMenu/);
   assert.match(fc, /private posterMenu[\s\S]*?this\.videoMenu\(g\.video\.relativePath, g\.video\.name\)/);
   assert.ok(!/[↑↓✓]/.test(fc), 'menu state uses icons');
@@ -336,7 +347,7 @@ for (const f of ['FloatingSidebar.ets', 'NarrowHome.ets']) {
   assert.ok(cards.indexOf('GridRow(') < cards.indexOf('添加文件夹') && cards.includes('添加服务器'), 'add row sits below the cards');
   assert.ok(!narrow.includes("Button('+')"), 'the title row has no + button');
   const panel = readFileSync(new URL(dir + 'settings/SettingsPanel.ets', import.meta.url), 'utf8');
-  assert.ok(panel.includes("this.panelTitle.bind(this, '设置')") && panel.includes('flat: true') && panel.includes('.shadow(this.embedded ? undefined') && /radius: this\.embedded \? 0/.test(panel), 'embedded settings is a full page: 28 title, no radius, no shadow');
+  assert.ok(panel.includes("this.panelTitle.bind(this, '设置')") && !readFileSync(new URL(dir + 'GlassSurface.ets', import.meta.url), 'utf8').includes('.shadow(') && panel.includes('.shadow(this.embedded ? undefined') && /radius: this\.embedded \? 0/.test(panel), 'embedded settings is a full page: 28 title, no radius, no shadow');
   assert.ok(panel.includes("this.embedded ? '100%' : '82%'"), 'wide settings floating panel keeps its 82% size');
   console.log('verify-home-ui narrow cards OK');
 }

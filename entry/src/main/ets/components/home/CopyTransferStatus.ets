@@ -39,7 +39,7 @@ export struct CopyTransferCapsule {
     if (this.transfer.active) {
       Column() {
         Column() {
-          GlassSurface({ radius: Tokens.radiusL, darkGlass: this.darkGlass, opaqueFallback: true }) {
+          GlassSurface({ radius: Tokens.radiusL, darkGlass: this.darkGlass }) {
             CopyTransferStatus({ darkGlass: this.darkGlass })
           }
         }.width('90%').constraintSize({ maxWidth: 340 })

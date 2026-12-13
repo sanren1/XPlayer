@@ -1,7 +1,7 @@
 import pasteboard from '@ohos.pasteboard';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
-import { GlassSurface } from '../GlassSurface';
+import { DialogCloseButton, GlassSurface } from '../GlassSurface';
 import { GroupCard, RowDivider } from '../GroupCard';
 import { baseName, folderOf } from '../../data/HomePageModel';
 import { MediaFacts, formatDuration, formatSize, resolveColorTag } from '../../data/MediaInfoModel';
@@ -55,7 +55,10 @@ export struct FileInfoDialog {
       Column() {
         GlassSurface({ radius: Tokens.radiusXL, dialogPanel: true }) {
           Column({ space: Tokens.space3 }) {
-            Text('文件信息').fontSize(Tokens.fontHeadline).fontColor(Tokens.text).fontWeight(FontWeight.Bold).flexShrink(0)
+            Row() {
+              Text('文件信息').fontSize(Tokens.fontHeadline).fontColor(Tokens.text).fontWeight(FontWeight.Bold).layoutWeight(1)
+              DialogCloseButton({ a11yLabel: '关闭文件信息', onClose: (): void => this.onClose() })
+            }.width('100%').flexShrink(0)
             Scroll() {
               GroupCard() {
                 this.infoRow('文件名', baseName(this.path))
@@ -78,8 +81,6 @@ export struct FileInfoDialog {
             Row({ space: Tokens.space2 }) {
               Button('复制路径').height(Tokens.touchMin).backgroundColor(Tokens.card).fontColor(Tokens.text)
                 .onClick(() => { void this.copyPath(); })
-              Button('关闭').height(Tokens.touchMin).backgroundColor(Tokens.accentFill).fontColor(Color.White)
-                .onClick(() => this.onClose())
             }.width('100%').justifyContent(FlexAlign.End).flexShrink(0)
           }
           .alignItems(HorizontalAlign.Start)

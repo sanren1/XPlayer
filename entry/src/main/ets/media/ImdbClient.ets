@@ -14,7 +14,7 @@ import {
 } from './ImdbModel';
 
 const IMDB_TIMEOUT_MS: number = 7000;
-const IMDB_USER_AGENT: string = 'XPlayer/1.0.0 (HarmonyOS)';
+const IMDB_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
 const IMDB_ID_RE: RegExp = /^tt\d{5,12}$/;
 
 let imdbCircuitOpen: boolean = false;

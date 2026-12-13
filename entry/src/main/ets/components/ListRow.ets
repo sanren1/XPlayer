@@ -3,6 +3,8 @@ import { FormatBadge } from './FormatBadge';
 import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
 
+const ROW_INSETS: Padding = { left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 };
+
 @Component
 export struct ListRow {
   @Prop symbol?: Resource;
@@ -16,9 +18,31 @@ export struct ListRow {
   @Prop selected: boolean = false;
   @Prop selecting: boolean = false;
   @Prop checked: boolean = false;
+  @Prop inset: boolean = true;
+  @BuilderParam label: () => void = this.defaultLabel;
   @State private tapping: boolean = false;
   @State private hovered: boolean = false;
   onTap: () => void = () => {};
+
+  @Builder
+  private defaultLabel() {
+    Text(this.title)
+      .fontSize(Tokens.fontTitle)
+      .fontColor(this.selected ? Tokens.accent : Tokens.text)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+    if (this.detail !== undefined || this.badge !== '') {
+      Row({ space: Tokens.space2 }) {
+        if (this.badge !== '') FormatBadge({ tag: this.badge, onLight: true })
+        Text(this.detail ?? '')
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }.width('100%')
+    }
+  }
 
   build() {
     Row({ space: Tokens.space3 }) {
@@ -35,22 +59,7 @@ export struct ListRow {
           .fontColor([this.selected ? Tokens.accent : Tokens.textSecondary])
       }
       Column({ space: 2 }) {
-        Text(this.title)
-          .fontSize(Tokens.fontTitle)
-          .fontColor(this.selected ? Tokens.accent : Tokens.text)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.detail !== undefined || this.badge !== '') {
-          Row({ space: Tokens.space2 }) {
-          if (this.badge !== '') FormatBadge({ tag: this.badge, onLight: true })
-          Text(this.detail ?? '')
-            .fontSize(Tokens.fontCaption)
-            .fontColor(Tokens.textSecondary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-          }.width('100%')
-        }
+        this.label()
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -71,9 +80,10 @@ export struct ListRow {
     }
     .width('100%')
     .constraintSize({ minHeight: Tokens.touchMin })
-    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .padding(this.inset ? ROW_INSETS : 0)
     .borderRadius(Tokens.radiusM)
     .backgroundColor(this.selected ? Tokens.accentSoft : (this.hovered ? Tokens.separator : Color.Transparent))
+    .animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
     .scale({ x: this.tapping ? 0.97 : 1, y: this.tapping ? 0.97 : 1 })
     .animation({ curve: Motion.springQuick })
     .onHover((isHover: boolean): void => { this.hovered = isHover; })
@@ -81,6 +91,7 @@ export struct ListRow {
       if (e.type === TouchType.Down) this.tapping = true;
       else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.tapping = false;
     })
+    .focusable(true)
     .onClick(() => this.onTap())
   }
 }

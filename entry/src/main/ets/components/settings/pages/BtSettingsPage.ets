@@ -1,3 +1,4 @@
+import type { MaterialLevelOption } from '../../../data/PreferencesModel';
 import { common } from '@kit.AbilityKit';
 import { displayNameFromUri, LocalFolderRepository } from '../../../media/LocalFolderRepository';
 import {
@@ -33,7 +34,7 @@ struct ControlledSelectRow {
   @Prop selectedIndex: number = 0;
   onSelect: (index: number) => void = () => {};
   @State private menuOpen: boolean = false;
-  @State private active: boolean = false;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
 
   @Builder private menu() {
@@ -46,28 +47,27 @@ struct ControlledSelectRow {
   }
 
   build() {
-    Row({ space: 8 }) {
-      Text(this.title).fontSize(Tokens.fontBody).fontColor(Tokens.text).layoutWeight(1)
-      Row({ space: 6 }) {
-        Text(this.options[this.selectedIndex] ?? '')
-          .fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(14).fontColor([Tokens.textSecondary])
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 8 }) {
+        Text(this.title).fontSize(Tokens.fontBody).fontColor(Tokens.text).layoutWeight(1)
+        Row({ space: 6 }) {
+          Text(this.options[this.selectedIndex] ?? '')
+            .fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(14).fontColor([Tokens.textSecondary])
+        }
+        .alignItems(VerticalAlign.Center).constraintSize({ maxWidth: '50%' })
+        .bindMenu(this.menuOpen, this.menu, {
+          placement: Placement.BottomRight,
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
+          onDisappear: (): void => { this.menuOpen = false; }
+        })
       }
-      .alignItems(VerticalAlign.Center).constraintSize({ maxWidth: '50%' })
-      .bindMenu(this.menuOpen, this.menu, {
-        placement: Placement.BottomRight,
-        systemMaterial: immersiveMenuMaterial(this.materialEnabled),
-        onDisappear: (): void => { this.menuOpen = false; }
-      })
+      .width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }
-    .width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-    .backgroundColor(this.active ? Tokens.separator : Color.Transparent)
-    .opacity(this.isEnabled ? 1 : 0.45).enabled(this.isEnabled)
-    .onHover((isHover: boolean): void => { this.active = isHover; })
-    .onTouch((e: TouchEvent): void => {
-      if (e.type === TouchType.Down) this.active = true;
-      else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.active = false;
-    })
+    .width('100%').height('auto').padding(0)
+    .backgroundColor(Color.Transparent)
+    .accessibilityText(this.title + ' ' + (this.options[this.selectedIndex] ?? ''))
+    .enabled(this.isEnabled)
     .onClick((): void => { this.menuOpen = true; })
   }
 }

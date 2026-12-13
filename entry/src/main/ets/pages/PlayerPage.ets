@@ -103,6 +103,7 @@ import { AppPreferences, Anime4kPreset, DecodeMode, DEFAULT_PREFERENCES, Interpo
 import { beginDiagnosticSession, currentDiagnosticCorrelationId, recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import { PlayerOverlay } from '../components/player/PlayerOverlay';
 import { PlayerErrorCard } from '../components/player/PlayerErrorCard';
+import { vibrator } from '@kit.SensorServiceKit';
 import { PlayerGestureLayer } from '../components/player/PlayerGestureLayer';
 import { publishMaterialPreferences } from '../components/GlassSurface';
 import { PlayerKeyAction, resolvePlayerKeyAction } from '../player/PlayerKeymapModel';
@@ -291,6 +292,7 @@ struct PlayerPage {
   private completedGeneration: number | undefined = undefined;
   private introHandled: number | undefined = undefined;
   private speedBeforeLongPress: number | undefined = undefined;
+  private hapticUnavailable: boolean = false;
   private osdClearTimer: number | undefined = undefined;
   private noticeClearTimer: number | undefined = undefined;
   private lastLiveSeekAtMs: number = 0;
@@ -1482,6 +1484,16 @@ struct PlayerPage {
     }
   }
 
+  private async gestureFeedback(): Promise<void> {
+    if (this.hapticUnavailable || !canIUse('SystemCapability.Sensors.MiscDevice')) return;
+    try {
+      await vibrator.startVibration({ type: 'time', duration: 10 }, { usage: 'touch' });
+    } catch (_) {
+      this.hapticUnavailable = true;
+      recordDiagnostic({ level: 'warn', category: 'page', eventCode: 'HAPTIC_UNAVAILABLE' });
+    }
+  }
+
   private handleDoubleTap(zone: TapZone): void {
     if (this.menuState.root !== 'none') {
       this.menuState = CLOSED_MENU;
@@ -1529,6 +1541,7 @@ struct PlayerPage {
 
   private handleLongPressStart(): void {
     if (this.speedBeforeLongPress !== undefined || this.presentation.phase !== 'playing') return;
+    void this.gestureFeedback();
     this.speedBeforeLongPress = this.presentation.playbackRate;
     const preferred: number = this.prefs.longPressSpeed ?? 2;
     const speed: number = this.speedBeforeLongPress >= preferred
@@ -1978,7 +1991,11 @@ struct PlayerPage {
         leftInsetVp: this.playerLeftInsetVp,
         rightInsetVp: this.playerRightInsetVp,
         onZoom: (scale: number, cx: number, cy: number) => this.setZoom(scale, cx, cy),
-        onZoomEnd: () => this.settleZoom(snapZoomScale(this.zoomScale)),
+        onZoomEnd: () => {
+          const target: number = snapZoomScale(this.zoomScale);
+          if (target !== this.zoomScale) void this.gestureFeedback();
+          this.settleZoom(target);
+        },
         onPan: (x: number, y: number) => this.panVideo(x, y),
         onSingleTap: () => this.handleCanvasTap(),
         onDoubleTap: (zone: TapZone) => this.handleDoubleTap(zone),
@@ -2179,6 +2196,7 @@ struct PlayerPage {
         onCycleAspectMode: () => this.cycleAspectMode(),
         onToggleLock: () => {
           this.menuState = CLOSED_MENU;
+          void this.gestureFeedback();
           this.presenter.setLocked(!this.presentation.locked);
           this.refreshAutoHide(true);
         },

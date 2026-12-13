@@ -11,7 +11,7 @@ import {
 } from './WikidataModel';
 
 const WIKIDATA_TIMEOUT_MS: number = 7000;
-const WIKIDATA_USER_AGENT: string = 'XPlayer/1.0.0 (HarmonyOS)';
+const WIKIDATA_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
 
 function report(status: number, errorCategory?: TmdbErrorCategory): void {
   if (errorCategory === undefined) {

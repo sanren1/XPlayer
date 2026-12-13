@@ -50,10 +50,16 @@ export struct PlayerGestureLayer {
   private lastSeekTargetMs: number = 0;
   private lastBrightnessPct: number = -1;
   private lastVolumePct: number = -1;
-  private startZoom: number = 1;
+  private startZoom: number | undefined = undefined;
   private panStartX: number = 0;
   private panStartY: number = 0;
   private downInEdge: boolean = false;
+
+  private finishPinch(): void {
+    if (this.startZoom === undefined) return;
+    this.startZoom = undefined;
+    this.onZoomEnd();
+  }
 
   private canRunGestures(): boolean {
     return !this.locked && this.gesturesEnabled;
@@ -99,13 +105,12 @@ export struct PlayerGestureLayer {
         .gesture(
           GestureGroup(GestureMode.Exclusive,
             PinchGesture({ fingers: 2, distance: 4 })
-              .onActionStart((): void => { this.startZoom = this.zoomScale; })
+              .onActionStart((): void => { if (this.canRunGestures()) this.startZoom = this.zoomScale; })
               .onActionUpdate((event: GestureEvent): void => {
-                if (this.canRunGestures()) this.onZoom(clampZoomScale(this.startZoom * event.scale), event.pinchCenterX, event.pinchCenterY);
+                if (this.startZoom !== undefined && this.canRunGestures()) this.onZoom(clampZoomScale(this.startZoom * event.scale), event.pinchCenterX, event.pinchCenterY);
               })
-              .onActionEnd((): void => {
-                if (this.canRunGestures()) this.onZoomEnd();
-              }),
+              .onActionEnd((): void => this.finishPinch())
+              .onActionCancel((): void => this.finishPinch()),
             TapGesture({ count: 2 }).onAction((event: GestureEvent): void => {
               if (!this.canRunGestures() || this.downInEdge) return;
               const x: number = event.fingerList.length > 0 ? event.fingerList[0].localX : this.areaWidth / 2;

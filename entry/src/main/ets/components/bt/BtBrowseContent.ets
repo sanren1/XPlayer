@@ -446,7 +446,7 @@ export struct BtBrowseContent {
   }
 
   @Builder private filterPopup() {
-    GlassSurface({ radius: Tokens.radiusL, translucent: true, interactive: true, opaqueFallback: true }) {
+    GlassSurface({ radius: Tokens.radiusL, translucent: true, interactive: true }) {
       Scroll() {
         Column({ space: Tokens.space2 }) {
           this.filterLabel('数据源')

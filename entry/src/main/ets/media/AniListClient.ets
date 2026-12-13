@@ -5,7 +5,7 @@ import { TmdbErrorCategory, classifyTmdbFailure } from './TmdbModel';
 import { ANILIST_GRAPHQL_URL, AniListMatchResult, buildAniListSearchBody, pickAniListMatch } from './AniListModel';
 
 const ANILIST_TIMEOUT_MS: number = 7000;
-const ANILIST_USER_AGENT: string = 'XPlayer/1.0.0 (HarmonyOS)';
+const ANILIST_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
 
 function report(status: number, errorCategory?: TmdbErrorCategory): void {
   if (errorCategory === undefined) {

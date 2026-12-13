@@ -30,7 +30,7 @@ assert.deepEqual(moduleProfile.module.deviceTypes, ['tablet']);
 assert.equal(packageProfile.dependencies['@mpv-ohos/mpv-arkts'], '1.0.0');
 assert.equal(packageProfile.version, '1.0.0');
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.doesNotMatch(JSON.stringify(moduleProfile), /WRITE_IMAGEVIDEO/);
 assert.match(source, /fileIo\.openSync\(uri, fileIo\.OpenMode\.READ_ONLY\)/);
 assert.match(source, /fileIo\.statSync\(file\.fd\)\.size/);

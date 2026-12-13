@@ -116,5 +116,5 @@ for (const r of new Set(reasons)) assert.ok(model.includes(`'${r}'`), `reason ${
 
 // no new permission
 const mod = readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8');
-assert.deepEqual([...mod.matchAll(/"ohos\.permission\.[A-Z_]+"/g)].map((m) => m[0]).sort(), ['"ohos.permission.FILE_ACCESS_PERSIST"', '"ohos.permission.GET_NETWORK_INFO"', '"ohos.permission.INTERNET"', '"ohos.permission.KEEP_BACKGROUND_RUNNING"']);
+assert.deepEqual([...mod.matchAll(/"ohos\.permission\.[A-Z_]+"/g)].map((m) => m[0]).sort(), ['"ohos.permission.FILE_ACCESS_PERSIST"', '"ohos.permission.GET_NETWORK_INFO"', '"ohos.permission.INTERNET"', '"ohos.permission.KEEP_BACKGROUND_RUNNING"', '"ohos.permission.VIBRATE"']);
 console.log('ws-discovery ok');

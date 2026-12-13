@@ -82,7 +82,7 @@ assert.match(p4a, /XComponentType\.SURFACE|consumeInPageBack/);
 assert.match(p4b, /XComponentType\.SURFACE|consumeInPageBack/);
 assert.match(p6a, /preview:\/\/fake/);
 assert.deepEqual(JSON.parse(module).module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.doesNotMatch(mpv, /@ohos\.native|libmpv_wrapper|old native/i);
 // The P0 Index hash pin in verify-p2-scope.mjs was retired with pages/Index.ets (UI rebuild plan 1).
 for (const script of [read('scripts/verify-p3-controls.mjs'), read('scripts/verify-p4-tracks-subtitles.mjs')]) {

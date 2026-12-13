@@ -1,3 +1,4 @@
+import type { MaterialLevelOption } from '../../data/PreferencesModel';
 import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
 import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
@@ -13,7 +14,7 @@ import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { EdgeFades } from '../EdgeFades';
 import { EmptyState } from '../EmptyState';
-import { GlassSurface, immersiveMenuMaterial } from '../GlassSurface';
+import { GlassSurface, immersiveMenuMaterial, TouchLightButton } from '../GlassSurface';
 import { GroupCard, RowDivider } from '../GroupCard';
 import { ListRow } from '../ListRow';
 import { SheetDialog } from '../SheetDialog';
@@ -90,6 +91,7 @@ struct BtDownloadConfirmDialog {
 export struct BtDownloadContent {
   @StorageProp('homeTopInsetVp') private topInset: number = 0;
   @StorageProp('homeBottomInsetVp') private bottomInset: number = 0;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @Prop showBack: boolean = false;
   @Prop showSidebarButton: boolean = false;
@@ -578,141 +580,144 @@ export struct BtDownloadContent {
   @Builder private header() {
     Row({ space: Tokens.space3 }) {
       if (this.showBack || this.showSidebarButton) {
-        Row() {
-          GlassSurface({ radius: HEADER_VP / 2, interactive: true, translucent: true, fillHeight: true }) {
-            Row() {
-              SymbolGlyph(this.showBack ? $r('sys.symbol.arrowshape_left_fill') : $r('sys.symbol.list_bullet_square_fill'))
-                .fontSize(20).fontColor([Tokens.text])
-            }
-            .width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-            .accessibilityText(this.showBack ? '返回 BT 搜索' : '显示侧栏')
-            .onClick((): void => { if (this.showBack) this.onBack(); else this.onShowSidebar(); })
-          }
+        TouchLightButton({
+          fixedWidth: HEADER_VP, fixedHeight: HEADER_VP,
+          a11yLabel: this.showBack ? '返回 BT 搜索' : '显示侧栏',
+          onTap: (): void => { if (this.showBack) this.onBack(); else this.onShowSidebar(); }
+        }) {
+          SymbolGlyph(this.showBack ? $r('sys.symbol.arrowshape_left_fill') : $r('sys.symbol.list_bullet_square_fill'))
+            .fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
         }
-        .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
-          .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
-            .combine(TransitionEffect.scale({ x: 0.85, y: 0.85 }).animation({ curve: Motion.springPanel })))
       }
-      GlassSurface({ radius: HEADER_VP / 2, interactive: true, translucent: true, fitWidth: true }) {
+      GlassSurface({ radius: HEADER_VP / 2, translucent: true, fitWidth: true }) {
         Row() {
           Text('下载管理').fontSize(Tokens.fontTitle).fontColor(Tokens.text).fontWeight(FontWeight.Medium)
         }.height(HEADER_VP).padding({ left: Tokens.space4, right: Tokens.space4 })
       }
       Blank()
       if (this.completedRows().length > 0) {
-        GlassSurface({ radius: HEADER_VP / 2, interactive: true, translucent: true, fitWidth: true }) {
-          Button('清除已完成记录', { type: ButtonType.Capsule })
-            .fontSize(Tokens.fontCaption).fontColor(Tokens.accent).height(HEADER_VP)
-            .backgroundColor(Color.Transparent).enabled(this.pendingTarget === undefined && !this.deletingTask && !this.query)
-            .onClick((): void => this.confirmClearCompleted())
+        TouchLightButton({
+          fixedHeight: HEADER_VP, horizontalPadding: Tokens.space4, a11yLabel: '清除已完成记录', lightGroup: 'bt-download-bar',
+          isEnabled: this.pendingTarget === undefined && !this.deletingTask && !this.query,
+          onTap: (): void => this.confirmClearCompleted()
+        }) {
+          Text('清除已完成记录').fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
         }
       }
-      Row() {
-        GlassSurface({ radius: HEADER_VP / 2, interactive: true, translucent: true, fillHeight: true }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.plus_square_fill')).fontSize(22).fontColor([Tokens.text])
-          }
-          .width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-          .accessibilityText('添加 BT 链接或种子')
-          .onClick((): void => this.openAddLink())
-        }
+      TouchLightButton({
+        fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '添加 BT 链接或种子', lightGroup: 'bt-download-bar',
+        onTap: (): void => this.openAddLink()
+      }) {
+        SymbolGlyph($r('sys.symbol.plus')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
       }
-      .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
     }
     .width('100%').padding({ left: Tokens.space3, right: Tokens.space3, top: this.topInset + Tokens.space3 })
     .onAreaChange((_old: Area, area: Area): void => { this.barHeight = Number(area.height); })
     .zIndex(2)
   }
 
-  @Builder private taskRow(row: BtDownloadTaskView) {
-    Column({ space: 10 }) {
+  @Builder private fileToggle(task: RepeatItem<BtDownloadTaskView>, compact: boolean) {
+    Button({ type: ButtonType.Capsule }) {
+      Row({ space: Tokens.space1 }) {
+        Text(this.filesVisible(task.item) ? '收起' : (compact ? '展开' : '展开 ' + task.item.savedLocalPaths.length + ' 个文件'))
+          .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
+        SymbolGlyph($r('sys.symbol.play_fill')).fontSize(10).fontColor([Tokens.accent])
+          .rotate({ angle: this.filesVisible(task.item) ? 90 : 0 })
+      }
+    }
+    .height(Tokens.touchMin).backgroundColor(Color.Transparent)
+    .accessibilityText((this.filesVisible(task.item) ? '收起文件 ' : '展开文件 ') + task.item.title)
+    .onClick((): void => {
+      this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => this.toggleFiles(task.item))
+    })
+  }
+
+  @Builder private taskList(waiting: boolean) {
+    Repeat<BtDownloadTaskView>(this.activeRows(waiting))
+      .each((task: RepeatItem<BtDownloadTaskView>) => {
+        Column() {
+          if (task.index > 0) RowDivider()
+          this.taskRow(task)
+        }.width('100%')
+      })
+      .key((row: BtDownloadTaskView): string => row.taskId)
+  }
+
+  @Builder private taskRow(task: RepeatItem<BtDownloadTaskView>) {
+    Column({ space: Tokens.space1 }) {
       Row({ space: Tokens.space2 }) {
-        Text(row.title)
-          .fontSize(Tokens.fontBody)
-          .fontColor(Tokens.text)
-          .fontWeight(FontWeight.Medium)
-          .lineHeight(20)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-          .constraintSize({ minHeight: Tokens.touchMin })
-          .accessibilityText('详情：' + row.title).onClick((): void => this.showDetail(row))
+        Column() {
+          ListRow({ inset: false, onTap: (): void => this.showDetail(task.item) }) {
+            Text(task.item.title)
+              .fontSize(Tokens.fontBody)
+              .fontColor(Tokens.text)
+              .fontWeight(FontWeight.Medium)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: Tokens.space2 }) {
+              Text(this.status(task.item))
+                .fontSize(Tokens.fontCaption)
+                .fontColor(task.item.state === 'error' ? Tokens.danger : Tokens.textSecondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Row({ space: Tokens.space1 }) {
+                SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(12).fontColor([Tokens.textSecondary])
+                Text(task.item.targetFolderName)
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(Tokens.textSecondary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
+              }.constraintSize({ maxWidth: '40%' })
+            }.width('100%')
+          }
+        }
+        .layoutWeight(1)
+        .accessibilityText('详情：' + task.item.title + '，' + this.status(task.item) + '，' + task.item.targetFolderName)
         Row({ space: Tokens.space1 }) {
-          if (row.state === 'paused') {
-            SymbolButton({ symbol: $r('sys.symbol.play_fill'), a11yLabel: '继续下载', onTap: (): void => this.manager?.resume(row.taskId) })
-          } else if (row.state === 'downloading' || row.state === 'queued') {
-            SymbolButton({ symbol: $r('sys.symbol.pause_fill'), a11yLabel: '暂停下载', onTap: (): void => this.manager?.pause(row.taskId) })
-          } else if (row.state === 'error') {
+          if (task.item.state === 'paused') {
+            SymbolButton({ symbol: $r('sys.symbol.play_fill'), a11yLabel: '继续下载', onTap: (): void => this.manager?.resume(task.item.taskId) })
+          } else if (task.item.state === 'downloading' || task.item.state === 'queued') {
+            SymbolButton({ symbol: $r('sys.symbol.pause_fill'), a11yLabel: '暂停下载', onTap: (): void => this.manager?.pause(task.item.taskId) })
+          } else if (task.item.state === 'error') {
             SymbolButton({ symbol: $r('sys.symbol.arrow_clockwise_circle_fill'), a11yLabel: '重试下载',
-              onTap: (): void => { void this.retryDownload(row.taskId); } })
+              onTap: (): void => { void this.retryDownload(task.item.taskId); } })
           }
           SymbolButton({
             symbol: $r('sys.symbol.xmark_circle_fill'),
-            a11yLabel: row.state === 'error' ? '移除任务' : '取消下载',
-            onTap: (): void => this.confirmCancel(row)
+            a11yLabel: task.item.state === 'error' ? '移除任务' : '取消下载',
+            onTap: (): void => this.confirmCancel(task.item)
           })
         }
+      }.width('100%').alignItems(VerticalAlign.Center)
+      if (task.item.state !== 'error') {
+        Progress({ value: task.item.progress * 100, total: 100, type: ProgressType.Linear })
+          .width('100%').height(4)
+          .color(task.item.state === 'paused' ? Tokens.textSecondary : Tokens.accent)
+          .backgroundColor(Tokens.separator)
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Column({ space: 10 }) {
-        if (row.state !== 'error') {
-          Progress({ value: row.progress * 100, total: 100, type: ProgressType.Linear })
-            .width('100%')
-            .height(6)
-            .color(row.state === 'paused' ? Tokens.textSecondary : Tokens.accent)
-            .backgroundColor(Tokens.surface)
-        }
-
-        Row({ space: Tokens.space2 }) {
-          Text(this.status(row))
-            .fontSize(Tokens.fontCaption)
-            .fontColor(row.state === 'error' ? Tokens.danger : Tokens.textSecondary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-          Row({ space: 4 }) {
-            SymbolGlyph($r('sys.symbol.folder_fill'))
-              .fontSize(12)
-              .fontColor([Tokens.textSecondary])
-            Text(row.targetFolderName)
-              .fontSize(Tokens.fontCaption)
-              .fontColor(Tokens.textSecondary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .constraintSize({ maxWidth: 160 })
-          .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+      if (task.item.savedLocalPaths.length > 0) {
+        this.fileToggle(task, false)
       }
-      .width('100%')
-      .onClick((): void => this.showDetail(row))
-
-      if (row.savedLocalPaths.length > 0) {
-        Button(this.filesVisible(row) ? '收起文件' : '展开 ' + row.savedLocalPaths.length + ' 个文件')
-          .height(44).fontColor(Tokens.accent).backgroundColor(Color.Transparent)
-          .onClick((): void => this.toggleFiles(row))
-      }
-      if (this.filesVisible(row)) {
+      if (this.filesVisible(task.item)) {
         Column({ space: 2 }) {
-          ForEach(this.localFiles(row.taskId), (file: BtLocalFile) => {
+          ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile) => {
             ListRow({
               title: file.name,
               symbol: file.isVideo ? $r('sys.symbol.play_fill') : undefined,
               detail: file.isVideo ? undefined : '附件',
-              onTap: (): void => { if (file.isVideo) this.playLocalFile(row.taskId, file.uri); }
+              onTap: (): void => { if (file.isVideo) this.playLocalFile(task.item.taskId, file.uri); }
             })
           }, (file: BtLocalFile): string => file.uri)
         }
         .width('100%')
         .padding({ top: 4 })
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 })))
       }
     }
     .width('100%')
-    .padding({ left: Tokens.space4, right: Tokens.space4, top: 14, bottom: 14 })
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space2 })
   }
 
   private filesVisible(row: BtDownloadTaskView): boolean {
@@ -805,7 +810,7 @@ export struct BtDownloadContent {
         .margin({ right: Tokens.space2 }).accessibilityText('文件操作').enabled(this.pendingTarget === undefined)
         .bindMenu(this.completedFileMenu(taskId, file), {
           placement: Placement.BottomRight,
-          systemMaterial: immersiveMenuMaterial(this.materialEnabled)
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel)
         })
       }
     }.width('100%').alignItems(VerticalAlign.Center)
@@ -814,7 +819,11 @@ export struct BtDownloadContent {
   @Builder private floatingToggleAction() {
     if (this.hasToggleableTasks()) {
       Column() {
-        GlassSurface({ radius: 24, interactive: true, translucent: true, fitWidth: true }) {
+        TouchLightButton({
+          fixedHeight: 48, horizontalPadding: Tokens.space5,
+          a11yLabel: this.hasRunningTasks() ? '全部暂停' : '全部继续',
+          onTap: (): void => this.toggleAllDownloads()
+        }) {
           Row({ space: Tokens.space2 }) {
             SymbolGlyph(this.hasRunningTasks() ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
               .fontSize(16)
@@ -824,11 +833,7 @@ export struct BtDownloadContent {
               .fontWeight(FontWeight.Medium)
               .fontColor(Tokens.accent)
           }
-          .height(48)
-          .padding({ left: Tokens.space5, right: Tokens.space5 })
           .alignItems(VerticalAlign.Center)
-          .accessibilityText(this.hasRunningTasks() ? '全部暂停' : '全部继续')
-          .onClick((): void => this.toggleAllDownloads())
         }
       }
       .width('100%')
@@ -857,31 +862,23 @@ export struct BtDownloadContent {
                 EmptyState({ symbol: $r('sys.symbol.arrow_down_to_line_circle_fill'), title: '暂无传输任务',
                   actionLabel: '去搜索资源', onAction: (): void => this.onBack() })
               }
-              ForEach(this.rows.filter((row: BtDownloadTaskView): boolean => row.move !== undefined),
-                (row: BtDownloadTaskView) => {
-                  if (row.move !== undefined) {
-                    GroupCard({ header: '文件移动' }) {
-                      BtMoveStatus({ move: row.move, onCancel: (): void => { this.manager?.cancelMove(row.taskId); } })
+              Repeat<BtDownloadTaskView>(this.rows.filter((row: BtDownloadTaskView): boolean => row.move !== undefined))
+                .each((task: RepeatItem<BtDownloadTaskView>) => {
+                  GroupCard({ header: '文件移动' }) {
+                    if (task.item.move !== undefined) {
+                      BtMoveStatus({ move: task.item.move, onCancel: (): void => { this.manager?.cancelMove(task.item.taskId); } })
                     }
                   }
-                }, (row: BtDownloadTaskView): string => row.taskId + JSON.stringify(row.move))
+                })
+                .key((row: BtDownloadTaskView): string => row.taskId)
               if (this.activeRows().length > 0) {
                 GroupCard({ header: '进行中' }) {
-                  ForEach(this.activeRows(),
-                    (row: BtDownloadTaskView, index: number) => {
-                      this.taskRow(row);
-                      if (index < this.activeRows().length - 1) RowDivider();
-                    },
-                    (row: BtDownloadTaskView): string =>
-                      `${row.taskId}|${row.state}|${Math.round(row.progress * 1000)}|${row.downloadRate}|${row.numPeers}|${row.savedLocalPaths.length}`)
+                  this.taskList(false)
                 }
               }
               if (this.activeRows(true).length > 0) {
                 GroupCard({ header: '等待与异常' }) {
-                  ForEach(this.activeRows(true), (row: BtDownloadTaskView, index: number) => {
-                    this.taskRow(row)
-                    if (index < this.activeRows(true).length - 1) RowDivider()
-                  }, (row: BtDownloadTaskView): string => row.taskId + row.state + row.targetFolderName + row.errorMessage)
+                  this.taskList(true)
                 }
               }
               if (this.query.length > 0 || this.completedRows().length >= 8) {
@@ -893,35 +890,37 @@ export struct BtDownloadContent {
               }
               if (this.completedRows().length > 0) {
                 GroupCard({ header: '已完成' }) {
-                  ForEach(this.completedRows(),
-                    (row: BtDownloadTaskView, rowIndex: number) => {
-                      Row() {
-                        Column() {
-                          ListRow({ title: row.title, detail: this.deletingTask === row.taskId ?
-                            this.deletionProgress : this.completedSummary(row),
-                            onTap: (): void => this.showDetail(row) })
-                        }.layoutWeight(1)
-                        if (row.savedLocalPaths.length > 0) {
-                          Button(this.filesVisible(row) ? '收起' : '展开')
-                            .height(44).fontColor(Tokens.accent).backgroundColor(Color.Transparent)
-                            .onClick((): void => this.toggleFiles(row))
+                  Repeat<BtDownloadTaskView>(this.completedRows())
+                    .each((task: RepeatItem<BtDownloadTaskView>) => {
+                      Column() {
+                        if (task.index > 0) RowDivider()
+                        Row() {
+                          Column() {
+                            ListRow({ title: task.item.title, detail: this.deletingTask === task.item.taskId ?
+                              this.deletionProgress : this.completedSummary(task.item),
+                              onTap: (): void => this.showDetail(task.item) })
+                          }.layoutWeight(1)
+                          if (task.item.savedLocalPaths.length > 0) {
+                            this.fileToggle(task, true)
+                          }
+                          Button({ type: ButtonType.Circle }) {
+                            SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.text])
+                          }.width(Tokens.touchMin).height(Tokens.touchMin).margin({ right: Tokens.space2 })
+                            .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + task.item.title)
+                            .bindMenu(this.completedMenu(task.item), { placement: Placement.BottomRight,
+                              systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                        }.width('100%').enabled(!this.deletingTask)
+                        if (this.deletingTask !== task.item.taskId && this.filesVisible(task.item)) {
+                          Column() {
+                            ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile) => {
+                              RowDivider()
+                              this.completedFileRow(task.item.taskId, file)
+                            }, (file: BtLocalFile): string => file.uri)
+                          }.width('100%').transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 })))
                         }
-                        Button({ type: ButtonType.Circle }) {
-                          SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.text])
-                        }.width(Tokens.touchMin).height(Tokens.touchMin).margin({ right: Tokens.space2 })
-                          .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + row.title)
-                          .bindMenu(this.completedMenu(row), { placement: Placement.BottomRight,
-                            systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
-                      }.width('100%').enabled(!this.deletingTask)
-                      if (this.deletingTask !== row.taskId && this.filesVisible(row)) {
-                        ForEach(this.localFiles(row.taskId), (file: BtLocalFile) => {
-                          RowDivider()
-                          this.completedFileRow(row.taskId, file)
-                        }, (file: BtLocalFile): string => file.uri)
-                      }
-                      if (rowIndex < this.completedRows().length - 1) RowDivider()
-                    }, (row: BtDownloadTaskView): string => row.taskId + ':' + row.savedLocalPaths.join('|') + ':' +
-                      row.targetFolderName)
+                      }.width('100%')
+                    })
+                    .key((row: BtDownloadTaskView): string => row.taskId)
                 }
               }
             }

@@ -254,7 +254,7 @@ assert.match(menus, /仅 MPV 可用/, 'unverified subtitle capability must stay 
 
 // No permission/dependency or P0/P1/P2/P3 source behavior changes.
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.deepEqual(Object.keys(modulePackage.dependencies).sort(), ['@mpv-ohos/mpv-arkts', 'libxplayer_smb.so', 'libxplayer_torrent.so']);
 assert.deepEqual(modulePackage.devDependencies, {});
 assert.deepEqual(rootPackage.dependencies, {});
@@ -276,10 +276,10 @@ const protectedHashes = new Map([
   ['../entry/src/main/ets/media/OpenedMediaSourceContract.ets', '99CAB798B2B92C52308AC5C78D080F40DF67B75D702CCE540F98B061A631B5BE'],
   ['../entry/src/main/ets/data/ContinueWatchingModel.ts', '64228CB38037423FD688C4995E649933156163BFD4FA78B74CF2F72D79A8C003'],
   ['../entry/src/main/ets/player/PlayerControlsModel.ts', 'FBE2A61385594EE1060B291F65DA2EDCC98B645D7AD48047687D479BCB2B02F7'],
-  ['../entry/src/main/module.json5', '567C5546911B75C8F8BC713D8E1F0483EC252F1330B6810F9A5A6CE3E232A2C6'],
+  ['../entry/src/main/module.json5', '4C7303A25B00E12AC4733DF2640D8AA22CB705FFC45FE1777911A230F467D9B1'],
   ['../entry/build-profile.json5', '4358DA2D681B0B8957856A5EE25C252FF96A382A1BCB1FCB688C402E2055B597'],
   ['../build-profile.example.json5', '00443DE569B172478CF9C5E00678EA221875070AA1E6393446334385C849CF74'],
-  ['../oh-package.json5', '396401284CBB6D8AA3F3B10B74DF510F940FD5793DFBEC707DB4AB1AEC0CFB04'],
+  ['../oh-package.json5', '960398E21A2BF28C055FDB3C405A73909501163272649368E82A047F60DE678F'],
   ['../entry/oh-package.json5', '44124D795F523B1B981B3543C541859F0E4048AB9FE9856229B2232058C6E228']
 ]);
 for (const [path, expected] of protectedHashes) {

@@ -2,7 +2,7 @@ import { KeyCode } from '@kit.InputKit';
 import { AppPreferences, PreferencesPatch } from '../../data/PreferencesModel';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
-import { GlassSurface } from '../GlassSurface';
+import { DialogCloseButton, GlassSurface } from '../GlassSurface';
 import { EdgeFades } from '../EdgeFades';
 import { SettingsContent } from './SettingsContent';
 import { GeneralSettingsPage } from './pages/GeneralSettingsPage';
@@ -178,7 +178,7 @@ export struct SettingsPanel {
         }
         Column() {
           // Opaque on purpose: a large, text-dense panel must not show the home page through it; immersive material is for light overlays (toast, menus).
-          GlassSurface({ radius: this.embedded ? 0 : Tokens.radiusXL, fillHeight: true, flat: true, opaquePanel: true }) {
+          GlassSurface({ radius: this.embedded ? 0 : Tokens.radiusXL, fillHeight: true, opaquePanel: true }) {
             Stack({ alignContent: Alignment.TopEnd }) {
               Navigation(this.stack) {
                 List({ space: 2 }) {
@@ -204,10 +204,8 @@ export struct SettingsPanel {
                 Divider().vertical(true).color(Tokens.separator).height('100%').position({ x: 216, y: 0 })
               }
               if (!this.embedded) {
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(24).fontColor([Tokens.textSecondary])
-                }.width(44).height(44).margin({ right: 12, top: (TITLE_HEIGHT - 44) / 2 }).backgroundColor(Color.Transparent)
-                  .accessibilityText('关闭设置').onClick((): void => this.close())
+                DialogCloseButton({ a11yLabel: '关闭设置', onClose: (): void => this.close() })
+                  .margin({ right: 12, top: (TITLE_HEIGHT - Tokens.touchMin) / 2 })
               }
             }.width('100%').height('100%').backgroundColor(this.embedded ? Tokens.bg : Tokens.panel).borderRadius(this.embedded ? 0 : Tokens.radiusXL).clip(true)
           }

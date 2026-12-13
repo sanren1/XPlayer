@@ -1,3 +1,4 @@
+import type { MaterialLevelOption } from '../data/PreferencesModel';
 import { LengthMetrics } from '@kit.ArkUI';
 import { RematchDialog } from '../components/home/RematchDialog';
 import { LocalTargetSheet } from '../components/home/LocalTargetSheet';
@@ -11,7 +12,7 @@ import { PosterMatchStore } from '../data/PosterMatchStore';
 import { ParsedTitle, PosterMatch, PosterSource, TmdbCandidate, matchSource, withTitle } from '../media/TmdbModel';
 import { MediaRatings, RatingEntry, buildRatingEntries } from '../media/RatingModel';
 import { RatingLookupInput, RatingService } from '../media/RatingService';
-import { GlassSurface, immersiveMenuMaterial } from '../components/GlassSurface';
+import { DialogCloseButton, immersiveMenuMaterial, TouchLightButton } from '../components/GlassSurface';
 import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { Motion } from '../theme/Motion';
@@ -73,6 +74,8 @@ struct PosterDetailPage {
   private readonly seasonArts: Map<number, TmdbSeasonData> = new Map<number, TmdbSeasonData>();
   private readonly settledSeasons: Set<number> = new Set<number>(); // season request finished, with or without data
   private artSeq: number = 0;
+  private wallPoster: string | undefined = undefined;
+  private entrySeasonIndex: number = 0;
   private readonly requestedStills: Set<string> = new Set<string>();
   private readonly requestedTheatricalMovies: Set<string> = new Set<string>();
   private readonly theatricalDetails: Map<string, TmdbDetailInfo> = new Map<string, TmdbDetailInfo>();
@@ -80,6 +83,7 @@ struct PosterDetailPage {
 
   @StorageLink('homeTopInsetVp') private topInsetVp: number = 0;
   @StorageLink('homeBottomInsetVp') private bottomInsetVp: number = 0;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private immersiveMaterialEnabled: boolean = true;
   @State private hasPayload: boolean = false;
   @State private detail: TmdbDetailInfo | undefined = undefined;
@@ -132,6 +136,7 @@ struct PosterDetailPage {
       return;
     }
     this.payload = found;
+    this.posterFile = found.posterFile;
     this.hasPayload = true;
 
     if (found.group.kind === 'tv' && found.group.seasons.length > 0) {
@@ -148,6 +153,8 @@ struct PosterDetailPage {
       }
     }
 
+    this.wallPoster = found.posterFile;
+    this.entrySeasonIndex = this.selectedSeasonIndex;
     if (found.match !== undefined) {
       if (found.match.ambiguous === true && found.match.ambiguitySeen !== true && !shownAmbiguities.has(found.group.matchKey)) {
         shownAmbiguities.add(found.group.matchKey);
@@ -407,6 +414,7 @@ struct PosterDetailPage {
     if (!this.alive) return;
     const oldMatch: PosterMatch | undefined = payload.match;
     payload.match = match;
+    this.wallPoster = undefined;
     this.artSeq += 1;
     this.ratingSeq += 1;
     this.detail = undefined;
@@ -500,7 +508,7 @@ struct PosterDetailPage {
     if (!this.alive || client === undefined) return;
 
     if (matchSource(match) !== 'tmdb') {
-      const file: string | undefined = await client.posterForMatch(match);
+      const file: string | undefined = this.wallPoster ?? await client.posterForMatch(match);
       if (this.alive && this.payload?.match === match && file !== undefined) {
         this.posterFile = file;
         if (payload.backdropMode === 'poster') {
@@ -573,18 +581,19 @@ struct PosterDetailPage {
 
   private async applyArtPick(client: TmdbClient, pick: SeasonArtPick, backdropMode: 'still' | 'poster'): Promise<void> {
     const seq: number = ++this.artSeq;
-    const posterTask: Promise<string | undefined> | undefined =
-      pick.posterPath === undefined ? undefined : client.image(pick.posterPath, 'w500');
-    const reusePoster: boolean = backdropMode === 'poster' && pick.backdropPath !== undefined && pick.backdropPath === pick.posterPath;
-    const backdropTask: Promise<string | undefined> | undefined = pick.backdropPath === undefined ? undefined :
-      (reusePoster ? posterTask : client.image(pick.backdropPath, pick.backdropBlurred ? 'w780' : 'w1280'));
-    const poster: string | undefined = posterTask === undefined ? undefined : await posterTask;
-    const backdrop: string | undefined = backdropTask === undefined ? undefined : await backdropTask;
+    // The wall uses the series poster, even when progress opens a later season.
+    const pinned: string | undefined = this.selectedSeasonIndex === this.entrySeasonIndex ? this.wallPoster : undefined;
+    const posterTask = pinned !== undefined || pick.posterPath === undefined ? undefined : client.image(pick.posterPath, 'w500');
+    const reusePoster: boolean = backdropMode === 'poster' && (pinned !== undefined || pick.posterPath !== undefined);
+    const backdropTask = reusePoster || pick.backdropPath === undefined ? undefined :
+      client.image(pick.backdropPath, pick.backdropBlurred ? 'w780' : 'w1280');
+    const poster: string | undefined = pinned ?? (posterTask === undefined ? undefined : await posterTask) ?? this.wallPoster;
+    const backdrop: string | undefined = reusePoster ? poster : (backdropTask === undefined ? undefined : await backdropTask);
     if (!this.alive || seq !== this.artSeq) return;
     if (poster !== undefined) this.posterFile = poster;
     if (backdrop !== undefined) {
       this.backdropFile = backdrop;
-      this.backdropBlurred = pick.backdropBlurred;
+      this.backdropBlurred = reusePoster || pick.backdropBlurred;
     }
   }
 
@@ -810,6 +819,11 @@ struct PosterDetailPage {
     const maxIndex: number = this.hasTheatricalMovies(p.group) ? p.group.seasons.length : p.group.seasons.length - 1;
     if (index < 0 || index > maxIndex) return;
     if (index !== this.selectedSeasonIndex) {
+      this.artSeq += 1;
+      if (this.wallPoster !== undefined) {
+        this.posterFile = this.wallPoster;
+        if (p.backdropMode === 'poster') this.backdropFile = this.wallPoster;
+      }
       this.scrollToEpisode(0);
       this.locatedEpisodePath = '';
     }
@@ -1079,7 +1093,7 @@ struct PosterDetailPage {
     .width(Tokens.touchMin).height(Tokens.touchMin)
     .position({ right: 0, top: 0 })
     .accessibilityText('更多操作')
-    .bindMenu(this.detailVideoMenu(video, playWith))
+    .bindMenu(this.detailVideoMenu(video, playWith), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
   }
 
   @Builder
@@ -1302,12 +1316,14 @@ struct PosterDetailPage {
     Stack() {
       if (this.posterFile !== undefined) {
         Image(fileUri.getUriFromPath(this.posterFile))
-          .sourceSize({ width: 400, height: 600 })
+          .sourceSize({ width: 500, height: 750 })
           .draggable(false)
           .interpolation(ImageInterpolation.High)
           .width('100%')
           .height('100%')
           .objectFit(ImageFit.Cover)
+          .borderRadius(Tokens.radiusM).clip(true)
+          .sharedTransition(`poster-${group.id}`, { duration: 360, curve: Curve.Friction })
       }
     }
     .width(group.kind === 'movie' ? 140 : (this.narrow() ? 132 : 168))
@@ -1509,16 +1525,15 @@ struct PosterDetailPage {
       Row() {
         Text('全部剧集').fontSize(Tokens.fontTitle).fontWeight(FontWeight.Medium).fontColor(DETAIL_TEXT)
           .layoutWeight(1)
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(22).fontColor([DETAIL_TEXT_SECONDARY])
-        }.width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
-          .accessibilityText('关闭全部剧集').onClick((): void => { this.allEpisodesOpen = false; })
+        DialogCloseButton({
+          darkGlass: true, a11yLabel: '关闭全部剧集', onClose: (): void => { this.allEpisodesOpen = false; }
+        })
       }.width('100%')
       Row({ space: Tokens.space2 }) {
         if (group.seasons.length > 1) {
           Button(this.seasonLabel(group.seasons[this.sheetSeason])).height(Tokens.touchMin)
             .backgroundColor(DETAIL_CARD_BG).fontColor(DETAIL_TEXT).layoutWeight(1)
-            .bindMenu(this.sheetSeasonMenu(group))
+            .bindMenu(this.sheetSeasonMenu(group), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
         } else {
           Text(this.seasonLabel(group.seasons[this.sheetSeason])).fontSize(Tokens.fontCaption)
             .fontColor(DETAIL_TEXT_SECONDARY).layoutWeight(1)
@@ -1526,7 +1541,7 @@ struct PosterDetailPage {
         if (group.seasons[this.sheetSeason].episodes.length > EPISODE_PAGE_SIZE) {
           Button(episodePageLabel(group.seasons[this.sheetSeason], this.sheetStart)).height(Tokens.touchMin)
             .backgroundColor(DETAIL_CARD_BG).fontColor(DETAIL_TEXT)
-            .bindMenu(this.sheetRangeMenu(group.seasons[this.sheetSeason]))
+            .bindMenu(this.sheetRangeMenu(group.seasons[this.sheetSeason]), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
         }
       }.width('100%')
       Scroll(this.sheetScroller) {
@@ -1602,7 +1617,7 @@ struct PosterDetailPage {
           .alignItems(VerticalAlign.Center)
           .bindMenu(this.hasSeasonChoices(group) && this.seasonMenuOpen, this.seasonDropdownMenu, {
             placement: Placement.BottomLeft,
-            systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled),
+            systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel),
             onDisappear: (): void => {
               this.seasonMenuOpen = false;
             }
@@ -1866,28 +1881,21 @@ struct PosterDetailPage {
         .scrollBar(BarState.Off)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         Column() {
-          GlassSurface({ radius: Tokens.touchMin / 2, fitWidth: true, darkGlass: true, interactive: true }) {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.chevron_left'))
-                .fontSize(20)
-                .fontColor([DETAIL_TEXT])
-            }
-            .width(Tokens.touchMin)
-            .height(Tokens.touchMin)
-            .backgroundColor(Color.Transparent)
-            .accessibilityText('返回')
-            .onClick((): void => {
-              this.getUIContext().getRouter().back();
-            })
+          TouchLightButton({
+            fixedWidth: Tokens.touchMin, fixedHeight: Tokens.touchMin, darkGlass: true,
+            a11yLabel: '返回', onTap: (): void => { this.getUIContext().getRouter().back(); }
+          }) {
+            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([DETAIL_TEXT])
           }
         }
         .position({ left: Tokens.space5, top: this.topInsetVp + Tokens.space3 })
         .zIndex(2)
         Column() {
-          GlassSurface({ radius: Tokens.touchMin / 2, fitWidth: true, darkGlass: true, interactive: true }) {
-            Button('重新匹配').height(Tokens.touchMin).fontColor(DETAIL_TEXT).backgroundColor(Color.Transparent)
-              .padding({ left: Tokens.space3, right: Tokens.space3 })
-              .onClick((): void => { void this.openRematch(); })
+          TouchLightButton({
+            fixedHeight: Tokens.touchMin, horizontalPadding: Tokens.space3, darkGlass: true,
+            a11yLabel: '重新匹配', onTap: (): void => { void this.openRematch(); }
+          }) {
+            Text('重新匹配').fontColor(DETAIL_TEXT).fontSize(Tokens.fontBody).maxLines(1)
           }
         }
         .position({ right: Tokens.space5, top: this.topInsetVp + Tokens.space3 })

@@ -27,7 +27,7 @@ const block = (source, start, end) => {
 
 // Permissions: only network and persistent folder grants; no media-library or extra permissions.
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.doesNotMatch(ui, /READ_IMAGEVIDEO|ACCESS_USER_FULL_DISK|PhotoAccessHelper|requestPermissionsFromUser/);
 
 // The home never drives a player engine directly: no AVPlayer/mpv imports, no controller, no engine switch.

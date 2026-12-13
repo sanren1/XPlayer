@@ -96,7 +96,7 @@ assert.match(controller, /Repeated calls return the same completion/);
 
 // Existing scope protections remain active in the migrated T6 check.
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.deepEqual(Object.keys(packageProfile.dependencies).sort(), ['@mpv-ohos/mpv-arkts', 'libxplayer_smb.so', 'libxplayer_torrent.so']);
 
 process.stdout.write('T6 real Picker-to-dual-engine routing, Surface gates, explicit retry, and release checks passed.\n');

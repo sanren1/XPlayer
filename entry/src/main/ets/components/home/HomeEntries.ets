@@ -16,7 +16,7 @@ import { MediaFacts } from '../../data/MediaInfoModel';
 import { BtProgressStore } from '../../data/BtProgressStore';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
 import { BtProgressEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
-export { immersiveMenuMaterial } from '../GlassSurface';
+export { canUseMaterial, immersiveMenuMaterial } from '../GlassSurface';
 
 export interface HomeFolderEntries {
   readonly view: FolderView;

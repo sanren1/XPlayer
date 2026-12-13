@@ -1,7 +1,7 @@
 import { KeyboardAvoidMode, UIContext } from '@kit.ArkUI';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
-import { GlassSurface } from '../GlassSurface';
+import { DialogCloseButton, GlassSurface } from '../GlassSurface';
 import { SegmentRow } from '../SegmentRow';
 import { SelectRow } from '../SelectRow';
 import {
@@ -454,13 +454,7 @@ export struct ServerSheet {
                   : (this.name !== '' ? `输入密码 · ${this.name}` : '输入密码'))
                   .fontSize(Tokens.fontHeadline).fontColor(Tokens.text).layoutWeight(1)
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(18).fontColor([Tokens.textSecondary])
-                }
-                .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
-                .accessibilityText('关闭')
-                .enabled(!this.busy)
-                .onClick(() => this.requestClose(true))
+                DialogCloseButton({ isEnabled: !this.busy, onClose: (): void => this.requestClose(true) })
               }.width('100%').flexShrink(0)
               if (this.message.length > 0) {
                 Text(this.message).fontSize(Tokens.fontCaption).fontColor(this.messageIsError ? Tokens.danger : Tokens.text)

@@ -166,8 +166,8 @@ const checks = [
     }
   }],
   ['取消和清除须经确认', () => {
-    assert.match(content, /onTap: \(\): void => this\.confirmCancel\(row\)/);
-    assert.match(content, /onClick\(\(\): void => this\.confirmClearCompleted\(\)\)/);
+    assert.match(content, /onTap: \(\): void => this\.confirmCancel\(task\.item\)/);
+    assert.match(content, /onTap: \(\): void => this\.confirmClearCompleted\(\)/);
     assert.match(content, /SheetDialog\(\{[\s\S]*?onPrimary: \(\): void => \{[\s\S]*?this\.onConfirm\(this\.deleteLocal\)/);
   }],
   ['失败任务用原来源与目标重试', async () => {

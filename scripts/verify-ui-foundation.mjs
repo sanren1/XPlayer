@@ -1,3 +1,5 @@
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -5,12 +7,18 @@ const read = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
 const tokens = read('entry/src/main/ets/theme/Tokens.ets');
 assert.match(tokens, /dockBreakpointVp[^=\n]*= 840/);
 const glass = read('entry/src/main/ets/components/GlassSurface.ets');
-for (const s of ['isImmersiveMaterialSupported()', 'MaterialLevel.SMOOTH', '.systemMaterial(', 'ImmersivePressSurface', 'radialGradient']) assert.ok(glass.includes(s), s);
-assert.ok(glass.split('.border(').length - 1 <= 3, 'hairlines only on material, dialog and translucent surfaces');
-assert.match(glass, /if \(this\.dialogPanel\)[\s\S]*?\.border\(\{ width: 1, color: \$r\(\x27app\.color\.xp_glass_edge\x27\)/);
-assert.match(glass, /\.border\(this\.darkGlass \?[^\n]*\n\s*\(this\.translucent \? \{ width: 1, color: \$r\('app\.color\.xp_glass_edge'\) \} : undefined\)\)/,
-  'only dark glass, translucent surfaces and frosted dialogs have a glass rim');
-assert.match(glass, /return this\.materialEnabled \? Tokens\.glass : \$r\('app\.color\.xp_surface'\)/, 'opaque surface as fallback, frosted glass when enabled');
+for (const s of ['isImmersiveMaterialSupported()', 'MaterialLevel.SMOOTH', '.systemMaterial(', 'ImmersivePressSurface', 'ButtonType.Normal']) assert.ok(glass.includes(s), s);
+assert.match(glass, /enabled && level !== 'smooth' && uiMaterial\.isImmersiveMaterialSupported\(\) &&\s*uiMaterial\.getGlobalMaterialLevel\(\) !== uiMaterial\.MaterialLevel\.SMOOTH/);
+assert.match(glass, /function immersiveMenuMaterial\([\s\S]*?if \(!enabled\) return undefined;\s*return immersiveMaterial\([^\n]+, undefined, level\)/);
+assert.match(glass, /function immersiveMaterial\([\s\S]*?if \(!canUseMaterial\(true, level\)\) return undefined;/);
+assert.match(glass, /function interactiveImmersiveMaterial\([\s\S]*?if \(!canUseMaterial\(enabled, level\)\) return undefined;/);
+assert.doesNotMatch(glass, /pointLight|\.shadow\(/);
+const touch = glass.slice(glass.indexOf('export struct TouchLightButton'), glass.indexOf('export struct GlassSurface'));
+assert.match(touch, /\.stateEffect\(!this\.lightEnabled\(\)\)/);
+assert.match(touch, /\.backgroundBlurStyle\(/);
+assert.match(touch, /\.radialGradient\(/);
+assert.doesNotMatch(touch, /\.gesture\(|\.overlay\(/);
+assert.match(glass, /return this.darkGlass \? '#141A24' : \$r\('app.color.xp_surface'\)/);
 assert.match(tokens, /glass.*xp_glass/, 'Tokens.glass');
 const keys = ['xp_bg', 'xp_surface', 'xp_glass', 'xp_text', 'xp_text_secondary', 'xp_accent', 'xp_accent_soft', 'xp_scrim', 'xp_separator'];
 function luminance(hex) {

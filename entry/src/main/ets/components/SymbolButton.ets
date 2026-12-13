@@ -11,13 +11,15 @@ export struct SymbolButton {
 
   build() {
     ImmersivePressSurface({
+      selected: this.selected,
       bgColor: this.selected ? Tokens.accentSoft : Color.Transparent,
       radius: Tokens.radiusM,
-      a11yLabel: this.label ?? this.a11yLabel,
+      a11yLabel: this.a11yLabel || this.label || '',
       onTap: (): void => this.onTap()
     }) {
       Column({ space: Tokens.space1 }) {
         SymbolGlyph(this.symbol)
+          .accessibilityLevel('no')
           .fontSize(22)
           .fontColor([this.selected ? Tokens.accent : Tokens.text])
         if (this.label !== undefined) {

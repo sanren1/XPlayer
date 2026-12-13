@@ -11,7 +11,7 @@ export struct StorageSettingsPage {
   @Prop correlationId: string = '';
   @Prop subsection: string = '';
   @Prop bottomClearance: number = 20;
-  @State private versionName: string = '1.0.0';
+  @State private versionName: string = '1.0.1';
   onSection: (section: string) => void = () => {};
   confirmClearHistory: () => void = () => {};
   confirmClearPosters: () => void = () => {};
@@ -31,7 +31,7 @@ export struct StorageSettingsPage {
         await bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       if (info.versionName !== '') this.versionName = info.versionName;
     } catch (_) {
-      this.versionName = '1.0.0';
+      this.versionName = '1.0.1';
     }
   }
 

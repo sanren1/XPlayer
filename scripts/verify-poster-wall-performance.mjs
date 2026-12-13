@@ -21,7 +21,7 @@ const home = (file) => readFileSync(new URL('../entry/src/main/ets/components/ho
 const folder = home('FolderContent.ets');
 assert.doesNotMatch(folder, /private posterGrid\(/);
 const view = home('PosterWallView.ets');
-assert.match(view, /Grid\(\)[\s\S]*LazyForEach\([\s\S]*\.cachedCount\(2\)/);
+assert.match(view, /Grid\(this\.scroller\)[\s\S]*LazyForEach\([\s\S]*\.cachedCount\(2\)/);
 assert.match(view, /\(row: PosterWallRow\): string => row\.id/);
 assert.doesNotMatch(view.slice(view.indexOf('@Component')), /aggregatePosterWall\(|\.fileOf\(|accessSync/);
 assert.match(home('PosterWall.ets'), /Image\([^\n]*\.sourceSize\(/);

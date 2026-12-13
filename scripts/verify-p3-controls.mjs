@@ -187,7 +187,7 @@ assert.match(p3Doc, /待真机验收/);
 
 // Permissions, dependencies and P0/P1/P2 behavior files retain their baseline hashes.
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.deepEqual(Object.keys(modulePackage.dependencies).sort(), ['@mpv-ohos/mpv-arkts', 'libxplayer_smb.so', 'libxplayer_torrent.so']);
 assert.deepEqual(modulePackage.devDependencies, {});
 assert.deepEqual(rootPackage.dependencies, {});
@@ -197,7 +197,7 @@ const protectedHashes = new Map([
   ['../entry/src/main/ets/player/PlayerController.ets', '89F542C5B366ECB11F763AF85E4461178FEB937FC7D30A805DD36E9F429276AC'],
   ['../entry/src/main/ets/player/PlayerState.ets', '8969BC4599C2C587BBAD06E38FAB3BCBB717A6741C7B143A7B63DA6545314CEE'],
   ['../entry/src/main/ets/player/PlayerEngine.ets', '589EAB12ABCB953196DCCF5B06911BC714832FB45C9DA20BE6574F049C14675F'],
-  ['../entry/src/main/module.json5', '567C5546911B75C8F8BC713D8E1F0483EC252F1330B6810F9A5A6CE3E232A2C6'],
+  ['../entry/src/main/module.json5', '4C7303A25B00E12AC4733DF2640D8AA22CB705FFC45FE1777911A230F467D9B1'],
   ['../entry/oh-package.json5', '44124D795F523B1B981B3543C541859F0E4048AB9FE9856229B2232058C6E228'],
   ['../build-profile.example.json5', '00443DE569B172478CF9C5E00678EA221875070AA1E6393446334385C849CF74'],
   ['../entry/src/main/ets/media/HomeMediaRepository.ets', 'AFF7A35FDD9170AAB8CB05582A77657138E4FA08CE16E11B59D04FAB23DE37A5'],

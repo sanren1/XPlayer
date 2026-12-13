@@ -27,7 +27,7 @@ assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/Pos
 assert.equal(manifest.src.filter((page) => page === 'pages/PlayerPage').length, 1,
   'P3 player route must remain registered');
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.deepEqual(Object.keys(packageProfile.dependencies).sort(), ['@mpv-ohos/mpv-arkts', 'libxplayer_smb.so', 'libxplayer_torrent.so']);
 
 assert.match(mediaItem, /interface MediaItem/);

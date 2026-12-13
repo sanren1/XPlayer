@@ -6,8 +6,7 @@ import { FormatBadge } from '../FormatBadge';
 import {
   immersiveMaterial,
   ImmersivePressSurface,
-  interactiveImmersiveMaterial,
-  isNativeInteractiveSupported
+  canUseMaterial
 } from '../GlassSurface';
 import { MediaItem } from '../../media/MediaItem';
 import type { Anime4kPreset, DecodeMode, InterpolationMode, MaterialLevelOption } from '../../data/PreferencesModel';
@@ -43,7 +42,7 @@ struct PlayerHudSurface {
   @BuilderParam content: () => void = this.emptyContent;
 
   private material(): SystemUiMaterial | undefined {
-    if (!this.materialEnabled || this.materialLevel === 'smooth') return undefined;
+    if (!canUseMaterial(this.materialEnabled, this.materialLevel)) return undefined;
     return immersiveMaterial(uiMaterial.ImmersiveStyle.THICK, '#CC141A24');
   }
 
@@ -65,8 +64,6 @@ struct OverlayIconButton {
   @Prop isEnabled: boolean = true;
   @State private pressed: boolean = false;
   @State private hovered: boolean = false;
-  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
-  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   action: () => void = () => {};
 
   build() {
@@ -74,12 +71,14 @@ struct OverlayIconButton {
       SymbolGlyph(this.symbol)
         .fontSize(26)
         .fontWeight(FontWeight.Bold)
+        .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE), this.active ? 1 : -1)
         .fontColor([!this.isEnabled ? '#4DFFFFFF' : (this.active ? Tokens.accentOnDark : Color.White)])
     }
     .width(CONTROL_TARGET_VP)
     .height(CONTROL_TARGET_VP)
     .borderRadius(CONTROL_TARGET_VP / 2)
     .backgroundColor(this.hovered && this.isEnabled ? '#26FFFFFF' : Color.Transparent)
+    .focusable(this.isEnabled)
     .enabled(this.isEnabled)
     .scale({ x: this.pressed ? 0.90 : 1, y: this.pressed ? 0.90 : 1 })
     .animation({ curve: Motion.springQuick })
@@ -336,6 +335,9 @@ export struct PlayerOverlay {
     }
     .width(56)
     .height(56)
+    .borderRadius(28)
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
     .backgroundColor(Color.Transparent)
     .scale({ x: this.transportPressed ? 0.90 : 1, y: this.transportPressed ? 0.90 : 1 })
     .animation({ curve: Motion.springQuick })
@@ -562,13 +564,13 @@ export struct PlayerOverlay {
   aboutToDisappear(): void { clearTimeout(this.zoomHudTimer); clearInterval(this.autoNextTimer); }
 
   private popupEffect(): BackgroundEffectOptions | undefined {
-    if (!this.materialEnabled || this.materialLevel === 'smooth') return undefined;
+    if (!canUseMaterial(this.materialEnabled, this.materialLevel)) return undefined;
     const radius: number = this.materialLevel === 'exquisite' ? 40 : (this.materialLevel === 'gentle' ? 28 : 34);
     return { radius, saturation: 1.25, brightness: 0.62, color: '#6B10141C' };
   }
 
   private popupBgColor(): ResourceColor {
-    return this.materialEnabled && this.materialLevel !== 'smooth' ? Color.Transparent : '#E6141A24';
+    return canUseMaterial(this.materialEnabled, this.materialLevel) ? Color.Transparent : '#141A24';
   }
 
   private usesBottomSheet(): boolean {
@@ -773,7 +775,9 @@ export struct PlayerOverlay {
     Stack() {
       Column().width(1).height(1)
         .bindSheet(this.usesBottomSheet(), this.narrowMenu(), {
-          height: '62%', preferType: SheetType.BOTTOM, dragBar: true, showClose: false, blurStyle: BlurStyle.Thick,
+          height: '62%', preferType: SheetType.BOTTOM, dragBar: true, showClose: false,
+          backgroundColor: this.popupBgColor(),
+          blurStyle: canUseMaterial(this.materialEnabled, this.materialLevel) ? BlurStyle.Thick : BlurStyle.NONE,
           onDisappear: () => { if (this.usesBottomSheet()) this.onCloseMenu(); }
         })
       if (this.hudHeight(this.capsuleTop()) > 0) {
@@ -879,6 +883,7 @@ export struct PlayerOverlay {
         }
         .position({ left: Math.max(Tokens.space5, this.leftInsetVp + Tokens.space3), top: '50%' })
         .translate({ y: '-50%' })
+        .enabled(this.isVisible())
         .opacity(this.isVisible() ? 1 : 0)
         .animation({ duration: Motion.fadeNormal, curve: Curve.EaseOut })
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
@@ -1136,6 +1141,7 @@ export struct PlayerOverlay {
           colors: [[SCRIM_TOP_EDGE, 0], [SCRIM_TOP_MID, 0.42], [SCRIM_TOP_SOFT, 0.74], [SCRIM_CLEAR, 1]]
         })
         .position({ left: 0, right: 0, top: 0 })
+        .enabled(this.isVisible())
         .opacity(this.isVisible() ? 1 : 0)
         .translate({ y: this.isVisible() ? 0 : -16 })
         .renderGroup(true)
@@ -1255,6 +1261,9 @@ export struct PlayerOverlay {
                   left: compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space2,
                   right: compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space2
                 })
+                .borderRadius(CONTROL_TARGET_VP / 2)
+                .focusable(true)
+                .hoverEffect(HoverEffect.Highlight)
                 .accessibilityText('倍速')
                 .onClick(() => this.onToggleMenu('speed'))
                 .bindPopup(!compactBottomBar(this.widthVp) && this.activeMenuRoot === 'speed', {
@@ -1398,6 +1407,7 @@ export struct PlayerOverlay {
           colors: [[SCRIM_BOT_EDGE, 0], [SCRIM_BOT_MID, 0.46], [SCRIM_BOT_SOFT, 0.76], [SCRIM_CLEAR, 1]]
         })
         .position({ left: 0, right: 0, bottom: 0 })
+        .enabled(this.isVisible())
         .opacity(this.isVisible() ? 1 : 0)
         .translate({ y: this.isVisible() ? 0 : 16 })
         .renderGroup(true)

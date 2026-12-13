@@ -417,12 +417,12 @@ struct HomePage {
     if (this.recent.length > 0 && this.context !== undefined && this.historyStore !== undefined && this.browser.progressStore !== undefined) void clearContinueItems(this.recent.slice(), this.context, this.historyStore, this.browser.progressStore).then(() => this.loadHistory()).catch((): void => this.getUIContext().getPromptAction().showToast({ message: '无法清除播放记录，请重试' }));
   }
 
-  private openPosterDetailPage(group: PosterGroup, match: PosterMatch | undefined): void {
+  private openPosterDetailPage(group: PosterGroup, match: PosterMatch | undefined, posterFile?: string): void {
     const loc: BrowseLocation | undefined = this.location;
     if (loc === undefined) return;
     const token: number = this.token;
     openPosterDetail(this.getUIContext(), buildPosterDetailPayload({
-      group, match, settings: this.settings, browseVideos: this.view.videos, backdropMode: this.settings.posterDetailBackdrop ?? 'still',
+      group, match, posterFile, settings: this.settings, browseVideos: this.view.videos, backdropMode: this.settings.posterDetailBackdrop ?? 'still',
       playback: {
         ui: this.getUIContext(), location: loc, engine: this.settings.defaultEngine,
         rememberPlaybackPosition: this.settings.rememberPlaybackPosition, browser: this.browser, serverPrefix: this.serverPrefix,
@@ -535,7 +535,7 @@ struct HomePage {
             onDeleted: (p: string, directory: boolean) => removeDeletedHistory(this.localPaths, p, directory, (v: string): string => this.mediaIdFor(v), this.historyStore, this.location?.kind === 'local'),
             onFilesChanged: (deleted: boolean) => { void this.loadHistory(); if (deleted || this.location?.kind === 'server') { this.listedRootId = ''; void this.refreshCurrentLocation(); } },
             onOpenFolder: (path: string) => this.openPath(path),
-            onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined) => this.openPosterDetailPage(group, match),
+            onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined, posterFile?: string) => this.openPosterDetailPage(group, match, posterFile),
             onNavigate: (path: string) => this.openPath(path),
             onPlay: (p: string) => this.play(p, this.settings.defaultEngine),
             onPlayWith: (p: string, engine: 'avplayer' | 'mpv') => this.play(p, engine),

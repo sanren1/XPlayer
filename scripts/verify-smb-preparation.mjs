@@ -20,7 +20,7 @@ const entrySources = [
 ].map(read).join('\n');
 
 assert.deepEqual(JSON.parse(moduleText).module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.deepEqual(Object.keys(JSON.parse(packageText).dependencies),
   ['@mpv-ohos/mpv-arkts', 'libxplayer_smb.so', 'libxplayer_torrent.so']);
 assert.equal(JSON.parse(packageText).dependencies['libxplayer_smb.so'],

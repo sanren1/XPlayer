@@ -18,14 +18,16 @@ for (const dialog of [shell, rd('components/home/FileInfoDialog.ets')]) {
 const surface = glass.slice(glass.indexOf('export struct GlassSurface'));
 const material = surface.slice(surface.indexOf('private activeMaterial('), surface.indexOf('private resolvedBg('));
 assert.match(material, /this\.dialogPanel[^\n]*return undefined/);
-assert.match(surface, /this\.dialogPanel && this\.materialEnabled && this\.materialLevel !== 'smooth'/);
+assert.match(surface, /this\.dialogPanel && canUseMaterial\(this\.materialEnabled, this\.materialLevel\)/);
 assert.match(surface, /if \(this\.dialogPanel\)[\s\S]*?backgroundColor\(this\.dialogFrosted\(\) \? Tokens\.dialogTint : Tokens\.panel\)\s*\.backdropBlur\(this\.dialogFrosted\(\) \? [1-9]\d* : 0\)/);
-assert.doesNotMatch(material, /opaqueFallback/, 'the fallback opt-in still allows native material');
-assert.match(surface, /private resolvedBg\(\)[\s\S]*?this\.opaqueFallback[^\n]*xp_surface/);
-assert.match(surface, /private resolvedBlur\(\)[\s\S]*?this\.opaqueFallback[^\n]*return undefined/);
-assert.match(shell, /sys\.symbol\.xmark_circle_fill'/);
+assert.doesNotMatch(surface.slice(surface.lastIndexOf('} else {')), /backgroundBlurStyle|backgroundEffect/, 'no blur on fallback surfaces');
+assert.match(glass, /export struct DialogCloseButton[\s\S]*?TouchLightButton\([\s\S]*?sys\.symbol\.xmark'/);
+for (const src of [shell, rd('components/home/ServerSheet.ets'), rd('components/settings/SettingsPanel.ets'),
+  rd('components/home/FileInfoDialog.ets'), rd('pages/PosterDetailPage.ets')]) {
+  assert.match(src, /DialogCloseButton\(\{/);
+}
 assert.match(shell, /primaryTone: 'accent' \| 'danger' = 'accent'/);
-assert.match(shell, /bgColor: this\.primaryTone === 'danger' \? Tokens\.dangerFill : Tokens\.accentFill/);
+assert.match(shell, /backgroundColor\(this\.primaryTone === 'danger' \? Tokens\.dangerFill : Tokens\.accentFill/);
 assert.match(shell, /Flex\(\{ direction: FlexDirection\.Column/);
 assert.match(shell, /\.padding\(Tokens\.space4\)\.width\('100%'\)\.height\('auto'\)/,
   'short confirmations wrap their contents');

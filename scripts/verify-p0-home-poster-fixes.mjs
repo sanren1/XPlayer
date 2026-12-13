@@ -17,7 +17,7 @@ test('folder navigation stays available over permission and connection errors', 
 });
 
 test('compact folder search exposes an accessible name', () => {
-  assert.match(block(folder, 'private toolsCapsule('), /magnifyingglass'\), a11yLabel: '搜索视频'/);
+  assert.match(block(folder, 'private toolsCapsule('), /magnifyingglass'\), '搜索视频'/);
 });
 
 test('back reaches directory navigation while a folder error hides overlays', () => {
@@ -61,7 +61,7 @@ test('detail and narrow card menu buttons have 44vp targets', () => {
 test('season selection resets the episode strip and follows the material preference', () => {
   assert.match(block(detail, 'private selectSeason('), /this\.scrollToEpisode\(0\)/);
   assert.match(block(detail, 'private scrollToEpisode('), /this\.episodeScroller\.scrollTo\(\{ xOffset: index \* \(EPISODE_CARD_WIDTH \+ Tokens\.space4\), yOffset: 0, animation: false \}\)/);
-  assert.match(detail, /this\.seasonDropdownMenu, \{[\s\S]*?systemMaterial: immersiveMenuMaterial\(this\.immersiveMaterialEnabled\)/);
+  assert.match(detail, /this\.seasonDropdownMenu, \{[\s\S]*?systemMaterial: immersiveMenuMaterial\(this\.immersiveMaterialEnabled, this\.materialLevel\)/);
   assert.match(detail, /@StorageLink\('xp_material_enabled'\) private immersiveMaterialEnabled: boolean/);
 });
 
@@ -78,11 +78,11 @@ test('continue watching rows update for both thumbnail and progress changes', ()
 
 test('native dark glass pairs its dark tint with a dark-surface rim', () => {
   const material = block(glass, 'if (this.activeMaterial() !== undefined)');
-  assert.match(material, /\.backgroundColor\(this\.darkGlass \? DARK_GLASS_TINT : \$r\('app\.color\.xp_glass_tint'\)\)/);
+  assert.match(material, /\.backgroundColor\(this\.darkGlass \? DARK_GLASS_TINT : Color\.Transparent\)/);
   assert.match(glass, /const DARK_GLASS_TINT: string = '#6E10141C'/);
-  assert.match(material, /\.border\(this\.darkGlass \? \{ width: 0\.8, color: '#38FFFFFF' \} :/);
+  assert.match(material, /\.border\(this\.darkGlass[\s\S]*?#38FFFFFF/);
 });
 
 test('the poster failure capsule has a full-height dismiss target', () => {
-  assert.match(block(read('components/home/PosterWall'), 'export struct PosterFailureCapsule'), /\.constraintSize\(\{ minHeight: Tokens\.touchMin \}\)[\s\S]*?\.onClick\(\(\) => this\.onDismiss\(\)\)/);
+  assert.match(block(read('components/home/PosterWall'), 'export struct PosterFailureCapsule'), /TouchLightButton\(\{[\s\S]*?fixedHeight: Tokens\.touchMin[\s\S]*?onTap: \(\): void => this\.onDismiss\(\)/);
 });

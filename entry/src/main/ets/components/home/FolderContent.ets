@@ -1,4 +1,4 @@
-import uiMaterial from '@ohos.arkui.uiMaterial';
+import { KeyCode } from '@kit.InputKit';
 import { LengthMetrics, SymbolGlyphModifier, UIUtils } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { LocalFolderRepository } from '../../media/LocalFolderRepository';
@@ -11,14 +11,13 @@ import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { EmptyState } from '../EmptyState';
 import { ListRow } from '../ListRow';
-import { SymbolButton } from '../SymbolButton';
 import { defaultAscending, FolderView, FolderEntry, VideoEntry } from '../../media/FolderBrowseModel';
 import { breadcrumb, Crumb } from '../../data/HomeNavigationModel';
 import { matchesQuery } from '../../data/HomePageModel';
 import { VideoTile } from './VideoTile';
 import { FolderTile } from './FolderTile';
 import { LocalTargetSheet } from './LocalTargetSheet';
-import { GlassSurface, immersiveMenuMaterial, ImmersivePressSurface } from '../GlassSurface';
+import { GlassSurface, immersiveMenuMaterial, TouchLightButton } from '../GlassSurface';
 import { initialWidthVp } from './HomeEntries';
 import { PosterFailureCapsule, PosterSession } from './PosterWall';
 import { RematchDialog } from './RematchDialog';
@@ -27,18 +26,17 @@ import { folderHasVideos, mergeGroupsByTmdbId, PosterGroup } from '../../media/P
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, matchKey, ParsedTitle, posterLayoutAvailable, PosterMatch, shownLayout, TmdbCandidate } from '../../media/TmdbModel';
 import { PosterWallDataSource, PosterWallView } from './PosterWallView';
 import { PosterLayoutCache, PosterLayoutSnapshot } from '../../data/PosterLayoutCache';
-import { HomeLayout } from '../../data/PreferencesModel';
+import { HomeLayout, MaterialLevelOption } from '../../data/PreferencesModel';
 
 const TITLE_VP: number = 20;
 const LINE_VP: number = 24;
 const HEADER_VP: number = Tokens.space2 + TITLE_VP + LINE_VP; // 52: 8 top padding, title, second line
 const SEARCH_VP: number = 220;
-const ACTIONS_VP: number = 3 * Tokens.touchMin + 2 * Tokens.space1 + 2 * Tokens.space2;
-const NETWORK_ACTIONS_VP: number = 2 * Tokens.touchMin + Tokens.space1 + 2 * Tokens.space2;
+const TWO_ACTIONS_VP: number = 2 * HEADER_VP + Tokens.space2;
+const THREE_ACTIONS_VP: number = TWO_ACTIONS_VP + Tokens.space2 + HEADER_VP;
 const CRUMB_PAD: number = 8;
 const CHEVRON_VP: number = 12;
 const CRUMB_FADE_VP: number = 24;
-const NARROW_TOOLS_VP: number = 2 * Tokens.touchMin + 3 * Tokens.space1;
 const SKELETON_COUNT: number = 8;
 const SCAN_BATCH_THROTTLE_MS: number = 800;
 
@@ -107,12 +105,16 @@ export struct FolderContent {
   @Prop defaultEngine: 'avplayer' | 'mpv' = 'avplayer';
   @Prop @Watch('indexTiles') tiles: Array<VideoTileInfo> = [];
   @State private contentAlpha: number = 1;
+  @State private scrolled: boolean = false;
   @State private contentOffset: number = 0;
   private previousPath: string = '';
   private enterPending: boolean = false;
   @State private widthVp: number = initialWidthVp(); // first-frame guess; onAreaChange takes over
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @State private pulse: number = 1;
+  private searchFocused: boolean = false;
+  private focusOnExpand: boolean = false;
   @State private searchExpanded: boolean = false;
   @State @Watch('refreshPosterGroups') query: string = '';
   @State private moreMenuShown: boolean = false;
@@ -135,7 +137,7 @@ export struct FolderContent {
   onDeleted: (path: string, directory: boolean) => Promise<void> = async () => {};
   onFilesChanged: (deleted: boolean) => void = () => {};
   onOpenFolder: (path: string) => void = () => {};
-  onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined) => void = () => {};
+  onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined, posterFile?: string) => void = () => {};
   onNavigate: (path: string) => void = () => {};
   onPlay: (relativePath: string) => void = () => {};
   onPlayWith: (relativePath: string, engine: 'avplayer' | 'mpv') => void = () => {};
@@ -259,6 +261,30 @@ export struct FolderContent {
   private restoreScrollOffset(): void {
     const y: number = this.scrollOffsets.get(this.scrollKey()) ?? 0;
     try { this.bodyScroller.scrollTo({ xOffset: 0, yOffset: y, animation: false }); } catch (_) {}
+  }
+
+  // Only handle events bubbling from this folder, outside text editing and modal UI.
+  private folderShortcut(event: KeyEvent): boolean {
+    if (event.type !== KeyType.Down || this.searchFocused || this.navigationOnly() || this.copyTargetOpen ||
+      this.fileActionBusy || this.moreMenuShown || this.sortMenuShown || this.layoutMenuShown ||
+      !event.getModifierKeyState?.(['Ctrl']) || event.getModifierKeyState?.(['Shift']) ||
+      event.getModifierKeyState?.(['Alt'])) return false;
+    if (event.keyCode === KeyCode.KEYCODE_A && this.selectionMode) {
+      this.selectedPaths = this.scopePaths.slice();
+      return true;
+    }
+    if (event.keyCode !== KeyCode.KEYCODE_F || this.selectionMode) return false;
+    if (this.isCompactTools() && !this.searchExpanded) {
+      this.focusOnExpand = true;
+      this.openSearch();
+    } else {
+      this.getUIContext().getFocusController().requestFocus('folder-search');
+    }
+    return true;
+  }
+
+  private openSearch(): void {
+    this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.searchExpanded = true; });
   }
 
   private closeSearch(): void {
@@ -416,6 +442,7 @@ export struct FolderContent {
 
   pathChanged(): void {
     this.saveScrollOffset(this.previousPath);
+    this.scrolled = false;
     this.exitSelection();
     this.closeCopyTarget();
     this.posterNetworkFailed = false;
@@ -437,6 +464,7 @@ export struct FolderContent {
   statusChanged(): void {
     this.checkFallback();
     if (this.status === 'ready' && this.enterPending) this.playEnter();
+    if (this.status !== 'ready') this.scrolled = false;
     if (this.navigationOnly()) this.exitSelection();
     this.refreshChildViews();
   }
@@ -448,6 +476,7 @@ export struct FolderContent {
   }
 
   rootChanged(): void {
+    this.scrolled = false;
     this.exitSelection();
     this.dropPosterSession();
     this.posterNetworkFailed = false;
@@ -457,6 +486,7 @@ export struct FolderContent {
   }
 
   layoutChanged(): void {
+    this.scrolled = false;
     if (this.layoutNow() !== 'poster') this.posterNetworkFailed = false;
     this.contentAlpha = 0;
     this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => { this.contentAlpha = 1; });
@@ -926,23 +956,10 @@ export struct FolderContent {
   }
 
   @Builder
-  private backButton() {
-    Row() {
-      SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([Tokens.text])
+  private headerButton(symbol: Resource, label: string, action: () => void) {
+    TouchLightButton({ fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: label, onTap: action, lightGroup: 'folder-bar' }) {
+      SymbolGlyph(symbol).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
     }
-    .width('100%').height('100%').justifyContent(FlexAlign.Center)
-    .accessibilityText('返回')
-    .onClick(() => this.onBack())
-  }
-
-  @Builder
-  private sidebarButton() {
-    Row() {
-      SymbolGlyph($r('sys.symbol.line_3_horizontal')).fontSize(20).fontColor([Tokens.text])
-    }
-    .width('100%').height('100%').justifyContent(FlexAlign.Center)
-    .accessibilityText('显示侧栏')
-    .onClick(() => this.onShowSidebar())
   }
 
   private onRefreshingChanged(): void {
@@ -959,7 +976,10 @@ export struct FolderContent {
   }
 
   private isCompactTools(): boolean {
-    return this.widthVp < 560;
+    // Two outer insets, two gaps and room for the title before showing the inline search.
+    const leading: number = this.showBack || this.showSidebarButton ? HEADER_VP + Tokens.space3 : 0;
+    const actions: number = this.isNetwork ? TWO_ACTIONS_VP : THREE_ACTIONS_VP;
+    return this.widthVp < leading + 4 * Tokens.space3 + 2 * HEADER_VP + SEARCH_VP + actions;
   }
 
   private compactItems(): Array<MenuElement> {
@@ -969,12 +989,15 @@ export struct FolderContent {
   @Builder
   private searchCapsule() {
     Row({ space: Tokens.space2 }) {
-      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([Tokens.textSecondary])
+      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(19).fontWeight(FontWeight.Medium).fontColor([Tokens.textSecondary])
       TextInput({ placeholder: this.layoutNow() === 'poster' ? '搜索作品和剧集' : '搜索当前目录', text: this.query })
         .height(Tokens.touchMin)
         .layoutWeight(1)
         .backgroundColor(Color.Transparent)
         .padding({ left: 0, right: 0 })
+        .id('folder-search')
+        .onFocus(() => { this.searchFocused = true; })
+        .onBlur(() => { this.searchFocused = false; })
         .cancelButton({ style: CancelButtonStyle.INPUT })
         .onChange((value: string) => { this.query = value; })
     }
@@ -982,76 +1005,52 @@ export struct FolderContent {
     .padding({ left: Tokens.space4, right: Tokens.space3 })
   }
 
-  // Compact widths use search and overflow; wide widths pair a dedicated search capsule with a unified actions capsule.
   @Builder
   private toolsCapsule() {
-    Row({ space: Tokens.space1 }) {
+    Row({ space: Tokens.space2 }) {
       if (this.isCompactTools()) {
-        SymbolButton({ symbol: $r('sys.symbol.magnifyingglass'), a11yLabel: '搜索视频', onTap: () => {
-          this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.searchExpanded = true; });
-        } })
+        this.headerButton($r('sys.symbol.magnifyingglass'), '搜索视频', () => this.openSearch())
         Column() {
-          SymbolButton({ symbol: $r('sys.symbol.dot_grid_1x2'), a11yLabel: '更多', onTap: () => {
+          this.headerButton($r('sys.symbol.dot_grid_1x2'), '更多', () => {
             this.refreshKey();
             this.moreMenuShown = true;
-          } })
+          })
         }
         .bindMenu(this.moreMenuShown, this.compactItems(), {
-          systemMaterial: immersiveMenuMaterial(this.materialEnabled),
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
           onDisappear: () => { this.moreMenuShown = false; }
         })
       } else {
-        ImmersivePressSurface({
-          radius: Tokens.touchMin / 2,
-          fixedWidth: Tokens.touchMin,
-          fixedHeight: Tokens.touchMin,
-          a11yLabel: '刷新',
+        TouchLightButton({
+          fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '刷新', lightGroup: 'folder-bar',
           onTap: (): void => this.triggerButtonRefresh()
         }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([Tokens.text])
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
             .rotate({ angle: this.refreshSpin })
         }
         if (!this.isNetwork) {
           Column() {
-            ImmersivePressSurface({
-              radius: Tokens.touchMin / 2,
-              fixedWidth: Tokens.touchMin,
-              fixedHeight: Tokens.touchMin,
-              a11yLabel: '排序',
-              onTap: (): void => { this.sortMenuShown = !this.sortMenuShown; }
-            }) {
-              SymbolGlyph($r('sys.symbol.sort')).fontSize(22).fontColor([Tokens.text])
-            }
+            this.headerButton($r('sys.symbol.sort'), '排序', () => { this.sortMenuShown = !this.sortMenuShown; })
           }
-          .accessibilityText('排序')
           .bindMenu(this.sortMenuShown, this.sortItems(), {
             title: '排序',
-            systemMaterial: immersiveMenuMaterial(this.materialEnabled),
+            systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
             onDisappear: () => { this.sortMenuShown = false; }
           })
         }
         Column() {
-          ImmersivePressSurface({
-            radius: Tokens.touchMin / 2,
-            fixedWidth: Tokens.touchMin,
-            fixedHeight: Tokens.touchMin,
-            a11yLabel: '切换布局',
-            onTap: (): void => { this.refreshKey(); this.layoutMenuShown = !this.layoutMenuShown; }
-          }) {
-            SymbolGlyph(this.layoutNow() === 'list' ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'))
-              .fontSize(22).fontColor([Tokens.text])
-          }
+          this.headerButton(this.layoutNow() === 'list' ? $r('sys.symbol.list_bullet') : $r('sys.symbol.square_grid_2x2'),
+            '切换布局', () => { this.refreshKey(); this.layoutMenuShown = !this.layoutMenuShown; })
         }
-        .accessibilityText('切换布局')
         .bindMenu(this.layoutMenuShown, this.layoutItems(), {
           title: '布局',
-          systemMaterial: immersiveMenuMaterial(this.materialEnabled),
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
           onDisappear: () => { this.layoutMenuShown = false; }
         })
       }
     }
-    .width('100%').height('100%').alignItems(VerticalAlign.Center)
-    .padding(this.isCompactTools() ? { left: Tokens.space1, right: Tokens.space1 } : { left: Tokens.space2, right: Tokens.space2 })
+    .width(this.isCompactTools() || this.isNetwork ? TWO_ACTIONS_VP : THREE_ACTIONS_VP)
+    .height(HEADER_VP).flexShrink(0)
   }
 
   // Keep crumb hit areas within the path row so they cannot cover the title.
@@ -1101,7 +1100,8 @@ export struct FolderContent {
                 ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
                 : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
                 FolderTile({ name: f.name, folderCount: f.folderCount ?? -1, videoCount: this.folderVideoCount(f), onTap: () => this.onOpenFolder(f.path) })
-                  .bindContextMenu(this.folderMenu(f.path, f.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
               }
               .transition(TransitionEffect.OPACITY)
             }, (f: FolderEntry) => f.path)
@@ -1137,10 +1137,11 @@ export struct FolderContent {
                     }
                     .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
                     .accessibilityText('更多操作')
-                    .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                    .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                   }
                 }
-                .bindContextMenu(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
               }
             }, (v: VideoEntry) => this.entryKey(v.relativePath))
           }
@@ -1148,7 +1149,8 @@ export struct FolderContent {
           ForEach(this.shownFolders(), (f: FolderEntry) => {
             ListRow({ symbol: $r('sys.symbol.folder_fill'), title: f.name, trailing: this.folderVideoCount(f) >= 0 ? `${this.folderVideoCount(f)}` : undefined,
               selected: false, onTap: () => this.onOpenFolder(f.path) })
-                  .bindContextMenu(this.folderMenu(f.path, f.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
               .transition(TransitionEffect.OPACITY)
           }, (f: FolderEntry) => f.path)
           ForEach(this.shownVideos(), (v: VideoEntry) => {
@@ -1171,10 +1173,11 @@ export struct FolderContent {
                 }
                 .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
                 .accessibilityText('更多操作')
-                .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
               }
             }.width('100%')
-            .bindContextMenu(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+            .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+            .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
           }, (v: VideoEntry) => this.entryKey(v.relativePath))
         }
       }
@@ -1185,6 +1188,7 @@ export struct FolderContent {
     .width('100%')
     .height('100%')
     .scrollBar(BarState.Off)
+    .onDidScroll(() => { this.scrolled = this.bodyScroller.currentOffset().yOffset > 0; })
     .opacity(this.contentAlpha)
     .translate({ x: this.contentOffset })
     .renderGroup(true)
@@ -1257,6 +1261,14 @@ export struct FolderContent {
             Row({ space: Tokens.space2 }) {
               TextInput({ placeholder: this.layoutNow() === 'poster' ? '搜索作品和剧集' : '搜索当前目录', text: this.query }).layoutWeight(1).defaultFocus(true)
                 .height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                .id('folder-search')
+                .onFocus(() => { this.searchFocused = true; })
+                .onBlur(() => { this.searchFocused = false; })
+                .onAppear(() => {
+                  if (!this.focusOnExpand) return;
+                  this.focusOnExpand = false;
+                  this.getUIContext().getFocusController().requestFocus('folder-search');
+                })
                 .cancelButton({ style: CancelButtonStyle.INPUT })
                 .onChange((value: string) => { this.query = value; })
               Button('取消').height(Tokens.touchMin).onClick(() => this.closeSearch())
@@ -1268,16 +1280,20 @@ export struct FolderContent {
           .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }).animation({ curve: Motion.springList })))
       } else {
         if (this.showBack) {
-          Row() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.backButton() } }
-            .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
+          Row() {
+            this.headerButton($r('sys.symbol.chevron_left'), '返回', () => this.onBack())
+          }
+          .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
         }
         if (this.showSidebarButton) {
-          Row() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.sidebarButton() } }
+          Row() {
+            this.headerButton($r('sys.symbol.line_3_horizontal'), '显示侧栏', () => this.onShowSidebar())
+          }
             .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
             .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
               .combine(TransitionEffect.scale({ x: 0.85, y: 0.85 }).animation({ curve: Motion.springPanel })))
         }
-        Row() { // takes the space left of the tools capsule; the capsule inside hugs its content, left-aligned
+        Row() { // takes the space left of the tools; the capsule inside hugs its content, left-aligned
           GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, fitWidth: true, translucent: true, interactive: true }) { this.titleCapsule() }
         }
         .layoutWeight(1)
@@ -1285,11 +1301,10 @@ export struct FolderContent {
         .justifyContent(FlexAlign.Start)
         if (!this.navigationOnly()) {
           if (!this.isCompactTools()) {
-            Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.searchCapsule() } }
+            Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true, lightGroup: 'folder-bar' }) { this.searchCapsule() } }
               .width(SEARCH_VP).flexShrink(0).height(HEADER_VP)
           }
-          Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.toolsCapsule() } }
-            .width(this.isCompactTools() ? NARROW_TOOLS_VP : (this.isNetwork ? NETWORK_ACTIONS_VP : ACTIONS_VP)).flexShrink(0).height(HEADER_VP)
+          this.toolsCapsule()
         }
       }
     }
@@ -1352,7 +1367,8 @@ export struct FolderContent {
                 bottomPadding: this.bottomInset + Tokens.space6, openingVideoKey: this.openingVideoKey,
                 onVisible: (g: PosterGroup) => this.requestGroupPoster(g),
                 onHidden: (g: PosterGroup) => this.session?.cancelQueued(g.matchKey),
-                onDetail: (g: PosterGroup) => this.onOpenDetail(g, this.session?.matchOf(g.matchKey)),
+                onDetail: (g: PosterGroup, file?: string) => this.onOpenDetail(g, this.session?.matchOf(g.matchKey), file),
+                onScrolled: (value: boolean) => { this.scrolled = value; },
                 onFolder: (path: string) => this.onOpenFolder(path),
                 onPlay: (path: string) => this.onPlay(path),
                 menu: this.posterMenu.bind(this)
@@ -1402,8 +1418,9 @@ export struct FolderContent {
           .zIndex(2)
         }
       }
-      if (this.topInset > 0) { // HomePage skips its own top fade then; explicit zIndex keeps it above the list, below the capsules
-        Column().width('100%').height(this.topInset + Tokens.space6).zIndex(1).hitTestBehavior(HitTestMode.Transparent)
+      if (this.topInset > 0 || this.scrolled) {
+        Column().width('100%').height(this.scrolled ? this.barHeight + Tokens.space3 : this.topInset + Tokens.space6)
+          .animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }).zIndex(1).hitTestBehavior(HitTestMode.Transparent)
           .linearGradient({ direction: GradientDirection.Bottom, colors: [[Tokens.bg, 0.0], [Tokens.bgClear, 1.0]] })
       }
       this.topBar()
@@ -1411,6 +1428,7 @@ export struct FolderContent {
     }
     .width('100%')
     .height('100%')
+    .onKeyEvent((event: KeyEvent): boolean => this.folderShortcut(event))
     .onAreaChange((_old: Area, area: Area) => { this.widthVp = Number(area.width); })
   }
 }

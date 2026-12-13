@@ -107,6 +107,8 @@ export struct VideoTile {
       if (e.type === TouchType.Down) this.tapping = true;
       else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.tapping = false;
     })
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
     .onClick(() => this.onTap())
   }
 }

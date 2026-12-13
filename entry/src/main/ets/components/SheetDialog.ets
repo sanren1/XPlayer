@@ -1,7 +1,7 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
-import { GlassSurface, ImmersivePressSurface } from './GlassSurface';
+import { DialogCloseButton, GlassSurface } from './GlassSurface';
 
 // Panel for @CustomDialog bodies (open the controller with customStyle: true): title row with close, content, optional primary pill.
 @Component
@@ -35,16 +35,7 @@ export struct SheetDialog {
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
-            ImmersivePressSurface({
-              bgColor: Tokens.accentSoft,
-              radius: Tokens.touchMin / 2,
-              fixedWidth: Tokens.touchMin,
-              fixedHeight: Tokens.touchMin,
-              a11yLabel: '关闭',
-              onTap: (): void => this.onClose()
-            }) {
-              SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(18).fontColor([Tokens.text])
-            }
+            DialogCloseButton({ onClose: (): void => this.onClose() })
           }.width('100%').constraintSize({ minHeight: Tokens.touchMin }).padding({ left: Tokens.space2 }).flexShrink(0)
           Scroll() {
             Column() {
@@ -62,22 +53,10 @@ export struct SheetDialog {
                   .backgroundColor(Tokens.accentSoft).fontColor(Tokens.accent)
                   .enabled(this.primaryEnabled).onClick((): void => this.onSecondary())
               }
-              Row() {
-                ImmersivePressSurface({
-                  bgColor: this.primaryTone === 'danger' ? Tokens.dangerFill : Tokens.accentFill,
-                  radius: Tokens.touchMin / 2,
-                  fillWidth: true,
-                  fixedHeight: Tokens.touchMin,
-                  isEnabled: this.primaryEnabled,
-                  a11yLabel: this.primaryLabel,
-                  onTap: (): void => this.onPrimary()
-                }) {
-                  Text(this.primaryLabel)
-                    .fontSize(Tokens.fontBody)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Color.White)
-                }
-              }.layoutWeight(1)
+              Button(this.primaryLabel).layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontBody)
+                .fontWeight(FontWeight.Medium).fontColor(Color.White)
+                .backgroundColor(this.primaryTone === 'danger' ? Tokens.dangerFill : Tokens.accentFill)
+                .enabled(this.primaryEnabled).onClick((): void => this.onPrimary())
             }.width('100%').flexShrink(0)
           }
         }.padding(Tokens.space4).width('100%').height('auto')

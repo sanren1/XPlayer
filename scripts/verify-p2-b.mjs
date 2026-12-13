@@ -13,7 +13,7 @@ const packageProfile = JSON.parse(read('../entry/oh-package.json5'));
 assert.doesNotMatch(`${repository}\n${home}\n${ability}\n${JSON.stringify(moduleProfile)}`,
   /READ_IMAGEVIDEO|PhotoAccessHelper|requestPermissionsFromUser|system-videos/);
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),
-  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING']);
+  ['ohos.permission.INTERNET', 'ohos.permission.GET_NETWORK_INFO', 'ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.KEEP_BACKGROUND_RUNNING', 'ohos.permission.VIBRATE']);
 assert.doesNotMatch(JSON.stringify(moduleProfile) + JSON.stringify(packageProfile),
   /WRITE_IMAGEVIDEO|READ_MEDIA|WRITE_MEDIA/);
 

@@ -29,4 +29,38 @@ assert.match(overlay, /@State private hovered: boolean = false/);
 assert.match(overlay, /\.onHover\(/);
 assert.doesNotMatch(overlay, /private useNativeInteractive\(/);
 
+// Exercise the actual ArkTS handler without registering a window-wide shortcut.
+const { stripTypeScriptTypes } = await import('node:module');
+const folder = read('components/home/FolderContent.ets');
+const method = folder.slice(folder.indexOf('  private folderShortcut('), folder.indexOf('  private openSearch('));
+const Folder = Function('KeyType', 'KeyCode', 'return ' + stripTypeScriptTypes('class Folder {' + method + '}'))(
+  { Down: 1 }, { KEYCODE_A, KEYCODE_F });
+const state = Object.assign(new Folder(), {
+  navigationOnly: () => false, isCompactTools: () => true, scopePaths: ['a', 'b'],
+  openSearch() { this.searchExpanded = true; },
+  getUIContext() { return { getFocusController: () => ({ requestFocus: id => { this.focus = id; } }) }; }
+});
+const press = (keyCode, keys = ['Ctrl']) => state.folderShortcut({
+  type: 1, keyCode, getModifierKeyState: ([key]) => keys.includes(key)
+});
+assert.equal(press(KEYCODE_A), false);
+assert.equal(press(KEYCODE_F, []), false);
+assert.equal(press(KEYCODE_F, ['Ctrl', 'Shift']), false);
+assert.equal(press(KEYCODE_F), true);
+assert.equal(state.searchExpanded, true);
+assert.equal(press(KEYCODE_F), true);
+assert.equal(state.focus, 'folder-search');
+state.searchFocused = true;
+assert.equal(press(KEYCODE_F), false);
+assert.equal(press(KEYCODE_A), false);
+state.searchFocused = false;
+state.selectionMode = true;
+assert.equal(press(KEYCODE_F), false);
+state.copyTargetOpen = true;
+assert.equal(press(KEYCODE_A), false);
+state.copyTargetOpen = false;
+assert.equal(press(KEYCODE_A), true);
+assert.equal(press(KEYCODE_A), true);
+assert.deepEqual(state.selectedPaths, ['a', 'b']);
+
 console.log('P2-1 keyboard shortcuts & hover states passed.');

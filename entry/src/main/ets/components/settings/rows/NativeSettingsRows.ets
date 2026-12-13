@@ -1,3 +1,4 @@
+import type { MaterialLevelOption } from '../../../data/PreferencesModel';
 import { Tokens } from '../../../theme/Tokens';
 import { immersiveMenuMaterial } from '../../GlassSurface';
 
@@ -31,7 +32,7 @@ export function mpvEngineNoticeContent(onSwitchToMpv: () => void) {
       .fontSize(Tokens.fontCaption)
       .fontColor(Tokens.textSecondary)
       .layoutWeight(1)
-    Text('切至 MPV')
+    Button('切至 MPV')
       .fontSize(Tokens.fontCaption)
       .fontWeight(FontWeight.Medium)
       .fontColor(Tokens.accent)
@@ -93,7 +94,7 @@ export struct SelectRow {
   @Link selectedIndex: number;
   onChoice: (choice: SettingsChoice) => void = () => {};
   @State private menuOpen: boolean = false;
-  @State private active: boolean = false;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
 
   private visibleIndices(): number[] {
@@ -111,42 +112,40 @@ export struct SelectRow {
     }
   }
   build() {
-    Row({ space: 8 }) {
-      Text(this.title)
-        .fontSize(Tokens.fontBody)
-        .fontColor(Tokens.text)
-        .layoutWeight(1)
-      Row({ space: 6 }) {
-        Text(this.options[this.excludedIndices.includes(this.selectedIndex) ? 0 : this.selectedIndex] ?? '')
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 8 }) {
+        Text(this.title)
           .fontSize(Tokens.fontBody)
-          .fontColor(Tokens.textSecondary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        SymbolGlyph(this.usePage || this.options.length > 6
-          ? $r('sys.symbol.chevron_right')
-          : $r('sys.symbol.chevron_down'))
-          .fontSize(14)
-          .fontColor([Tokens.textSecondary])
+          .fontColor(Tokens.text)
+          .layoutWeight(1)
+        Row({ space: 6 }) {
+          Text(this.options[this.excludedIndices.includes(this.selectedIndex) ? 0 : this.selectedIndex] ?? '')
+            .fontSize(Tokens.fontBody)
+            .fontColor(Tokens.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          SymbolGlyph(this.usePage || this.options.length > 6
+            ? $r('sys.symbol.chevron_right')
+            : $r('sys.symbol.chevron_down'))
+            .fontSize(14)
+            .fontColor([Tokens.textSecondary])
+        }
+        .alignItems(VerticalAlign.Center)
+        .constraintSize({ maxWidth: '50%' })
+        .bindMenu(this.menuOpen, this.menu, {
+          placement: Placement.BottomRight,
+          systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
+          onDisappear: (): void => { this.menuOpen = false; }
+        })
       }
-      .alignItems(VerticalAlign.Center)
-      .constraintSize({ maxWidth: '50%' })
-      .bindMenu(this.menuOpen, this.menu, {
-        placement: Placement.BottomRight,
-        systemMaterial: immersiveMenuMaterial(this.materialEnabled),
-        onDisappear: (): void => { this.menuOpen = false; }
-      })
+      .width('100%')
+      .constraintSize({ minHeight: 56 })
+      .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }
-    .width('100%')
-    .constraintSize({ minHeight: 56 })
-    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-    .backgroundColor(this.active ? Tokens.separator : Color.Transparent)
-    .opacity(this.isEnabled ? 1 : 0.45)
+    .width('100%').height('auto').padding(0)
+    .backgroundColor(Color.Transparent)
+    .accessibilityText(this.title + ' ' + (this.options[this.excludedIndices.includes(this.selectedIndex) ? 0 : this.selectedIndex] ?? ''))
     .enabled(this.isEnabled)
-    .onHover((isHover: boolean): void => { this.active = isHover; })
-    .onTouch((e: TouchEvent): void => {
-      if (e.type === TouchType.Down) this.active = true;
-      else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.active = false;
-    })
     .onClick((): void => {
       if (!this.usePage && this.options.length <= 6) this.menuOpen = true;
       else {
@@ -172,9 +171,8 @@ export struct ListRow {
   @Prop danger: boolean = false;
   @Prop isEnabled: boolean = true;
   @Prop interactive: boolean = true;
-  @State private active: boolean = false;
   onTap: () => void = () => {};
-  build() {
+  @Builder private rowContent() {
     Row({ space: 8 }) {
       Column({ space: 4 }) {
         Text(this.title).fontSize(Tokens.fontBody)
@@ -192,15 +190,21 @@ export struct ListRow {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Tokens.textSecondary])
       }
     }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .backgroundColor(this.interactive && this.active ? Tokens.separator : Color.Transparent)
-      .opacity(this.isEnabled ? 1 : 0.45).enabled(this.isEnabled)
-      .onHover((isHover: boolean): void => { if (this.interactive) this.active = isHover; })
-      .onTouch((e: TouchEvent): void => {
-        if (!this.interactive) return;
-        if (e.type === TouchType.Down) this.active = true;
-        else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.active = false;
-      })
-      .onClick((): void => { if (this.interactive) this.onTap(); })
+  }
+
+  build() {
+    if (this.interactive) {
+      Button({ type: ButtonType.Normal }) {
+        this.rowContent()
+      }
+      .width('100%').height('auto').padding(0)
+      .backgroundColor(Color.Transparent)
+      .accessibilityText(this.title + ' ' + this.detail + ' ' + this.trailing)
+      .enabled(this.isEnabled)
+      .onClick((): void => this.onTap())
+    } else {
+      this.rowContent()
+    }
   }
 }
 

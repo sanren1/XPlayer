@@ -7,7 +7,7 @@ import { FolderTile } from './FolderTile';
 import { MaterialLevelOption } from '../../data/PreferencesModel';
 import { NarrowTab, folderTileSummary } from '../../data/HomePageModel';
 import { SidebarEntry } from './FloatingSidebar';
-import { immersiveMenuMaterial, initialWidthVp } from './HomeEntries';
+import { canUseMaterial, immersiveMenuMaterial, initialWidthVp } from './HomeEntries';
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { hdsMaterial, HdsTabs, HdsTabsFloatingStyle } from '@kit.UIDesignKit';
 
@@ -107,7 +107,7 @@ export struct NarrowHome {
     }
     .width(Tokens.touchMin).height(Tokens.touchMin)
     .accessibilityText('更多操作')
-    .bindMenu(this.itemMenu(kind, id), { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+    .bindMenu(this.itemMenu(kind, id), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
   }
 
   private hdsLevel(): hdsMaterial.MaterialLevel {
@@ -126,7 +126,7 @@ export struct NarrowHome {
       barSideMargin: sideMargin,
       barBottomMargin: this.bottomInset + Tokens.space3,
       gradientMask: { maskColor: Tokens.bg },
-      systemMaterialEffect: this.materialEnabled
+      systemMaterialEffect: canUseMaterial(this.materialEnabled, this.materialLevel)
         ? { materialType: hdsMaterial.MaterialType.IMMERSIVE, materialLevel: this.hdsLevel() }
         : undefined
     };
@@ -164,7 +164,8 @@ export struct NarrowHome {
                   VideoTile({ title: this.current(item).title, subtitle: this.openingContinueId === item.id ? '准备中 · 再点取消' : this.current(item).detail ?? '',
                     badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
                     showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
-                    .bindContextMenu(this.removeHistory(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                    .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                    .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                   this.cardMenuButton('continue', item.id)
                 }
               }
@@ -203,7 +204,8 @@ export struct NarrowHome {
                     summary: this.current(item).needsReauth === true ? '需要重新授权' : folderTileSummary(-1, this.current(item).count ?? 0),
                     onTap: () => { this.onSelectFolder(item.id); }
                   })
-                    .bindContextMenu(this.removeMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                    .bindContextMenuByResponseType(this.removeMenu(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                    .bindContextMenuByResponseType(this.removeMenu(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                   this.cardMenuButton('local', item.id)
                 } else {
                   FolderTile({
@@ -212,7 +214,8 @@ export struct NarrowHome {
                     summary: this.current(item).detail ?? '',
                     onTap: () => { this.onSelectServer(item.id); }
                   })
-                    .bindContextMenu(this.serverMenu(item.id), ResponseType.LongPress, { systemMaterial: immersiveMenuMaterial(this.materialEnabled) })
+                    .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                    .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                   this.cardMenuButton('network', item.id)
                 }
               }

@@ -6,7 +6,7 @@ import { BangumiSubjectResult, pickBangumiHint, pickBangumiStrictRating } from '
 
 const BANGUMI_SEARCH_URL: string = 'https://api.bgm.tv/v0/search/subjects?limit=5';
 const BANGUMI_TIMEOUT_MS: number = 8000;
-const BANGUMI_USER_AGENT: string = 'XPlayer/1.0.0 (HarmonyOS)';
+const BANGUMI_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
 
 export interface BangumiSubjectHint {
   readonly name: string;

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import {
   DETAIL_CACHE_TTL_MS,
   seasonImagesUrl,
@@ -82,6 +84,30 @@ const rd = (rel) => readFileSync(new URL('../entry/src/main/ets/' + rel, import.
   assert.match(page, /pickSeasonArt\(/);
   assert.match(page, /\.blur\(/);
   assert.match(page, /selectSeason[\s\S]*?refreshArt\(\)/);
+
+  const apply = page.slice(page.indexOf('private async applyArtPick'), page.indexOf('private async refreshArt'));
+  const art = runInNewContext(stripTypeScriptTypes(`new class { ${apply} }`));
+  Object.assign(art, { alive: true, artSeq: 0, wallPoster: 'wall', entrySeasonIndex: 2, selectedSeasonIndex: 2 });
+  const images = { image: async path => path };
+  const season = { posterPath: 'season', backdropPath: 'still', backdropBlurred: false };
+  await art.applyArtPick(images, season, 'still');
+  assert.equal(art.posterFile, 'wall');
+  assert.equal(art.backdropFile, 'still');
+  art.selectedSeasonIndex = 1;
+  await art.applyArtPick(images, season, 'poster');
+  assert.equal(art.posterFile, 'season');
+  await art.applyArtPick({ image: async () => undefined }, season, 'poster');
+  assert.equal(art.posterFile, 'wall');
+  const late = art.applyArtPick(images, season, 'poster');
+  art.selectedSeasonIndex = 2;
+  await art.applyArtPick(images, season, 'poster');
+  await late;
+  assert.equal(art.posterFile, 'wall');
+  assert.equal(art.backdropFile, 'wall');
+  assert.match(page, /payload\.match = match;\s*this\.wallPoster = undefined/);
+  art.wallPoster = undefined;
+  await art.applyArtPick(images, season, 'poster');
+  assert.equal(art.posterFile, 'season');
 
   // poster wall and recognition never use season posters
   for (const f of ['components/home/PosterWall.ets', 'components/home/PosterWallView.ets', 'media/PosterAggregateModel.ts', 'data/PosterMatchStore.ets']) {

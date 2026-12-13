@@ -66,15 +66,15 @@
     },
     {
       "name": "xp_glass_edge",
-      "value": "#190D264D"
+      "value": "#B8FFFFFF"
     },
     {
       "name": "xp_press_glow",
-      "value": "#303460C8"
+      "value": "#B8FFFFFF"
     },
     {
       "name": "xp_press_glow_mid",
-      "value": "#143460C8"
+      "value": "#48FFFFFF"
     },
     {
       "name": "xp_dialog_tint",

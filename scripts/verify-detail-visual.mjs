@@ -36,6 +36,7 @@ assert.match(page, /if \(this\.narrow\(\)\) \{[\s\S]*?Column[\s\S]*?\} else \{[\
 assert.match(page, /backdropFile/);
 assert.match(page, /TransitionEffect\.OPACITY\.animation/);
 assert.match(page, /ForEach\(\[this\.backdropFile as string\]/, 'background keyed by source so changes cross-fade');
-// unchanged: safe area, back button
-assert.match(page, /GlassSurface\(/);
+// Both controls own their touch feedback and use the dark detail palette.
+assert.match(page, /TouchLightButton\(\{\s*fixedWidth: Tokens.touchMin, fixedHeight: Tokens.touchMin, darkGlass: true,\s*a11yLabel: '返回'[\s\S]*?SymbolGlyph\(\$r\('sys\.symbol\.chevron_left'\)\)/);
+assert.match(page, /TouchLightButton\(\{\s*fixedHeight: Tokens.touchMin, horizontalPadding: Tokens.space3, darkGlass: true,\s*a11yLabel: '重新匹配'.*this\.openRematch\(\)/);
 assert.match(page, /expandSafeArea\(\[SafeAreaType\.SYSTEM\], \[SafeAreaEdge\.TOP, SafeAreaEdge\.BOTTOM\]\)/);
