@@ -31,13 +31,16 @@ export class PosterWallDataSource implements IDataSource {
   private rows: Array<PosterWallRow> = [];
   private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
   private readonly visible: Set<PosterWallRow> = new Set<PosterWallRow>();
+  private readonly rowsByMatch: Map<string, Array<PosterWallRow>> = new Map<string, Array<PosterWallRow>>();
   private readonly posters: Map<string, string | undefined> = new Map<string, string | undefined>();
   private readonly titles: Map<string, string | undefined> = new Map<string, string | undefined>();
   private tiles: ReadonlyMap<string, VideoTileInfo> = new Map<string, VideoTileInfo>();
   private frame: number = -1;
   private scope: string = '';
   private readonly aggregator: PosterAggregator = new PosterAggregator();
-  private index: Map<string, number> = new Map<string, number>();
+  private readonly index: Map<string, number> = new Map<string, number>();
+  private snapshot: PosterLayoutSnapshot | undefined = undefined;
+  private readonly changedArtwork: Set<string> = new Set<string>();
   private rawGroups: Array<PosterGroup> = [];
   private lastSearching: boolean = false;
   private groupTransform: ((groups: ReadonlyArray<PosterGroup>) => Array<PosterGroup>) | undefined = undefined;
@@ -59,11 +62,10 @@ export class PosterWallDataSource implements IDataSource {
   hydrateFromSnapshot(scope: string, snapshot: PosterLayoutSnapshot): void {
     this.aggregator.cancel();
     this.scope = scope;
-    this.posters.clear();
+    this.resetArtwork();
     for (const key of Object.keys(snapshot.posters)) {
       this.posters.set(key, snapshot.posters[key]);
     }
-    this.titles.clear();
     for (const key of Object.keys(snapshot.titles)) {
       this.titles.set(key, snapshot.titles[key]);
     }
@@ -73,7 +75,21 @@ export class PosterWallDataSource implements IDataSource {
   }
 
   exportSnapshot(kind: 'local' | 'server', rootId: string, path: string): PosterLayoutSnapshot | undefined {
-    if (this.rawGroups.length === 0) return undefined;
+    if (this.rawGroups.length === 0 || this.scope !== `${rootId}|${path}`) return undefined;
+    // Cache writes are debounced. Patch the pending records only at export, never while filtering.
+    const previous: PosterLayoutSnapshot | undefined = this.snapshot;
+    if (previous !== undefined && previous.groups === this.rawGroups && previous.kind === kind) {
+      this.changedArtwork.forEach((key: string): void => {
+        const file: string | undefined = this.posters.get(key);
+        const title: string | undefined = this.titles.get(key);
+        if (file) previous.posters[key] = file;
+        if (title) previous.titles[key] = title;
+      });
+      this.changedArtwork.clear();
+      previous.updatedAt = Date.now();
+      return previous;
+    }
+    this.changedArtwork.clear();
     const posters: Record<string, string> = {};
     this.posters.forEach((file: string | undefined, key: string): void => {
       if (file !== undefined && file.length > 0) posters[key] = file;
@@ -82,7 +98,7 @@ export class PosterWallDataSource implements IDataSource {
     this.titles.forEach((title: string | undefined, key: string): void => {
       if (title !== undefined && title.length > 0) titles[key] = title;
     });
-    return {
+    this.snapshot = {
       version: POSTER_LAYOUT_CACHE_VERSION,
       scopeKey: `${rootId}|${path}`,
       kind,
@@ -93,6 +109,7 @@ export class PosterWallDataSource implements IDataSource {
       posters,
       titles
     };
+    return this.snapshot;
   }
 
   hasMergeCandidate(matchOf: (key: string) => PosterMatch | undefined): boolean {
@@ -127,8 +144,7 @@ export class PosterWallDataSource implements IDataSource {
       this.scope = scope;
       this.rawGroups = [];
       this.lastSearching = false;
-      this.posters.clear();
-      this.titles.clear();
+      this.resetArtwork();
     }
     this.aggregator.submit({ kind, root, path, view, children }, (groups: Array<PosterGroup>): void => {
       if (scope === this.scope) {
@@ -146,28 +162,42 @@ export class PosterWallDataSource implements IDataSource {
     const recognized: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'tv' || g.kind === 'movie');
     const folders: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-folder');
     const videos: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-video');
-    const previous: Map<string, PosterWallRow> = new Map<string, PosterWallRow>();
-    this.rows.forEach((row: PosterWallRow): void => { previous.set(row.id, row); });
+    // Applying the latest tile map here supersedes any pending progress refresh.
+    clearTimeout(this.frame);
+    this.frame = -1;
+    this.rowsByMatch.clear();
+    const reuse = (id: string): PosterWallRow => {
+      const at: number | undefined = this.index.get(id);
+      return at === undefined ? new PosterWallRow(id) : this.rows[at];
+    };
     const next: Array<PosterWallRow> = [];
     const append = (g: PosterGroup): void => {
-      const row: PosterWallRow = previous.get(g.id) ?? new PosterWallRow(g.id);
-      row.group = g;
-      this.updateImages(row);
+      const row: PosterWallRow = reuse(g.id);
+      if (row.group !== g) row.group = g;
+      if (g.kind === 'movie' || g.kind === 'tv') {
+        const matches: Array<PosterWallRow> | undefined = this.rowsByMatch.get(g.matchKey);
+        if (matches === undefined) this.rowsByMatch.set(g.matchKey, [row]);
+        else matches.push(row);
+      }
+      this.updateArtwork(row);
+      this.updateProgress(row);
       next.push(row);
     };
     recognized.forEach(append);
     if (recognized.length > 0 && folders.length + videos.length > 0) {
-      next.push(previous.get('other-files') ?? new PosterWallRow('other-files'));
+      next.push(reuse('other-files'));
     }
     folders.forEach(append);
     videos.forEach(append);
-    if (next.length === 0 && searching) next.push(previous.get('empty-search') ?? new PosterWallRow('empty-search'));
+    if (next.length === 0 && searching) next.push(reuse('empty-search'));
     const reordered: boolean = next.length !== this.rows.length ||
       next.some((row: PosterWallRow, i: number): boolean => row !== this.rows[i]);
     this.rows = next;
-    this.index = new Map<string, number>();
-    next.forEach((row: PosterWallRow, i: number): void => { this.index.set(row.id, i); });
-    if (reordered) this.listeners.forEach((listener: DataChangeListener): void => listener.onDataReloaded());
+    if (reordered) {
+      this.index.clear();
+      next.forEach((row: PosterWallRow, i: number): void => { this.index.set(row.id, i); });
+      this.listeners.forEach((listener: DataChangeListener): void => listener.onDataReloaded());
+    }
     recordPosterMetric('POSTER_BATCH_APPLY', Date.now() - start, next.length);
   }
 
@@ -196,27 +226,38 @@ export class PosterWallDataSource implements IDataSource {
 
   setTiles(tiles: ReadonlyMap<string, VideoTileInfo>): void {
     this.tiles = tiles;
-    this.scheduleImages();
+    if (this.frame >= 0) return;
+    this.frame = setTimeout((): void => {
+      this.frame = -1;
+      this.rows.forEach((row: PosterWallRow): void => this.updateProgress(row));
+    }, 16);
   }
 
   titleOf(key: string): string | undefined {
     return this.titles.get(key);
   }
 
-  setPoster(key: string, file: string | undefined): void {
+  setArtwork(key: string, file: string | undefined, title: string | undefined): void {
+    if (this.posters.get(key) === file && this.titles.get(key) === title) return;
+    // A removed field must disappear from the next serialized record.
+    if ((!file && this.posters.get(key) !== undefined) ||
+      (!title && this.titles.get(key) !== undefined)) this.snapshot = undefined;
+    if (this.snapshot !== undefined) this.changedArtwork.add(key);
     this.posters.set(key, file);
-    this.scheduleImages();
+    this.titles.set(key, title);
+    this.rowsByMatch.get(key)?.forEach((row: PosterWallRow): void => this.updateArtwork(row));
   }
 
-  setTitle(key: string, title: string | undefined): void {
-    this.titles.set(key, title);
-    this.scheduleImages();
+  private resetArtwork(): void {
+    this.snapshot = undefined;
+    this.changedArtwork.clear();
+    this.posters.clear();
+    this.titles.clear();
   }
 
   clearPosters(): void {
-    this.posters.clear();
-    this.titles.clear();
-    this.scheduleImages();
+    this.resetArtwork();
+    this.reapplyGroups();
   }
 
   /** A grouping still in flight belongs to a directory that is gone. */
@@ -231,15 +272,7 @@ export class PosterWallDataSource implements IDataSource {
     this.visible.clear();
   }
 
-  private scheduleImages(): void {
-    if (this.frame >= 0) return;
-    this.frame = setTimeout((): void => {
-      this.frame = -1;
-      this.rows.forEach((row: PosterWallRow): void => this.updateImages(row));
-    }, 16);
-  }
-
-  private updateImages(row: PosterWallRow): void {
+  private updateArtwork(row: PosterWallRow): void {
     const group: PosterGroup | undefined = row.group;
     if (group === undefined) return;
     const file: string | undefined = this.posters.get(group.matchKey);
@@ -249,6 +282,11 @@ export class PosterWallDataSource implements IDataSource {
     const title: string | undefined = localized !== undefined && qualifier !== undefined &&
       !localized.toLowerCase().includes(qualifier.toLowerCase()) ? `${localized}（${qualifier}）` : localized;
     if (row.title !== title) row.title = title;
+  }
+
+  private updateProgress(row: PosterWallRow): void {
+    const group: PosterGroup | undefined = row.group;
+    if (group === undefined) return;
     const path: string = group.video?.relativePath ?? group.seasons[0]?.episodes[0]?.video.relativePath ?? '';
     const info: VideoTileInfo | undefined = this.tiles.get(path);
     let badge: string | undefined = group.badge;
@@ -336,7 +374,8 @@ export struct PosterWallView {
     .columnsTemplate('1fr '.repeat(this.columns()).trim())
     .columnsGap(Tokens.space3)
     .rowsGap(Tokens.space3)
-    .cachedCount(2)
+    .cachedCount(2, true)
+    .clipContent(ContentClipMode.BOUNDARY)
     .padding({ left: Tokens.space4, right: Tokens.space4, top: this.topPadding, bottom: this.bottomPadding })
     .width('100%').height('100%')
     .onDidScroll(() => this.onScrolled(this.scroller.currentOffset().yOffset > 0))

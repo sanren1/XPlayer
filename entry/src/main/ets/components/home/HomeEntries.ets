@@ -15,8 +15,10 @@ import { baseName, formatTileDuration, continueCaption, tileAudioBadge, tileBadg
 import { MediaFacts } from '../../data/MediaInfoModel';
 import { BtProgressStore } from '../../data/BtProgressStore';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
-import { BtProgressEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
+import { BtProgressEntry, MediaServerContinueEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
+import { loadMediaServerContinueEntries } from '../../media/MediaServerBrowser';
 export { canUseMaterial, immersiveMenuMaterial } from '../GlassSurface';
+export { checkAutoAppUpdate } from '../../media/AppUpdateService';
 
 export interface HomeFolderEntries {
   readonly view: FolderView;
@@ -31,9 +33,10 @@ export function homeFolderEntries(raw: FolderView, location: BrowseLocation | un
   const field: 'name' | 'recent' = local && settings.sortField === 'recent' ? 'recent' : 'name';
   const videos: Array<VideoEntry> = sortVideos(raw.videos, field, settings.sortAscending ?? defaultAscending(field),
     (path: string): number | undefined => recordFor(path)?.lastPlayedAtMs);
+  const wantsPosterChildren: boolean = local && settings.homeLayout === 'poster' && (settings.posterWallEnabled ?? false);
   return {
     view: { folders: raw.folders, videos, exists: raw.exists },
-    childViews: local ? buildChildFolderViews(paths, raw.folders) : new Map<string, FolderView>(),
+    childViews: wantsPosterChildren ? buildChildFolderViews(paths, raw.folders) : new Map<string, FolderView>(),
     tiles: buildTiles(videos, recordFor, local ? facts : undefined, mediaIdFor)
   };
 }
@@ -45,16 +48,32 @@ export async function loadHomeHistory(context: common.UIAbilityContext, history:
   const remote: Promise<Array<NetworkProgressEntry>> = network.loadContinueEntries().catch((): Array<NetworkProgressEntry> => []);
   const bt: Promise<Array<BtProgressEntry>> = new BtProgressStore(context).loadAll().catch((): Array<BtProgressEntry> => []);
   const records: Array<PlaybackHistoryRecord> = ((await local).records ?? []).slice();
-  return { records, items: mergeContinueWatching(records, await remote, await bt) };
+  const remoteEntries: Array<NetworkProgressEntry> = await remote;
+  const btEntries: Array<BtProgressEntry> = await bt;
+  return { records, network: remoteEntries, bt: btEntries, items: mergeContinueWatching(records, remoteEntries, btEntries) };
 }
 
 export interface HomeHistory {
   readonly records: Array<PlaybackHistoryRecord>;
+  readonly network: Array<NetworkProgressEntry>;
+  readonly bt: Array<BtProgressEntry>;
   readonly items: Array<UnifiedContinueItem>;
+}
+
+export function loadMediaServerHistory(cacheDir: string, servers: ReadonlyArray<SavedServer>, base: HomeHistory,
+  isCurrent: () => boolean, onMerged: (items: Array<UnifiedContinueItem>) => void): Promise<void> {
+  return loadMediaServerContinueEntries(cacheDir, servers, isCurrent, (entries: Array<MediaServerContinueEntry>): void => {
+    if (isCurrent()) onMerged(mergeContinueWatching(base.records, base.network, base.bt, undefined, entries));
+  });
+}
+
+function isMediaServerContinue(item: UnifiedContinueItem): boolean {
+  return item.sourceKind === 'jellyfin' || item.sourceKind === 'emby';
 }
 
 export async function removeContinueItem(item: UnifiedContinueItem, context: common.UIAbilityContext,
   history: PlaybackHistoryStore, network: NetworkProgressStore): Promise<void> {
+  if (isMediaServerContinue(item)) return;
   if (item.networkKey !== undefined) await network.remove(item.networkKey);
   else if (item.btInfoHash !== undefined && item.btFileIndex !== undefined) {
     await new BtProgressStore(context).remove(item.btInfoHash, item.btFileIndex);
@@ -64,6 +83,7 @@ export async function removeContinueItem(item: UnifiedContinueItem, context: com
 export async function clearContinueItems(items: ReadonlyArray<UnifiedContinueItem>, context: common.UIAbilityContext,
   history: PlaybackHistoryStore, network: NetworkProgressStore): Promise<void> {
   for (const item of items) {
+    if (isMediaServerContinue(item)) continue;
     await removeContinueItem(item, context, history, network);
   }
 }
@@ -72,10 +92,15 @@ export function continueEntries(records: ReadonlyArray<UnifiedContinueItem>, fac
   frames: ReadonlyMap<string, string>): Array<SidebarEntry> {
   return records.map((item: UnifiedContinueItem): SidebarEntry => {
     const uri: string | undefined = item.localUri;
-    const badge: string = item.sourceKind === 'local' ? '' : item.sourceKind === 'webdav' ? 'WebDAV' : item.sourceKind.toUpperCase();
+    const badge: string = item.sourceKind === 'local' ? '' :
+      item.sourceKind === 'webdav' ? 'WebDAV' :
+      item.sourceKind === 'jellyfin' ? 'Jellyfin' :
+      item.sourceKind === 'emby' ? 'Emby' : item.sourceKind.toUpperCase();
     const caption = continueCaption(item.title, item.positionMs, item.durationMs);
-    return { id: item.id, title: caption.title, badge, detail: caption.detail,
+    const entry: SidebarEntry = { id: item.id, title: caption.title, badge, detail: caption.detail, removable: !isMediaServerContinue(item),
       thumbPath: uri === undefined ? undefined : frames.get(uri) ?? facts.get(uri)?.thumbPath, progress: item.progress };
+    if (entry.thumbPath === undefined && item.thumbPath !== undefined) entry.thumbPath = item.thumbPath;
+    return entry;
   });
 }
 

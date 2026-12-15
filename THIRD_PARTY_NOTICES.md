@@ -187,3 +187,13 @@ The `libxplayer_smb.so` size and SHA-256 above come from a debug build and chang
 checksums. The OpenHarmony arm64 build links libtorrent and its bundled
 try_signal code, plus LibreSSL libssl and libcrypto, into `libxplayer_torrent.so` and uses Boost headers.
 Their notices ship in `entry/src/main/resources/rawfile/licenses/`.
+
+### Jellyfin / Emby protocol references
+
+XPlayer's media server client (`entry/src/main/ets/media/MediaServerCore.ts`, `MediaServerClient.ets`, `MediaServerPlaybackLease.ets`, `MediaServerProgressSync.ets`) is implemented cleanly from scratch on `@ohos.net.http` with zero third-party network packages. API contract conventions, authentication headers, direct-stream URLs and playback reporting flows drew reference from:
+
+| Project | Source | Upstream license | Reference scope |
+|---|---|---|---|
+| OHPG FinSdk & FinVideo | <https://github.com/OHPG/FinSdk> | GPL-3.0 | HarmonyOS ArkTS Jellyfin/Emby API structure and auth conventions |
+| jellyfin-sdk-typescript | <https://github.com/jellyfin/jellyfin-sdk-typescript> | MPL-2.0 | Official OpenAPI routes, field naming and `MediaBrowser` auth header format |
+| jellyfin-mpv-shim | <https://github.com/jellyfin/jellyfin-mpv-shim> | GPL-3.0 | Direct play (`static=true`) stream endpoint and `/Sessions/Playing/*` progress reporting |

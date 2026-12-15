@@ -27,7 +27,7 @@ test('back reaches directory navigation while a folder error hides overlays', ()
 test('wide error views show a return button when the current directory has a parent', () => {
   const home = read('pages/HomePage');
   const content = block(home, 'private folderContent(');
-  assert.match(content, /showBack: narrow \|\| \(\(this\.status === 'error' \|\| this\.status === 'permission-required'\) &&\s*parentLocation\(this\.location\) !== undefined\),/);
+  assert.match(content, /showBack: narrow \|\| parentLocation\(this\.location\) !== undefined,/);
   assert.match(content, /onBack: \(\) => \{ this\.onBackPress\(\); \}/);
   assert.match(block(home, '  onBackPress()'), /if \(parent !== undefined\) void this\.open\(parent\);/);
 });

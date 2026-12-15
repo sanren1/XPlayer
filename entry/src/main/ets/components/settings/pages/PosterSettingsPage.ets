@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE } from '../../../media/TmdbModel';
 import { Tokens } from '../../../theme/Tokens';
 import { ListRow, SelectRow, SettingsChoice, SwitchRow, settingsGroupHeader } from '../rows/NativeSettingsRows';
@@ -15,6 +16,7 @@ export struct PosterSettingsPage {
   @Prop tmdbKeySet: boolean = false;
   @Prop tmdbTestStatus: string = '';
   @Prop posterCacheText: string = '';
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   onChoice: (choice: SettingsChoice) => void = () => {};
   displayHost: (url: string) => string = (url: string): string => url;
@@ -67,6 +69,6 @@ export struct PosterSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 }

@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { Tokens } from '../../../theme/Tokens';
 import {
   ListRow,
@@ -27,6 +28,7 @@ export struct PictureSettingsPage {
   @Link audioLang1: number;
   @Link audioLang2: number;
   @Prop subsection: string = '';
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   onChoice: (choice: SettingsChoice) => void = () => {};
   onSection: (section: string) => void = () => {};
@@ -42,7 +44,7 @@ export struct PictureSettingsPage {
   build() {
     List({ space: 0 }) {
       if (this.isAvPlayer) {
-        mpvEngineNotice(() => this.onSwitchToMpv())
+        mpvEngineNotice(this.getUIContext(), () => this.onSwitchToMpv())
       }
       if (this.subsection === 'audio') {
         settingsGroupHeader('首选音轨（MPV）')
@@ -72,6 +74,6 @@ export struct PictureSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 }

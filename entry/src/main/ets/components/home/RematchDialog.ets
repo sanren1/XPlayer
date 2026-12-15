@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { fileUri } from '@kit.CoreFileKit';
 import { TmdbCandidate } from '../../media/TmdbModel';
 import { Tokens } from '../../theme/Tokens';
@@ -37,6 +38,7 @@ struct CandidateRow {
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }
     .width('100%').constraintSize({ minHeight: Tokens.touchMin }).padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick(() => this.onPick())
   }
 }
@@ -99,6 +101,7 @@ export struct RematchDialog {
       Column({ space: Tokens.space2 }) {
         GroupCard() {
           TextInput({ placeholder: '片名或剧名', text: this.text })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .maxLength(100)
             .height(Tokens.touchMin)
             .fontColor(Tokens.text)
@@ -109,6 +112,7 @@ export struct RematchDialog {
             .onSubmit(() => { if (!this.loading) this.runSearch(); })
           RowDivider()
           TextInput({ placeholder: '年份', text: this.yearText })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .type(InputType.Number)
             .maxLength(4)
             .height(Tokens.touchMin)
@@ -125,6 +129,7 @@ export struct RematchDialog {
           Row({ space: Tokens.space2 }) {
             Text('搜索失败，请检查网络或配置').fontSize(Tokens.fontBody).fontColor(Tokens.danger).layoutWeight(1)
             Button('重试').height(Tokens.touchMin).fontSize(Tokens.fontBody).fontColor(Tokens.accent)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .backgroundColor(Tokens.accentSoft).onClick(() => this.runSearch())
           }.width('100%').padding({ left: Tokens.space4, right: Tokens.space2 })
         } else if (this.results !== undefined && this.results.length === 0) {
@@ -149,6 +154,7 @@ export struct RematchDialog {
           }.constraintSize({ maxHeight: 360 }).width('100%').scrollBar(BarState.Off)
         }
         Button('不显示海报')
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .width('100%').height(Tokens.touchMin)
           .fontSize(Tokens.fontBody).fontColor(Tokens.danger)
           .backgroundColor(Color.Transparent)

@@ -7,6 +7,7 @@
     "deviceTypes": ["tablet"],
     "deliveryWithInstall": true,
     "installationFree": false,
+    "compressNativeLibs": true,
     "pages": "$profile:main_pages",
     "metadata": [
       {

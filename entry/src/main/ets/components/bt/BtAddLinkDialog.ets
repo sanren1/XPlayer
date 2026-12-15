@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import pasteboard from '@ohos.pasteboard';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
@@ -166,6 +167,7 @@ export struct BtAddLinkDialog {
             })
         }
         Button(this.torrentName !== '' ? this.torrentName : '打开 .torrent 文件', { type: ButtonType.Capsule })
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .width('100%').height(Tokens.touchMin).backgroundColor(Tokens.accentSoft).fontColor(Tokens.accentFill)
           .enabled(!this.choosing).accessibilityText('打开 .torrent 文件').onClick((): void => { void this.pickTorrent(); })
         if (this.pasteHint.length > 0) {
@@ -176,10 +178,12 @@ export struct BtAddLinkDialog {
         }
         Row({ space: Tokens.space2 }) {
           Button('在线播放', { type: ButtonType.Capsule })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .layoutWeight(1).height(Tokens.touchMin).fontColor(Color.White).backgroundColor(Tokens.accentFill)
             .enabled(!this.choosing && (this.torrentName !== '' || this.parsed() !== undefined))
             .onClick((): void => this.submit('stream'))
           Button('下载到本地', { type: ButtonType.Capsule })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .layoutWeight(1).height(Tokens.touchMin).fontColor(Color.White).backgroundColor(Tokens.accentFill)
             .enabled(!this.choosing && (this.torrentName !== '' || this.parsed() !== undefined))
             .onClick((): void => this.submit('download'))

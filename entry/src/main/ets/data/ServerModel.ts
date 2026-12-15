@@ -1,4 +1,4 @@
-export type ServerProtocol = 'webdav' | 'ftp' | 'smb';
+export type ServerProtocol = 'webdav' | 'ftp' | 'smb' | 'jellyfin' | 'emby';
 type RemoteServerProtocol = 'ftp' | 'smb';
 
 /** A saved server's password lives only in the Asset Store under credentialAlias(). */
@@ -14,6 +14,9 @@ export interface SavedServer {
   readonly authType: 'basic' | 'digest';
   readonly share?: string;
   readonly domain?: string;
+  readonly serverUserId?: string;
+  readonly serverDeviceId?: string;
+  readonly apiPrefix?: string;
 }
 
 export interface ServerAddress {
@@ -24,8 +27,14 @@ export interface ServerAddress {
   readonly share?: string;
 }
 
-export const SAVED_SERVER_KEYS: ReadonlyArray<string> =
-  ['id', 'name', 'protocol', 'scheme', 'host', 'port', 'path', 'username', 'authType', 'share', 'domain'];
+export const SAVED_SERVER_KEYS: ReadonlyArray<string> = [
+  'id', 'name', 'protocol', 'scheme', 'host', 'port', 'path', 'username', 'authType',
+  'share', 'domain', 'serverUserId', 'serverDeviceId', 'apiPrefix'
+];
+
+export function isMediaServerProtocol(protocol: ServerProtocol): boolean {
+  return protocol === 'jellyfin' || protocol === 'emby';
+}
 
 export function getServerProtocol(server: SavedServer): ServerProtocol {
   return server.protocol === undefined ? 'webdav' : server.protocol;
@@ -33,6 +42,8 @@ export function getServerProtocol(server: SavedServer): ServerProtocol {
 
 export function serverProtocolLabel(server: SavedServer): string {
   const protocol: ServerProtocol = getServerProtocol(server);
+  if (protocol === 'jellyfin') return 'Jellyfin';
+  if (protocol === 'emby') return 'Emby';
   return protocol === 'smb' ? 'SMB' : protocol === 'ftp' ? 'FTP' : 'WebDAV';
 }
 
@@ -86,6 +97,21 @@ export function isValidSavedServer(s: SavedServer): boolean {
     return (s.scheme === 'http' || s.scheme === 'https') && !/[@:/\s]/.test(s.host) &&
       (s.authType === 'basic' || s.authType === 'digest') && s.share === undefined && s.domain === undefined;
   }
+  if (isMediaServerProtocol(protocol)) {
+    const validPath: boolean = s.path.startsWith('/') && !/[\s\u0000-\u001f\u007f?#\\]/.test(s.path);
+    const validUserId: boolean = s.serverUserId === undefined ||
+      (typeof s.serverUserId === 'string' && s.serverUserId.length > 0 &&
+        !/[\s\u0000-\u001f\u007f/\\?#]/.test(s.serverUserId));
+    const validDeviceId: boolean = s.serverDeviceId === undefined ||
+      (typeof s.serverDeviceId === 'string' && s.serverDeviceId.length > 0 &&
+        !/[\s\u0000-\u001f\u007f"\\]/.test(s.serverDeviceId));
+    const validApiPrefix: boolean = s.apiPrefix === undefined ||
+      (typeof s.apiPrefix === 'string' &&
+        (s.apiPrefix === '' || (s.apiPrefix.startsWith('/') && !/[\s\u0000-\u001f\u007f?#\\]/.test(s.apiPrefix))));
+    return (s.scheme === 'http' || s.scheme === 'https') && !/[@:/\s]/.test(s.host) &&
+      s.authType === 'basic' && s.share === undefined && s.domain === undefined &&
+      !/[\r\n\0]/.test(s.username) && validPath && validUserId && validDeviceId && validApiPrefix;
+  }
   if ((protocol !== 'ftp' && protocol !== 'smb') || s.scheme !== protocol || s.authType !== 'basic' ||
     !/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(s.host) || /[\r\n\0]/.test(s.username) ||
     normalizeRemotePath(s.path) === undefined) return false;
@@ -115,7 +141,10 @@ export function clearedServerForm(): ServerFormFields {
   return { host: '', port: '', path: '', share: '', domain: '', username: '', password: '', plainConfirmed: false };
 }
 
-export function defaultServerPort(scheme: string): number {
+export function defaultServerPort(scheme: string, protocol?: ServerProtocol): number {
+  if (protocol === 'jellyfin' || protocol === 'emby') {
+    return scheme === 'https' ? 443 : 8096;
+  }
   return scheme === 'https' ? 443 : scheme === 'ftp' ? 21 : scheme === 'smb' ? 445 : 80;
 }
 

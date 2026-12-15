@@ -6,6 +6,7 @@ import {
 } from '../media/OpenedMediaSource';
 import { OpenedMediaSource } from '../media/OpenedMediaSourceContract';
 import { WebDavPlaybackLeaseRegistry } from '../media/WebDavPlaybackLease';
+import { MediaServerPlaybackLeaseRegistry } from '../media/MediaServerPlaybackLease';
 import { btPlayerPlayback } from '../media/BtStreamSession';
 import { PlayerEngineId, PlayerSourceResolver } from './PlayerEngine';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
@@ -23,6 +24,9 @@ export class LocalMediaSourceResolver implements PlayerSourceResolver {
     if (WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri)) {
       return WebDavPlaybackLeaseRegistry.resolve(media);
     }
+    if (MediaServerPlaybackLeaseRegistry.isLeaseUri(media.uri)) {
+      return MediaServerPlaybackLeaseRegistry.resolve(media);
+    }
     if (btPlayerPlayback(media.uri) !== undefined) return { media, closeFd: false };
     const opened: PickerOpenedMediaSource = openPickedMediaSource(media.uri);
     const source: OpenedMediaSource = {
@@ -39,6 +43,7 @@ export class LocalMediaSourceResolver implements PlayerSourceResolver {
 
   async release(source: OpenedMediaSource): Promise<void> {
     if (await WebDavPlaybackLeaseRegistry.releaseSource(source)) return;
+    if (await MediaServerPlaybackLeaseRegistry.releaseSource(source)) return;
     const index: number = this.leases.findIndex((record: SourceLeaseRecord): boolean => record.source === source);
     if (index < 0) return;
     const record: SourceLeaseRecord = this.leases[index];

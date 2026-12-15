@@ -1,6 +1,13 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { MediaItem } from '../../media/MediaItem';
+import {
+  MEDIA_SERVER_QUALITY_PRESETS,
+  MediaServerQuality,
+  MediaServerQualityPreset,
+  getMediaServerQualityPreset
+} from '../../media/MediaServerCore';
 import { GlassSurface } from '../GlassSurface';
 import {
   ANIME4K_PRESETS,
@@ -76,7 +83,7 @@ function trackDetail(track: TrackDescriptor): string {
 }
 
 @Builder
-function menuHeader(title: string, showBack: boolean, onBack: () => void) {
+function menuHeader(title: string, showBack: boolean, onBack: () => void, ui: UIContext) {
   Row({ space: Tokens.space2 }) {
     if (showBack) {
       Button({ type: ButtonType.Circle }) {
@@ -84,8 +91,11 @@ function menuHeader(title: string, showBack: boolean, onBack: () => void) {
       }
       .width(Tokens.touchMin)
       .height(Tokens.touchMin)
+      .padding(0)
       .backgroundColor(Color.Transparent)
       .accessibilityText('返回上一级')
+      .stateEffect(false)
+      .attributeModifier(new TouchFeedback(ui))
       .onClick(() => onBack())
     }
     Text(title)
@@ -106,7 +116,7 @@ function menuDivider() {
 }
 
 @Builder
-function subPageEntry(title: string, detail: string, onTap: () => void) {
+function subPageEntry(title: string, detail: string, onTap: () => void, ui: UIContext) {
   Row({ space: Tokens.space2 }) {
     Column({ space: 2 }) {
       Text(title).fontSize(Tokens.fontBody).fontColor(MENU_TEXT).maxLines(1)
@@ -122,16 +132,12 @@ function subPageEntry(title: string, detail: string, onTap: () => void) {
   .constraintSize({ minHeight: Tokens.touchMin })
   .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
   .borderRadius(Tokens.radiusM)
-  .stateStyles({
-    normal: { .scale({ x: 1, y: 1 }).backgroundColor(Color.Transparent) },
-    pressed: { .scale({ x: 0.98, y: 0.98 }).backgroundColor('#18FFFFFF') }
-  })
-  .animation({ curve: Motion.springQuick })
+  .attributeModifier(new TouchFeedback(ui))
   .onClick(() => onTap())
 }
 
 @Builder
-function toolRow(icon: Resource, title: string, onTap: () => void) {
+function toolRow(icon: Resource, title: string, onTap: () => void, ui: UIContext) {
   Row({ space: Tokens.space3 }) {
     SymbolGlyph(icon).fontSize(20).fontColor([MENU_TEXT])
     Text(title).fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
@@ -140,11 +146,7 @@ function toolRow(icon: Resource, title: string, onTap: () => void) {
   .constraintSize({ minHeight: Tokens.touchMin })
   .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
   .borderRadius(Tokens.radiusM)
-  .stateStyles({
-    normal: { .scale({ x: 1, y: 1 }).backgroundColor(Color.Transparent) },
-    pressed: { .scale({ x: 0.98, y: 0.98 }).backgroundColor('#18FFFFFF') }
-  })
-  .animation({ curve: Motion.springQuick })
+  .attributeModifier(new TouchFeedback(ui))
   .onClick(() => onTap())
 }
 
@@ -219,7 +221,7 @@ export struct PlayerSubtitleMenu {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
         if (this.subPage === 'subtitle-external') {
           Column({ space: Tokens.space2 }) {
-            menuHeader('外挂字幕', true, () => this.onStepBack())
+            menuHeader('外挂字幕', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             Column({ space: Tokens.space3 }) {
               Text(this.trackSnapshot?.externalSubtitleMessage ?? '从系统文件选择器加载 SRT / ASS / SSA 字幕。')
@@ -232,6 +234,8 @@ export struct PlayerSubtitleMenu {
                 .enabled(this.mpvCommandsEnabled)
                 .backgroundColor(this.mpvCommandsEnabled ? Tokens.accentFill : MENU_PILL_BG)
                 .fontColor(this.mpvCommandsEnabled ? Color.White : MENU_TEXT_SEC)
+                .stateEffect(false)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onPickExternal())
             }
             .width('100%')
@@ -241,7 +245,7 @@ export struct PlayerSubtitleMenu {
           .transition(subPageTransition())
         } else if (this.subPage === 'subtitle-style') {
           Column({ space: Tokens.space2 }) {
-            menuHeader('字幕样式与延迟', true, () => this.onStepBack())
+            menuHeader('字幕样式与延迟', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             Column({ space: Tokens.space3 }) {
               Row() {
@@ -253,16 +257,22 @@ export struct PlayerSubtitleMenu {
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 100)))
                 Button('重置')
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && this.delayMs() !== 0)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustDelay(0))
                 Button('+100ms')
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 100)))
               }.width('100%')
               Row({ space: Tokens.space2 }) {
@@ -270,11 +280,15 @@ export struct PlayerSubtitleMenu {
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 500)))
                 Button('+500ms')
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 500)))
               }.width('100%')
 
@@ -287,16 +301,22 @@ export struct PlayerSubtitleMenu {
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) > SUBTITLE_SCALE_MIN_PERCENT)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustScale(Math.max(SUBTITLE_SCALE_MIN_PERCENT, (this.trackSnapshot?.subtitleScalePercent ?? 100) - SUBTITLE_SCALE_STEP_PERCENT)))
                 Button('100%')
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) !== 100)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustScale(100))
                 Button('+')
                   .layoutWeight(1).height(Tokens.touchMin)
                   .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) < SUBTITLE_SCALE_MAX_PERCENT)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustScale(Math.min(SUBTITLE_SCALE_MAX_PERCENT, (this.trackSnapshot?.subtitleScalePercent ?? 100) + SUBTITLE_SCALE_STEP_PERCENT)))
               }.width('100%')
 
@@ -308,6 +328,7 @@ export struct PlayerSubtitleMenu {
                     .fontSize(Tokens.fontCaption)
                     .fontColor(Tokens.accentOnDark)
                     .padding({ left: Tokens.space2 })
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => {
                       if (this.mpvCommandsEnabled) this.onAdjustFontSize(SUBTITLE_FONT_SIZE_DEFAULT);
                     })
@@ -350,6 +371,8 @@ export struct PlayerSubtitleMenu {
                     .enabled(this.mpvCommandsEnabled)
                     .backgroundColor(this.subtitleCodepage === cp ? Tokens.accentFill : MENU_PILL_BG)
                     .fontColor(Color.White)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick((): void => this.onSelectCodepage(cp))
                 }, (cp: string) => cp)
               }.width('100%')
@@ -361,7 +384,7 @@ export struct PlayerSubtitleMenu {
           .transition(subPageTransition())
         } else if (this.subPage === 'subtitle-secondary') {
           Column({ space: Tokens.space1 }) {
-            menuHeader('副字幕（双字幕）', true, () => this.onStepBack())
+            menuHeader('副字幕（双字幕）', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             Scroll() {
               Column({ space: Tokens.space1 }) {
@@ -380,6 +403,7 @@ export struct PlayerSubtitleMenu {
                 .borderRadius(Tokens.radiusM)
                 .backgroundColor(this.secondarySubtitleTrackId === null ? MENU_ACTIVE_BG : Color.Transparent)
                 .enabled(this.mpvCommandsEnabled)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onSelectSecondaryTrack(null))
 
                 if (this.subList() !== undefined && this.subList()!.tracks.length > 0) {
@@ -406,6 +430,7 @@ export struct PlayerSubtitleMenu {
                     .borderRadius(Tokens.radiusM)
                     .backgroundColor(track.id === this.secondarySubtitleTrackId ? MENU_ACTIVE_BG : Color.Transparent)
                     .enabled(this.mpvCommandsEnabled)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSelectSecondaryTrack(track.id))
                   }, (track: TrackDescriptor) => `sec-${track.id}`)
                 }
@@ -420,7 +445,7 @@ export struct PlayerSubtitleMenu {
           .transition(subPageTransition())
         } else {
           Column({ space: Tokens.space1 }) {
-            menuHeader('字幕', false, () => {})
+            menuHeader('字幕', false, () => {}, this.getUIContext())
             menuDivider()
             Scroll() {
               Column({ space: Tokens.space1 }) {
@@ -439,6 +464,7 @@ export struct PlayerSubtitleMenu {
                 .borderRadius(Tokens.radiusM)
                 .backgroundColor(this.trackSnapshot?.selectedSubtitleTrackId === null ? MENU_ACTIVE_BG : Color.Transparent)
                 .enabled(this.mpvCommandsEnabled)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onDisableSubtitle())
 
                 if (this.subList() !== undefined && this.subList()!.tracks.length > 0) {
@@ -464,6 +490,7 @@ export struct PlayerSubtitleMenu {
                     .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
                     .borderRadius(Tokens.radiusM)
                     .backgroundColor(track.id === this.trackSnapshot?.selectedSubtitleTrackId ? MENU_ACTIVE_BG : Color.Transparent)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSelectTrack(track.id))
                   }, (track: TrackDescriptor) => track.id)
                 } else {
@@ -480,14 +507,16 @@ export struct PlayerSubtitleMenu {
                     .width('100%').height(Tokens.touchMin).fontSize(Tokens.fontCaption)
                     .backgroundColor(Tokens.accentFill).fontColor(Color.White)
                     .margin({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space1 })
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSwitchToMpv())
                 }
                 subPageEntry('副字幕（双字幕）', this.secondaryLabel(),
-                  () => this.onOpenSubPage('subtitle-secondary'))
+                  () => this.onOpenSubPage('subtitle-secondary'), this.getUIContext())
                 subPageEntry('外挂字幕', this.mpvCommandsEnabled ? '加载 SRT / ASS / SSA' : '仅 MPV 可用',
-                  () => this.onOpenSubPage('subtitle-external'))
+                  () => this.onOpenSubPage('subtitle-external'), this.getUIContext())
                 subPageEntry('字幕样式与延迟', `字号 ${this.subtitleFontSize} · ${this.delayMs()} ms`,
-                  () => this.onOpenSubPage('subtitle-style'))
+                  () => this.onOpenSubPage('subtitle-style'), this.getUIContext())
               }
               .width('100%')
               .padding({ top: Tokens.space1, bottom: Tokens.space2 })
@@ -527,7 +556,7 @@ export struct PlayerAudioMenu {
   build() {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
         Column({ space: Tokens.space1 }) {
-          menuHeader('音轨', false, () => {})
+          menuHeader('音轨', false, () => {}, this.getUIContext())
           menuDivider()
           Scroll() {
             Column({ space: Tokens.space1 }) {
@@ -556,6 +585,7 @@ export struct PlayerAudioMenu {
                   .backgroundColor(track.id === this.trackSnapshot?.selectedAudioTrackId ? MENU_ACTIVE_BG : Color.Transparent)
                   .accessibilityDescription(track.source === 'external' ? '外挂音轨' : '')
                   .enabled(this.trackSnapshot?.commandStatus !== 'pending')
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onSelectTrack(track.id))
                 }, (track: TrackDescriptor) => track.id)
               } else {
@@ -586,16 +616,22 @@ export struct PlayerAudioMenu {
                 .layoutWeight(1).height(Tokens.touchMin)
                 .enabled(this.mpvEnabled && this.audioDelayMs > AUDIO_DELAY_MIN_MS)
                 .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                .stateEffect(false)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onSetAudioDelay(Math.max(AUDIO_DELAY_MIN_MS, this.audioDelayMs - AUDIO_DELAY_STEP_MS)))
               Button('重置')
                 .layoutWeight(1).height(Tokens.touchMin)
                 .enabled(this.mpvEnabled && this.audioDelayMs !== 0)
                 .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                .stateEffect(false)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onSetAudioDelay(0))
               Button(`+${AUDIO_DELAY_STEP_MS}ms`)
                 .layoutWeight(1).height(Tokens.touchMin)
                 .enabled(this.mpvEnabled && this.audioDelayMs < AUDIO_DELAY_MAX_MS)
                 .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                .stateEffect(false)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onSetAudioDelay(Math.min(AUDIO_DELAY_MAX_MS, this.audioDelayMs + AUDIO_DELAY_STEP_MS)))
             }.width('100%')
             if (this.mpvEnabled) {
@@ -612,6 +648,7 @@ export struct PlayerAudioMenu {
                   .fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.accentOnDark)
                   .padding({ left: Tokens.space3, right: Tokens.space3, top: 6, bottom: 6 })
                   .borderRadius(Tokens.radiusS).backgroundColor(MENU_PILL_BG)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onSwitchToMpv())
               }.width('100%').alignItems(VerticalAlign.Center)
             }
@@ -649,6 +686,7 @@ export struct PlayerEngineMenu {
     .borderRadius(Tokens.radiusM)
     .backgroundColor(id === this.engineId ? MENU_ACTIVE_BG : Color.Transparent)
     .opacity(this.switchable ? 1 : 0.4)
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick(() => {
       if (this.switchable) this.onSelect(id);
     })
@@ -670,13 +708,14 @@ export struct PlayerEngineMenu {
     .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
     .borderRadius(Tokens.radiusM)
     .backgroundColor(mode === this.decodeMode ? MENU_ACTIVE_BG : Color.Transparent)
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick(() => this.onSelectDecodeMode(mode))
   }
 
   build() {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: SPEED_MENU_WIDTH_VP }) {
         Column({ space: Tokens.space1 }) {
-          menuHeader('播放引擎', false, () => {})
+          menuHeader('播放引擎', false, () => {}, this.getUIContext())
           menuDivider()
           Column({ space: Tokens.space1 }) {
             this.engineRow('avplayer', 'AVPlayer')
@@ -715,7 +754,7 @@ export struct PlayerSpeedMenu {
   build() {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: SPEED_MENU_WIDTH_VP }) {
         Column({ space: Tokens.space1 }) {
-          menuHeader('倍速', false, () => {})
+          menuHeader('倍速', false, () => {}, this.getUIContext())
           menuDivider()
           Scroll() {
             Column({ space: Tokens.space1 }) {
@@ -734,6 +773,7 @@ export struct PlayerSpeedMenu {
                 .padding({ left: Tokens.space4, right: Tokens.space4 })
                 .borderRadius(Tokens.radiusM)
                 .backgroundColor(Math.abs(this.currentRate - rate) < 0.01 ? MENU_ACTIVE_BG : Color.Transparent)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onSelectRate(rate))
               }, (rate: number) => String(rate))
             }.width('100%')
@@ -756,7 +796,7 @@ export struct PlayerOrientationMenu {
   build() {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: SPEED_MENU_WIDTH_VP }) {
         Column({ space: Tokens.space1 }) {
-          menuHeader('画面方向', false, () => {})
+          menuHeader('画面方向', false, () => {}, this.getUIContext())
           menuDivider()
           ForEach(ORIENTATION_OPTIONS, (opt: PlayerDisplayOrientation) => {
             Row() {
@@ -773,6 +813,7 @@ export struct PlayerOrientationMenu {
             .padding({ left: Tokens.space4, right: Tokens.space4 })
             .borderRadius(Tokens.radiusM)
             .backgroundColor(this.currentOrientation === opt ? MENU_ACTIVE_BG : Color.Transparent)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .onClick(() => this.onSelectOrientation(opt))
           }, (opt: PlayerDisplayOrientation) => opt)
         }
@@ -809,13 +850,14 @@ export struct PlayerPlaylistMenu {
     .backgroundColor(index === this.currentIndex ? MENU_ACTIVE_BG : Color.Transparent)
     .accessibilitySelected(index === this.currentIndex)
     .enabled(!this.busy)
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick(() => this.onSelectIndex(index))
   }
 
   build() {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
         Column({ space: Tokens.space1 }) {
-          menuHeader('选集', false, () => {})
+          menuHeader('选集', false, () => {}, this.getUIContext())
           menuDivider()
           List({ initialIndex: Math.max(0, this.currentIndex) }) {
             ForEach(this.items.slice(), (item: MediaItem, index: number) => {
@@ -845,6 +887,8 @@ struct EnhanceOption {
       .backgroundColor(this.selected ? Tokens.accentFill : MENU_PILL_BG)
       .fontColor(Color.White)
       .accessibilitySelected(this.selected)
+      .stateEffect(false)
+      .attributeModifier(new TouchFeedback(this.getUIContext()))
       .onClick(() => this.onSelect())
   }
 }
@@ -865,7 +909,7 @@ export struct PlayerEnhanceMenu {
   build() {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
         Column({ space: Tokens.space2 }) {
-          menuHeader('画质增强', this.showBack, () => this.onStepBack())
+          menuHeader('画质增强', this.showBack, () => this.onStepBack(), this.getUIContext())
           menuDivider()
           Column({ space: Tokens.space3 }) {
             if (this.mpvActive) {
@@ -937,6 +981,8 @@ export struct PlayerMoreMenu {
   @Prop showEnhanceAction: boolean = false;
   @Prop showPipAction: boolean = false;
   @Prop engineLabel: string = '';
+  @Prop mediaServerQuality: MediaServerQuality | undefined = undefined;
+  onSelectMediaServerQuality: (quality: MediaServerQuality) => void = () => {};
   onOpenAudio: () => void = () => {};
   onOpenEngine: () => void = () => {};
   @Prop mpvToolsEnabled: boolean = false;
@@ -984,9 +1030,14 @@ export struct PlayerMoreMenu {
       }.width('100%')
       Row({ space: Tokens.space2 }) {
         Button('设为当前位置').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+          .stateEffect(false)
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .onClick(() => this.onIntroOutro(kind, false))
         Button('清除').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
-          .enabled(this.introOutroValue(kind) !== undefined).onClick(() => this.onIntroOutro(kind, true))
+          .enabled(this.introOutroValue(kind) !== undefined)
+          .stateEffect(false)
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .onClick(() => this.onIntroOutro(kind, true))
       }.width('100%')
     }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
   }
@@ -995,7 +1046,7 @@ export struct PlayerMoreMenu {
     PlayerMenuShell({ inSheet: this.inSheet, popupWidth: MENU_WIDTH_VP }) {
         if (this.subPage === 'more-chapters') {
           Column({ space: Tokens.space1 }) {
-            menuHeader('章节', true, () => this.onStepBack())
+            menuHeader('章节', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             List() {
               ForEach(this.chapters.slice(), (chapter: PlayerChapter) => {
@@ -1014,6 +1065,7 @@ export struct PlayerMoreMenu {
                   .borderRadius(Tokens.radiusM)
                   .backgroundColor(chapter.index === this.activeChapter ? MENU_ACTIVE_BG : Color.Transparent)
                   .accessibilitySelected(chapter.index === this.activeChapter)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onSelectChapter(chapter.index))
                 }
               }, (chapter: PlayerChapter) => String(chapter.index))
@@ -1024,7 +1076,7 @@ export struct PlayerMoreMenu {
           .transition(subPageTransition())
         } else if (this.subPage === 'more-intro-outro') {
           Column({ space: Tokens.space1 }) {
-            menuHeader('片头片尾', true, () => this.onStepBack())
+            menuHeader('片头片尾', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             this.introOutroRow('intro')
             this.introOutroRow('outro')
@@ -1033,7 +1085,7 @@ export struct PlayerMoreMenu {
           .transition(subPageTransition())
         } else if (this.subPage === 'more-info') {
           Column({ space: Tokens.space2 }) {
-            menuHeader('播放信息', true, () => this.onStepBack())
+            menuHeader('播放信息', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             Column({ space: Tokens.space2 }) {
               if (this.audioBadge !== '') {
@@ -1063,7 +1115,7 @@ export struct PlayerMoreMenu {
 
         } else if (this.subPage === 'more-sound') {
           Column({ space: Tokens.space1 }) {
-            menuHeader('声音', true, () => this.onStepBack())
+            menuHeader('声音', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             ForEach(VOLUME_BOOST_OPTIONS.slice(), (p: number) => {
               Row({ space: Tokens.space2 }) {
@@ -1078,6 +1130,7 @@ export struct PlayerMoreMenu {
               .borderRadius(Tokens.radiusM)
               .backgroundColor(this.boostPercent === p ? MENU_ACTIVE_BG : Color.Transparent)
               .accessibilitySelected(this.boostPercent === p)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .onClick(() => this.onSelectBoost(p))
             }, (p: number) => `${p}`)
             menuDivider()
@@ -1095,7 +1148,7 @@ export struct PlayerMoreMenu {
           .transition(subPageTransition())
         } else if (this.subPage === 'more-picture') {
           Column({ space: Tokens.space1 }) {
-            menuHeader('画面', true, () => this.onStepBack())
+            menuHeader('画面', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             Column({ space: Tokens.space3 }) {
               Column({ space: Tokens.space1 }) {
@@ -1107,6 +1160,8 @@ export struct PlayerMoreMenu {
                       .height(Tokens.touchMin)
                       .backgroundColor(this.aspectMode === opt ? Tokens.accentFill : MENU_PILL_BG)
                       .fontColor(Color.White)
+                      .stateEffect(false)
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
                       .onClick(() => this.onSetAspectMode(opt))
                   }, (opt: VideoAspectMode) => opt)
                 }.width('100%')
@@ -1121,6 +1176,8 @@ export struct PlayerMoreMenu {
                       .height(Tokens.touchMin)
                       .backgroundColor(this.orientation === opt ? Tokens.accentFill : MENU_PILL_BG)
                       .fontColor(Color.White)
+                      .stateEffect(false)
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
                       .onClick(() => this.onSetOrientation(opt))
                   }, (opt: PlayerDisplayOrientation) => opt)
                 }.width('100%')
@@ -1138,6 +1195,8 @@ export struct PlayerMoreMenu {
                         .fontSize(Tokens.fontCaption)
                         .backgroundColor(Math.abs(this.playbackRate - rate) < 0.01 ? Tokens.accentFill : MENU_PILL_BG)
                         .fontColor(Color.White)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
                         .onClick(() => this.onSelectRate(rate))
                     }, (rate: number) => String(rate))
                   }.width('100%')
@@ -1147,6 +1206,8 @@ export struct PlayerMoreMenu {
                 Button(`重置缩放（${this.zoomScale.toFixed(1)}×）`)
                   .width('100%').height(Tokens.touchMin)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onResetZoom())
               }
             }
@@ -1155,9 +1216,35 @@ export struct PlayerMoreMenu {
           }
           .width('100%')
           .transition(subPageTransition())
+        } else if (this.subPage === 'more-quality') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('画质', true, () => this.onStepBack(), this.getUIContext())
+            menuDivider()
+            ForEach(MEDIA_SERVER_QUALITY_PRESETS.slice(), (preset: MediaServerQualityPreset) => {
+              Row({ space: Tokens.space2 }) {
+                Text(preset.label)
+                  .fontSize(Tokens.fontBody)
+                  .fontColor(this.mediaServerQuality === preset.id ? Tokens.accentOnDark : MENU_TEXT)
+                  .layoutWeight(1)
+                if (this.mediaServerQuality === preset.id) {
+                  SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+                }
+              }
+              .width('100%')
+              .constraintSize({ minHeight: Tokens.touchMin })
+              .padding({ left: Tokens.space4, right: Tokens.space4 })
+              .borderRadius(Tokens.radiusM)
+              .backgroundColor(this.mediaServerQuality === preset.id ? MENU_ACTIVE_BG : Color.Transparent)
+              .accessibilitySelected(this.mediaServerQuality === preset.id)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .onClick(() => this.onSelectMediaServerQuality(preset.id))
+            }, (preset: MediaServerQualityPreset) => preset.id)
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(subPageTransition())
         } else if (this.subPage === 'more-tools') {
           Column({ space: Tokens.space1 }) {
-            menuHeader('工具', true, () => this.onStepBack())
+            menuHeader('工具', true, () => this.onStepBack(), this.getUIContext())
             menuDivider()
             if (this.canRepeatOne) {
               Row() {
@@ -1176,6 +1263,8 @@ export struct PlayerMoreMenu {
                     .layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
                     .backgroundColor(this.sleepMinutes === mins ? Tokens.accentFill : MENU_PILL_BG)
                     .fontColor(Color.White)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSelectSleepMinutes(mins))
                 }, (mins: number) => String(mins))
               }.width('100%')
@@ -1185,10 +1274,16 @@ export struct PlayerMoreMenu {
                 Text('A-B 循环').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                 Row({ space: Tokens.space2 }) {
                   Button('设 A').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSetAbA())
                   Button('设 B').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSetAbB())
                   Button('清除').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onClearAb())
                 }.width('100%')
               }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
@@ -1196,19 +1291,23 @@ export struct PlayerMoreMenu {
                 Text('逐帧').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                 Row({ space: Tokens.space2 }) {
                   Button('上一帧').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onFrameStep(false))
                   Button('下一帧').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onFrameStep(true))
                 }.width('100%')
               }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
-              toolRow($r('sys.symbol.camera_fill'), '截图', () => this.onCaptureScreenshot())
+              toolRow($r('sys.symbol.camera_fill'), '截图', () => this.onCaptureScreenshot(), this.getUIContext())
             }
           }
           .width('100%').padding({ bottom: Tokens.space2 })
           .transition(subPageTransition())
         } else {
           Column({ space: Tokens.space2 }) {
-            menuHeader('更多', false, () => {})
+            menuHeader('更多', false, () => {}, this.getUIContext())
             menuDivider()
             Scroll() {
               Column({ space: Tokens.space1 }) {
@@ -1244,29 +1343,33 @@ export struct PlayerMoreMenu {
                 .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space1 })
 
                 menuDivider()
+                if (this.mediaServerQuality !== undefined) {
+                  subPageEntry('画质', getMediaServerQualityPreset(this.mediaServerQuality).label,
+                    () => this.onOpenSubPage('more-quality'), this.getUIContext())
+                }
                 if (this.showCompactControls) {
-                  subPageEntry('音轨', this.audioBadge, () => this.onOpenAudio())
-                  subPageEntry('播放引擎', this.engineLabel, () => this.onOpenEngine())
+                  subPageEntry('音轨', this.audioBadge, () => this.onOpenAudio(), this.getUIContext())
+                  subPageEntry('播放引擎', this.engineLabel, () => this.onOpenEngine(), this.getUIContext())
                 }
                 if (this.boostEnabled) {
-                  subPageEntry('声音', '', () => this.onOpenSubPage('more-sound'))
+                  subPageEntry('声音', '', () => this.onOpenSubPage('more-sound'), this.getUIContext())
                 }
-                subPageEntry('画面', '', () => this.onOpenSubPage('more-picture'))
-                subPageEntry('工具', this.sleepMinutes === SLEEP_END_OF_EPISODE ? '播完本集' : (this.sleepMinutes > 0 ? `${this.sleepMinutes} 分` : (this.repeatOne ? '循环' : '')), () => this.onOpenSubPage('more-tools'))
+                subPageEntry('画面', '', () => this.onOpenSubPage('more-picture'), this.getUIContext())
+                subPageEntry('工具', this.sleepMinutes === SLEEP_END_OF_EPISODE ? '播完本集' : (this.sleepMinutes > 0 ? `${this.sleepMinutes} 分` : (this.repeatOne ? '循环' : '')), () => this.onOpenSubPage('more-tools'), this.getUIContext())
                 if (this.showEnhanceAction) {
-                  subPageEntry('画质增强', '', () => this.onOpenSubPage('more-enhance'))
+                  subPageEntry('画质增强', '', () => this.onOpenSubPage('more-enhance'), this.getUIContext())
                 }
                 if (this.showPipAction) {
-                  subPageEntry('画中画', '', () => this.onStartPip())
+                  subPageEntry('画中画', '', () => this.onStartPip(), this.getUIContext())
                 }
                 if (this.chapters.length > 0) {
-                  subPageEntry('章节', `${this.chapters.length} 章`, () => this.onOpenSubPage('more-chapters'))
+                  subPageEntry('章节', `${this.chapters.length} 章`, () => this.onOpenSubPage('more-chapters'), this.getUIContext())
                 }
                 if (this.introOutro !== undefined) {
-                  subPageEntry('片头片尾', '', () => this.onOpenSubPage('more-intro-outro'))
+                  subPageEntry('片头片尾', '', () => this.onOpenSubPage('more-intro-outro'), this.getUIContext())
                 }
                 subPageEntry('播放信息与色域', this.colorTag.length > 0 ? this.colorTag : this.infoLine,
-                  () => this.onOpenSubPage('more-info'))
+                  () => this.onOpenSubPage('more-info'), this.getUIContext())
               }.width('100%')
             }
             .width('100%').constraintSize(this.inSheet ? {} : { maxHeight: MENU_LIST_MAX_HEIGHT_VP }).scrollBar(BarState.Auto)

@@ -2,7 +2,7 @@
   <img src="AppScope/resources/base/media/app_icon.png" alt="XPlayer" width="108" height="108" />
   <h1>XPlayer</h1>
   <p>面向 HarmonyOS 平板的开源视频播放器。选一个本地文件夹就能开始播放，也可以把家里的 NAS、网络共享和本地视频放在同一个界面里浏览。</p>
-  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.0.1</code>　|　<a href="LICENSE">GPL-3.0</a></p>
+  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.1.0</code>　|　<a href="LICENSE">GPL-3.0</a></p>
   <p>
     <a href="#快速上手">快速上手</a> ·
     <a href="#海报墙与-tmdb-配置">海报墙与 TMDB</a> ·
@@ -16,7 +16,7 @@
 ## 快速上手
 
 1. **添加媒体**　从侧边栏选择「添加文件夹」，通过系统选择器授权。只想看一个视频时，选择「打开文件」即可。
-2. **连接服务器**　在「网络」下选择「添加服务器」，填写 WebDAV、FTP 或 SMB 连接信息。可以直接播放，也可以复制到已授权的本地目录。
+2. **连接服务器**　在「网络」下选择「添加服务器」，填写 WebDAV、FTP、SMB、Jellyfin 或 Emby 连接信息。支持原画直连、服务端转码以及复制到已授权的本地目录。
 3. **浏览和续播**　在文件夹中切换列表、卡片或海报墙。要自动匹配海报和剧集信息，请在「设置 → 海报墙」配置自己的 TMDB 凭据。下次打开应用时，可以从「继续观看」返回上次的播放位置。
 
 本地播放无需配置 TMDB、服务器或订阅源。

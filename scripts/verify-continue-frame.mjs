@@ -44,7 +44,11 @@ assert.ok(home.split('\n').length < 640);
 const page = rd('pages/PlayerPage.ets');
 const fn = page.match(/private captureContinueFrame\(\): void \{[\s\S]*?\n  \}\n/);
 assert.ok(fn, 'captureContinueFrame exists');
-assert.ok(fn[0].includes('WebDavPlaybackLeaseRegistry.isLeaseUri'), 'skips network lease uris');
+assert.ok(
+  fn[0].includes('WebDavPlaybackLeaseRegistry.isLeaseUri') ||
+    (fn[0].includes('this.isAnyNetworkLeaseUri(') && /isAnyNetworkLeaseUri\([\s\S]*?WebDavPlaybackLeaseRegistry\.isLeaseUri/.test(page)),
+  'skips network lease uris'
+);
 assert.ok(/\.catch\(\(\): void => \{\}\)/.test(fn[0]) && !/await /.test(fn[0]), 'fire-and-forget');
 assert.equal((page.match(/this\.captureContinueFrame\(\)/g) ?? []).length, 2, 'teardown + episode switch');
 assert.ok(!/await this\.captureContinueFrame/.test(page));

@@ -31,6 +31,7 @@ export class Tokens {
   static readonly bgClear: Resource = $r('app.color.xp_bg_clear');
   static readonly surface: Resource = $r('app.color.xp_surface');
   static readonly panel: Resource = $r('app.color.xp_panel');
+  static readonly panelClear: Resource = $r('app.color.xp_panel_clear');
   static readonly card: Resource = $r('app.color.xp_card');
   static readonly glass: Resource = $r('app.color.xp_glass');
   static readonly glassTint: Resource = $r('app.color.xp_glass_tint');
@@ -47,4 +48,5 @@ export class Tokens {
   static readonly scrim: Resource = $r('app.color.xp_scrim');
   static readonly scrimModal: Resource = $r('app.color.xp_scrim_modal');
   static readonly separator: Resource = $r('app.color.xp_separator');
+  static readonly sidebarShadow: Resource = $r('app.color.xp_sidebar_shadow');
 }

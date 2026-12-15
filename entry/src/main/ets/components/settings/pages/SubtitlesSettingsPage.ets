@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { Tokens } from '../../../theme/Tokens';
 import {
   ListRow,
@@ -28,6 +29,7 @@ const SUBTITLES_OFF: number = SUBTITLE_LANGUAGES.indexOf('off');
 @Component
 export struct SubtitlesSettingsPage {
   @Prop isAvPlayer: boolean = false;
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   @Link autoLoadSubtitles: boolean;
   @Link subFontSize: number;
@@ -120,7 +122,7 @@ export struct SubtitlesSettingsPage {
     Column({ space: 0 }) {
       if (this.isAvPlayer) {
         Column() {
-          mpvEngineNoticeContent(() => this.onSwitchToMpv())
+          mpvEngineNoticeContent(this.getUIContext(), () => this.onSwitchToMpv())
         }.width('100%').padding({ left: 16, right: 16 })
       }
       Column() {
@@ -140,16 +142,16 @@ export struct SubtitlesSettingsPage {
           ListItem() { SliderRow({ title: '阴影深度', unit: 'px', value: this.subShadowOffset, min: 0, max: 6, step: 1, isEnabled: !this.isAvPlayer }) }
           ListItem() { ListRow({ title: '恢复默认样式', action: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.confirmResetStyle() }) }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
-        .borderRadius(20).backgroundColor(Tokens.card).clip(true).clip(true)
-      }.width('100%').layoutWeight(1).padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
-    }.width('100%').height('100%')
+        .borderRadius(20).backgroundColor(Tokens.card).clip(true)
+      }.width('100%').layoutWeight(1).padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
+    }.width('100%').height('100%').padding({ top: this.topClearance })
   }
 
   @Builder
   private subtitleSettings() {
     List({ space: 0 }) {
       if (this.isAvPlayer) {
-        mpvEngineNotice(() => this.onSwitchToMpv())
+        mpvEngineNotice(this.getUIContext(), () => this.onSwitchToMpv())
       }
       if (this.subsection === 'subtitles') {
         settingsGroupHeader('首选字幕（MPV）')
@@ -179,7 +181,7 @@ export struct SubtitlesSettingsPage {
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 
   build() {

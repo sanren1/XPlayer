@@ -1,3 +1,4 @@
+import { TouchFeedback } from './TouchFeedback';
 import { Tokens } from '../theme/Tokens';
 
 @Component
@@ -23,6 +24,7 @@ export struct SegmentRow {
             .padding({ left: Tokens.space3, right: Tokens.space3, top: Tokens.space1, bottom: Tokens.space1 })
             .borderRadius(Tokens.radiusS)
             .backgroundColor(index === this.selectedIndex ? Tokens.accentSoft : Color.Transparent)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .onClick(() => {
               this.selectedIndex = index;
             })

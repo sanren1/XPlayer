@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { common } from '@kit.AbilityKit';
 import pasteboard from '@ohos.pasteboard';
 import type { TorrentFileInfo } from 'libxplayer_torrent.so';
@@ -43,6 +44,7 @@ export struct BtMoveStatus {
         Text(this.estimate(this.move.remainingSeconds)).fontColor(Tokens.textSecondary)
           .fontSize(Tokens.fontCaption).layoutWeight(1)
         Button(this.move.cancelling ? '正在取消' : '取消移动').height(44).fontColor(Tokens.accent)
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .backgroundColor(Color.Transparent).enabled(!this.move.cancelling).onClick(this.onCancel)
       }.width('100%')
     }.width('100%').padding(Tokens.space4)
@@ -140,6 +142,7 @@ export struct BtTaskDetailDialog {
                 LoadingProgress().width(24).height(24).color(Tokens.accent).accessibilityText('正在移动文件')
               } else if (this.snapshot.canChangeTarget || this.snapshot.task.state === 'completed') {
                 Button('修改').height(44).fontColor(Tokens.accent).backgroundColor(Color.Transparent)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .accessibilityText('修改保存目录').onClick((): void => {
                     if (this.snapshot?.task.state === 'completed') this.onMove(this.snapshot.task.savedLocalPaths.slice());
                     else if (this.snapshot?.canChangeTarget) this.onChangeTarget();

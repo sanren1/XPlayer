@@ -1,3 +1,5 @@
+import { LengthMetrics } from '@kit.ArkUI';
+import { TouchFeedback } from '../../TouchFeedback';
 import type { MaterialLevelOption } from '../../../data/PreferencesModel';
 import { common } from '@kit.AbilityKit';
 import { displayNameFromUri, LocalFolderRepository } from '../../../media/LocalFolderRepository';
@@ -36,6 +38,18 @@ struct ControlledSelectRow {
   @State private menuOpen: boolean = false;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  private touchFeedback: TouchFeedback | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  private ensureTouchFeedback(): TouchFeedback {
+    if (this.touchFeedback === undefined) {
+      this.touchFeedback = new TouchFeedback(this.getUIContext());
+    }
+    return this.touchFeedback;
+  }
 
   @Builder private menu() {
     Menu() {
@@ -47,7 +61,7 @@ struct ControlledSelectRow {
   }
 
   build() {
-    Button({ type: ButtonType.Normal }) {
+    Button({ type: ButtonType.Normal, stateEffect: false }) {
       Row({ space: 8 }) {
         Text(this.title).fontSize(Tokens.fontBody).fontColor(Tokens.text).layoutWeight(1)
         Row({ space: 6 }) {
@@ -64,6 +78,7 @@ struct ControlledSelectRow {
       }
       .width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }
+    .attributeModifier(this.ensureTouchFeedback())
     .width('100%').height('auto').padding(0)
     .backgroundColor(Color.Transparent)
     .accessibilityText(this.title + ' ' + (this.options[this.selectedIndex] ?? ''))
@@ -114,7 +129,8 @@ struct BtUrlDialog {
       if (this.normalized().length === 0) {
         Text('请输入有效的 HTTPS 地址').fontSize(Tokens.fontCaption).fontColor(Tokens.danger).padding(Tokens.space2)
       }
-      Button('恢复默认', { type: ButtonType.Capsule })
+      Button('恢复默认', { type: ButtonType.Capsule, stateEffect: false })
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
         .backgroundColor(Tokens.accentSoft).fontColor(Tokens.accent).height(Tokens.touchMin)
         .margin({ top: Tokens.space2 })
         .onClick((): void => { this.input = this.defaultUrl; })
@@ -155,6 +171,7 @@ export struct BtSettingsPage {
   @Prop useSystemProxy: boolean = false;
   @Prop prebufferMb: number = 2;
   @Prop narrow: boolean = false;
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   onPatch: (patch: PreferencesPatch) => void = () => {};
   onChoice: (choice: SettingsChoice) => void = () => {};
@@ -473,6 +490,6 @@ export struct BtSettingsPage {
           onTap: (): void => this.confirmClear() }) }
       }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
-    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 }

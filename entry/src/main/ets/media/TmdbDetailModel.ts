@@ -89,20 +89,8 @@ function parseGenres(raw: Object | undefined): Array<string> {
   return genres;
 }
 
-function pickLatestByTime(
-  candidates: ReadonlyArray<FlatEpisodeItem>
-): FlatEpisodeItem | undefined {
-  let best: FlatEpisodeItem | undefined = undefined;
-  let bestTime: number = -1;
-  for (const item of candidates) {
-    const rawTime: number | undefined = item.progress?.updatedAtMs;
-    const itemTime: number = rawTime !== undefined && Number.isFinite(rawTime) ? rawTime : -1;
-    if (best === undefined || itemTime > bestTime || (itemTime === bestTime && item.flatIndex > best.flatIndex)) {
-      best = item;
-      bestTime = itemTime;
-    }
-  }
-  return best;
+function validTimestamp(ts: number | undefined): number {
+  return ts !== undefined && Number.isFinite(ts) && ts > 0 ? ts : 0;
 }
 
 function makePlayAction(item: FlatEpisodeItem, resume: boolean): PrimaryPlayAction {
@@ -471,27 +459,70 @@ export function pickPrimaryEpisode(
   }
   if (flat.length === 0) return undefined;
 
-  const inProgress: Array<FlatEpisodeItem> = flat.filter((item: FlatEpisodeItem): boolean =>
-    item.progress !== undefined && !item.progress.completed && item.progress.positionMs > 0);
-  const latestInProgress: FlatEpisodeItem | undefined = pickLatestByTime(inProgress);
-  if (latestInProgress !== undefined) {
-    return makePlayAction(latestInProgress, true);
-  }
-
   const regular: Array<FlatEpisodeItem> = flat.filter((item: FlatEpisodeItem): boolean => item.season > 0);
   const queue: Array<FlatEpisodeItem> = regular.length > 0 ? regular : flat;
-  const allCompleted: boolean = queue.every((item: FlatEpisodeItem): boolean =>
-    item.progress !== undefined && item.progress.completed);
-  if (allCompleted) {
-    return makePlayAction(queue[0], false);
+
+  let latestInProgressIdx: number = -1;
+  let latestInProgressTime: number = -1;
+  let latestCompletedIdx: number = -1;
+  let latestCompletedTime: number = -1;
+  let furthestCompletedIdx: number = -1;
+
+  for (let i: number = 0; i < queue.length; i++) {
+    const progress: EpisodeProgress | undefined = queue[i].progress;
+    if (progress === undefined) continue;
+    const ts: number = validTimestamp(progress.updatedAtMs);
+    if (progress.completed) {
+      furthestCompletedIdx = i;
+      if (latestCompletedIdx < 0 || ts > latestCompletedTime || (ts === latestCompletedTime && i > latestCompletedIdx)) {
+        latestCompletedIdx = i;
+        latestCompletedTime = ts;
+      }
+    } else if (progress.positionMs > 0) {
+      if (latestInProgressIdx < 0 || ts > latestInProgressTime || (ts === latestInProgressTime && i > latestInProgressIdx)) {
+        latestInProgressIdx = i;
+        latestInProgressTime = ts;
+      }
+    }
   }
 
-  const completed: Array<FlatEpisodeItem> = queue.filter((item: FlatEpisodeItem): boolean =>
-    item.progress !== undefined && item.progress.completed);
-  const latestCompleted: FlatEpisodeItem | undefined = pickLatestByTime(completed);
-  if (latestCompleted !== undefined) {
-    const next: FlatEpisodeItem | undefined = queue.find((item: FlatEpisodeItem): boolean => item.flatIndex > latestCompleted.flatIndex);
-    if (next !== undefined) return makePlayAction(next, false);
+  let completedAnchorIdx: number = -1;
+  if (latestInProgressIdx >= 0) {
+    if (latestCompletedIdx >= 0) {
+      if (latestCompletedTime > 0 && latestInProgressTime > 0) {
+        if (latestCompletedTime > latestInProgressTime) {
+          completedAnchorIdx = latestCompletedIdx;
+        } else if (latestCompletedTime === latestInProgressTime && furthestCompletedIdx > latestInProgressIdx) {
+          completedAnchorIdx = furthestCompletedIdx;
+        }
+      } else if (furthestCompletedIdx > latestInProgressIdx) {
+        completedAnchorIdx = furthestCompletedIdx;
+      }
+    }
+    if (completedAnchorIdx < 0) {
+      return makePlayAction(queue[latestInProgressIdx], true);
+    }
+  } else if (latestCompletedIdx >= 0) {
+    completedAnchorIdx = latestCompletedIdx;
+  }
+
+  if (completedAnchorIdx >= 0) {
+    for (let i: number = completedAnchorIdx + 1; i < queue.length; i++) {
+      const progress: EpisodeProgress | undefined = queue[i].progress;
+      if (progress === undefined || !progress.completed) {
+        return makePlayAction(queue[i], progress !== undefined && progress.positionMs > 0);
+      }
+    }
+    if (latestInProgressIdx >= 0) {
+      return makePlayAction(queue[latestInProgressIdx], true);
+    }
+    for (let i: number = 0; i < queue.length; i++) {
+      const progress: EpisodeProgress | undefined = queue[i].progress;
+      if (progress === undefined || !progress.completed) {
+        return makePlayAction(queue[i], false);
+      }
+    }
+    return makePlayAction(queue[0], false);
   }
 
   return makePlayAction(queue[0], false);

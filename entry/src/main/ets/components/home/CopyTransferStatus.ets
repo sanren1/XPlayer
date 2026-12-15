@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { NetworkCopyManager } from '../../media/NetworkCopyManager';
 import { copyProgressText, CopyTransferView, EMPTY_COPY_TRANSFER } from '../../media/TransferCenterModel';
 import { Tokens } from '../../theme/Tokens';
@@ -22,7 +23,8 @@ export struct CopyTransferStatus {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(24)
           .fontColor([this.darkGlass ? Color.White : Tokens.textSecondary])
-      }.width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+      }.width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
         .enabled(!this.transfer.cancelling)
         .accessibilityText('取消复制').onClick((): void => NetworkCopyManager.cancelActive())
     }.width('100%').padding({ left: Tokens.space3, right: Tokens.space1, top: Tokens.space1, bottom: Tokens.space1 })

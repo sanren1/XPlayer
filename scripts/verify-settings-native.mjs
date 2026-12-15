@@ -139,6 +139,6 @@ assert.match(panel, /onClick\(\(\): void => this\.select\(index\)\)/, 'tapping a
 assert.match(panel, /this\.stack\.pushPath\(\{ name: 'subsection', param: route \}\)/, 'subpages still animate');
 assert.match(panel, /this\.stack\.pushPath\(\{ name: 'choice', param: route \}\)/, 'choice pages still animate');
 assert.match(panel, /systemTransition\(name === 'category' && this\.split \? NavigationSystemTransitionType\.NONE/, 'split category page has no system transition');
-assert.match(panel, /TransitionEffect\.scale\(\{ x: 0\.96, y: 0\.96 \}\)[\s\S]*?Motion\.springPanel/, 'panel fades and scales in as a whole');
+assert.match(panel, /this\.embedded \? TransitionEffect\.IDENTITY : dialogTransition\(true\)/, 'only floating settings use the panel transition');
 assert.match(panel, /Tokens\.scrimModal\)[\s\S]*?\.transition\(TransitionEffect\.OPACITY/, 'scrim fades');
 assert.match(readFileSync(new URL('../../pages/HomePage.ets', root), 'utf8'), /windowWidth: this\.windowWidth, windowHeight: this\.windowHeight/, 'HomePage passes the window size');

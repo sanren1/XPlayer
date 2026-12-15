@@ -1,3 +1,4 @@
+import { TouchFeedback } from './TouchFeedback';
 import { Tokens } from '../theme/Tokens';
 
 function colorNameForA11y(hex: string): string {
@@ -52,6 +53,7 @@ export struct ColorRow {
           .height(Tokens.touchMin)
           .accessibilityText(`${this.title} ${colorNameForA11y(hex)}`)
           .accessibilitySelected(this.selectedColor === hex)
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .onClick(() => {
             this.selectedColor = hex;
           })

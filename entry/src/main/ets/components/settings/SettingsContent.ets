@@ -18,6 +18,7 @@ import { Tokens } from '../../theme/Tokens';
 import { clearThumbnailCache } from '../../media/MediaInfoProbe';
 import { btStreamCacheBytes, trimBtStreamCache } from '../../media/BtStreamSession';
 import { PosterCache } from '../../data/PosterCache';
+import { MediaServerImageCache } from '../../media/MediaServerImageCache';
 import { clearRatingsCache } from '../../data/RatingCache';
 import { PosterLayoutCache } from '../../data/PosterLayoutCache';
 import { PosterMatchStore } from '../../data/PosterMatchStore';
@@ -27,6 +28,9 @@ import { TmdbClient } from '../../media/TmdbClient';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, FALLBACK_TMDB_API_BASE, TmdbTestResult, formatCacheSize } from '../../media/TmdbModel';
 import { TmdbKeyDialog } from './TmdbKeyDialog';
 import { TmdbUrlDialog, TmdbUrlPreset } from './TmdbUrlDialog';
+import { showAppUpdateDialog } from './AppUpdateDialog';
+import { GITHUB_REPO_URL, UpdateCheckResult } from '../../data/AppUpdateModel';
+import { fetchLatestRelease, openExternalUrl } from '../../media/AppUpdateService';
 import { clearDiagnosticEvents, currentDiagnosticCorrelationId } from '../../diagnostics/DiagnosticLog';
 import {
   ANIME4K_PRESETS,
@@ -98,6 +102,7 @@ export struct SettingsContent {
   onChange: (next: AppPreferences) => void = () => {};
   onBtChange: (patch: PreferencesPatch) => void = () => {};
   @Prop narrow: boolean = false;
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   onHistoryCleared: () => void = () => {};
   onThumbsCleared: () => void = () => {};
@@ -147,6 +152,9 @@ export struct SettingsContent {
   private posterCacheSeq: number = 0;
   @State private posterCacheText: string = '';
   @State private btCacheText: string = '';
+  @State private updateChecking: boolean = false;
+  @State private updateStatusText: string = '';
+  private updateCheckSeq: number = 0;
   @State @Watch('emit') gesturesEnabled: boolean = true;
   private syncing: boolean = false;
 
@@ -286,6 +294,7 @@ export struct SettingsContent {
     await clearRatingsCache(context.cacheDir);
     await PosterLayoutCache.of(context.cacheDir).clear();
     await this.posterCache()?.clear();
+    await MediaServerImageCache.clearAll(context.cacheDir);
     promptAction.showToast({ message: '已清除' });
     void this.refreshPosterCacheSize();
   }
@@ -310,11 +319,15 @@ export struct SettingsContent {
 
   /** Folder size is summed asynchronously (fs.stat per file), so opening settings never blocks the UI. */
   private async refreshPosterCacheSize(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
     const cache: PosterCache | undefined = this.posterCache();
-    if (cache === undefined) return;
+    if (host === undefined || cache === undefined) return;
+    const context: common.UIAbilityContext = host as common.UIAbilityContext;
     const seq: number = ++this.posterCacheSeq;
     const bytes: number | undefined = await cache.usage();
-    if (seq === this.posterCacheSeq) this.posterCacheText = bytes === undefined ? '' : formatCacheSize(bytes);
+    const mediaServerBytes: number = await MediaServerImageCache.cacheBytes(context.cacheDir);
+    const totalBytes: number | undefined = bytes === undefined ? undefined : bytes + mediaServerBytes;
+    if (seq === this.posterCacheSeq) this.posterCacheText = totalBytes === undefined ? '' : formatCacheSize(totalBytes);
   }
 
   private openConfirmation(title: string, onConfirm: () => void, primaryLabel: string = '清除', message: string = ''): void {
@@ -580,6 +593,46 @@ export struct SettingsContent {
     promptAction.showToast({ message: '已恢复默认设置' });
   }
 
+  private openHomepage(): void {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    void openExternalUrl(host !== undefined ? host as common.UIAbilityContext : undefined, GITHUB_REPO_URL);
+  }
+
+  private setAutoCheckUpdate(enabled: boolean): void {
+    const next: AppPreferences = withPreferences(this.settings, { autoCheckUpdate: enabled });
+    this.settings = next;
+    this.onChange(next);
+  }
+
+  private async checkUpdateManually(): Promise<void> {
+    if (this.updateChecking) return;
+    const seq: number = ++this.updateCheckSeq;
+    this.updateChecking = true;
+    const result: UpdateCheckResult = await fetchLatestRelease();
+    if (seq !== this.updateCheckSeq) return;
+    this.updateChecking = false;
+    if (result.status === 'available' && result.release !== undefined) {
+      this.updateStatusText = `发现 ${result.release.tagName}`;
+      const host: common.Context | undefined = this.getUIContext().getHostContext();
+      const ctx: common.UIAbilityContext | undefined = host !== undefined ? host as common.UIAbilityContext : undefined;
+      showAppUpdateDialog(this.getUIContext(), {
+        currentVersion: result.currentVersion,
+        release: result.release,
+        allowIgnore: false,
+        onOpenRelease: (): void => { void openExternalUrl(ctx, result.release!.htmlUrl); },
+        onIgnore: (): void => {}
+      });
+      return;
+    }
+    if (result.status === 'up-to-date') {
+      this.updateStatusText = '已是最新';
+      promptAction.showToast({ message: result.message ?? `当前已是最新版本 (${result.currentVersion})` });
+      return;
+    }
+    this.updateStatusText = '';
+    promptAction.showToast({ message: result.message ?? '检查更新失败' });
+  }
+
   build() {
     if (this.category === 1) {
       PlaybackSettingsPage({
@@ -593,6 +646,7 @@ export struct SettingsContent {
         longPressIndex: this.longPressIndex,
         networkBufferIndex: this.networkBufferIndex,
         gesturesEnabled: this.gesturesEnabled,
+        topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
         onChoice: this.onChoice
       })
@@ -609,6 +663,7 @@ export struct SettingsContent {
         audioLang1: this.audioLang1,
         audioLang2: this.audioLang2,
         subsection: this.subsection,
+        topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
         onChoice: this.onChoice,
         onSection: this.onSection,
@@ -628,6 +683,7 @@ export struct SettingsContent {
         subLang1: this.subLang1,
         subLang2: this.subLang2,
         subsection: this.subsection,
+        topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
         onChoice: this.onChoice,
         onSection: this.onSection,
@@ -646,6 +702,7 @@ export struct SettingsContent {
         tmdbKeySet: this.tmdbKeySet,
         tmdbTestStatus: this.tmdbTestStatus,
         posterCacheText: this.posterCacheText,
+        topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
         confirmClearPosters: (): void => { this.confirmClearPosters(); },
         confirmClearPosterMatches: (): void => { this.confirmClearPosterMatches(); },
@@ -668,7 +725,7 @@ export struct SettingsContent {
         downloadLimit: this.settings.btDownloadLimitKbps ?? 0,
         enableDht: this.settings.btEnableDht ?? true, enableLsd: this.settings.btEnableLsd ?? true,
         useSystemProxy: this.settings.btUseSystemProxy ?? false,
-        prebufferMb: this.settings.btPrebufferMb ?? 2, narrow: this.narrow, bottomClearance: this.bottomClearance,
+        prebufferMb: this.settings.btPrebufferMb ?? 2, narrow: this.narrow, topClearance: this.topClearance, bottomClearance: this.bottomClearance,
         onPatch: this.onBtChange, onChoice: this.onChoice
       })
     } else if (this.category === 6) {
@@ -677,8 +734,15 @@ export struct SettingsContent {
         btCacheText: this.btCacheText,
         correlationId: this.correlationId,
         subsection: this.subsection,
+        topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
+        autoCheckUpdate: this.settings.autoCheckUpdate ?? true,
+        updateChecking: this.updateChecking,
+        updateStatusText: this.updateStatusText,
         onSection: this.onSection,
+        onCheckUpdate: (): void => { void this.checkUpdateManually(); },
+        onAutoCheckUpdateChange: (enabled: boolean): void => { this.setAutoCheckUpdate(enabled); },
+        onOpenHomepage: (): void => { this.openHomepage(); },
         confirmClearHistory: (): void => { this.confirmClearHistory(); },
         confirmClearPosters: (): void => { this.confirmClearPosters(); },
         confirmClearBtCache: (): void => {

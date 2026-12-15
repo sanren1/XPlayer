@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { BtSourceRule, CustomRssSiteUrls, normalizeCustomRssSiteUrl } from '../../media/BtSubscriptionModel';
 import { BtSubscriptionService } from '../../media/BtSubscriptionService';
 import { Tokens } from '../../theme/Tokens';
@@ -89,6 +90,7 @@ export struct BtCustomSiteDialog {
       }
       if (this.editing !== undefined) {
         Button('删除站点', { type: ButtonType.Capsule })
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .width('100%').height(Tokens.touchMin).margin({ top: Tokens.space2 })
           .backgroundColor(Tokens.card).fontColor(Tokens.danger)
           .enabled(!this.saving)

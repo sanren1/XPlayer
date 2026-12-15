@@ -168,6 +168,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
     subtitleBorderSize: 3, subtitleBorderColor: '#1E293B', subtitleShadowOffset: 2,
     gesturesEnabled: false,
     immersiveMaterialEnabled: false, immersiveMaterialLevel: 'exquisite',
+    autoCheckUpdate: false, ignoredUpdateTag: 'v1.2.0',
     audioLanguagePriority: ['ja'], subtitleLanguagePriority: ['zh-hant', 'default', 'off'],
     longPressSpeed: 3, networkBufferMb: 32, autoLoadSubtitles: false
   };

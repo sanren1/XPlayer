@@ -21,6 +21,10 @@
       "value": "#161B25"
     },
     {
+      "name": "xp_panel_clear",
+      "value": "#00161B25"
+    },
+    {
       "name": "xp_card",
       "value": "#2A3241"
     },
@@ -87,6 +91,10 @@
     {
       "name": "xp_danger_fill",
       "value": "#C33149"
+    },
+    {
+      "name": "xp_sidebar_shadow",
+      "value": "#88000000"
     }
   ]
 }

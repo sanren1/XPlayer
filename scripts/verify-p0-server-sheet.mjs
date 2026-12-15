@@ -157,7 +157,11 @@ test('the close button, scrim and system Back all dispatch to the guarded sheet 
 });
 
 test('feedback is fixed above the scrolling form', () => {
-  assert.ok(/Text\(this\.message\)[^}]*\}\s*Scroll\(\)/.test(sheet), 'feedback must precede the form Scroll');
+  const scrollStart = sheet.indexOf('Scroll() {');
+  const scrollEnd = sheet.indexOf('.fadingEdge(', scrollStart);
+  assert.ok(scrollStart > 0 && scrollEnd > scrollStart, 'form Scroll must exist');
+  assert.ok(!sheet.slice(scrollStart, scrollEnd).includes('Text(this.message)'), 'feedback must not scroll inside the form');
+  assert.ok(sheet.slice(0, scrollStart).includes('Text(this.message)'), 'feedback must sit in the fixed header above the scrolling form');
 });
 
 test('SMB discovery supports stopping and identifies the selected row', () => {

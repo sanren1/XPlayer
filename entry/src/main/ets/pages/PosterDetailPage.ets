@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../components/TouchFeedback';
 import type { MaterialLevelOption } from '../data/PreferencesModel';
 import { LengthMetrics } from '@kit.ArkUI';
 import { RematchDialog } from '../components/home/RematchDialog';
@@ -40,7 +41,19 @@ import { TmdbClient } from '../media/TmdbClient';
 import { loadTmdbKey } from '../data/TmdbKey';
 import { formatPlaybackTime } from '../player/PlayerControlsModel';
 import {
+  MEDIA_SERVER_QUALITY_PRESETS,
+  MediaServerItem,
+  MediaServerMediaSource,
+  MediaServerQuality,
+  MediaServerQualityPreset,
+  getMediaServerQualityPreset,
+  pickMediaServerPrimaryEpisodeIndex,
+  selectDirectPlaySource
+} from '../media/MediaServerCore';
+import { isMediaServerAuthError } from '../media/MediaServerBrowser';
+import {
   DetailFileFacts,
+  MediaServerDetailAdapter,
   PosterDetailPayload,
   getPosterDetailPayload,
   releasePosterDetailPayload
@@ -115,9 +128,23 @@ struct PosterDetailPage {
   @State private selectedCount: number = 0;
   @State private copyTargetOpen: boolean = false;
   @State private copyBusy: boolean = false;
+  @State private msItem: MediaServerItem | undefined = undefined;
+  @State private msSeasons: Array<MediaServerItem> = [];
+  @State private msEpisodes: Array<MediaServerItem> = [];
+  @State private msSelectedSeasonIndex: number = 0;
+  @State private msEpisodesLoading: boolean = false;
+  @State private msEpisodeThumbsVersion: number = 0;
+  @State private msActionBusy: boolean = false;
+  @State private msQuality: MediaServerQuality = 'original';
+  private readonly msEpisodeThumbs: Map<string, string> = new Map<string, string>();
+  private readonly msRequestedThumbs: Set<string> = new Set<string>();
+  private msSeq: number = 0;
+  private msEpisodesSeq: number = 0;
   private readonly selectedVideos: Map<string, VideoEntry> = new Map<string, VideoEntry>();
+  private readonly selectedMsItems: Map<string, MediaServerItem> = new Map<string, MediaServerItem>();
   private copyTargetDialog: CustomDialogController | undefined;
   private pendingCopyVideos: Array<VideoEntry> = [];
+  private pendingCopyMsItems: Array<MediaServerItem> = [];
   private readonly localRepository: LocalFolderRepository = new LocalFolderRepository();
 
   aboutToAppear(): void {
@@ -138,6 +165,13 @@ struct PosterDetailPage {
     this.payload = found;
     this.posterFile = found.posterFile;
     this.hasPayload = true;
+
+    if (found.mediaServer !== undefined) {
+      this.msItem = found.mediaServer.rootItem;
+      this.syncDetailFromMediaServer(found.mediaServer.rootItem);
+      void this.loadMediaServerData(found.mediaServer, true);
+      return;
+    }
 
     if (found.group.kind === 'tv' && found.group.seasons.length > 0) {
       const primary: PrimaryPlayAction | undefined = pickPrimaryEpisode(
@@ -199,6 +233,10 @@ struct PosterDetailPage {
     }
     const p: PosterDetailPayload | undefined = this.payload;
     if (p === undefined) return;
+    if (p.mediaServer !== undefined) {
+      void this.refreshMediaServerProgress(p.mediaServer);
+      return;
+    }
     void p.refreshProgress().then((): void => {
       if (this.alive) {
         this.progressVersion += 1;
@@ -236,8 +274,305 @@ struct PosterDetailPage {
     }
   }
 
+  private isMediaServer(): boolean {
+    return this.payload?.mediaServer !== undefined;
+  }
+
   private canCopyToLocal(): boolean {
-    return this.payload !== undefined && this.payload.isNetwork && this.payload.browser !== undefined;
+    if (this.payload === undefined) return false;
+    if (this.isMediaServer()) return this.payload.mediaServer?.onCopyItems !== undefined;
+    return this.payload.isNetwork && this.payload.browser !== undefined;
+  }
+
+  private syncDetailFromMediaServer(item: MediaServerItem): void {
+    this.detail = {
+      id: 0,
+      kind: item.type === 'Series' ? 'tv' : 'movie',
+      title: item.name,
+      year: item.productionYear,
+      genres: item.genres,
+      voteAverage: item.communityRating,
+      overview: item.overview ?? ''
+    };
+  }
+
+  private handleMediaServerError(adapter: MediaServerDetailAdapter, error: Object): void {
+    if (isMediaServerAuthError(error)) {
+      adapter.onNeedsReauth();
+      if (this.alive) {
+        this.getUIContext().getRouter().back();
+      }
+    }
+  }
+
+  private async loadMediaServerArtwork(adapter: MediaServerDetailAdapter, item: MediaServerItem): Promise<void> {
+    const seq: number = ++this.artSeq;
+    const posterTask: Promise<string | undefined> | undefined =
+      this.posterFile !== undefined ? Promise.resolve(this.posterFile) :
+      item.primaryImageTag !== undefined ? adapter.resolveImage(item.id, 'Primary', 500, item.primaryImageTag) : undefined;
+    const reusePoster: boolean = this.isPosterBackdrop();
+    const backdropTask: Promise<string | undefined> | undefined =
+      !reusePoster && item.backdropImageTag !== undefined
+        ? adapter.resolveImage(item.id, 'Backdrop', 1280, item.backdropImageTag)
+        : undefined;
+    const poster: string | undefined = posterTask !== undefined ? await posterTask : undefined;
+    const backdrop: string | undefined = reusePoster
+      ? poster
+      : (backdropTask !== undefined ? await backdropTask : poster);
+    if (!this.alive || seq !== this.artSeq) return;
+    if (poster !== undefined) this.posterFile = poster;
+    if (backdrop !== undefined) {
+      this.backdropFile = backdrop;
+      this.backdropBlurred = reusePoster || item.backdropImageTag === undefined;
+    }
+  }
+
+  private pickInitialMediaServerSeason(seasons: ReadonlyArray<MediaServerItem>): number {
+    if (seasons.length === 0) return 0;
+    for (let i: number = 0; i < seasons.length; i++) {
+      const s: MediaServerItem = seasons[i];
+      if ((s.indexNumber ?? 1) === 0) continue;
+      if (!s.userData.played && (s.userData.unplayedItemCount === undefined || s.userData.unplayedItemCount > 0)) {
+        return i;
+      }
+    }
+    for (let i: number = 0; i < seasons.length; i++) {
+      if ((seasons[i].indexNumber ?? 1) !== 0) return i;
+    }
+    return 0;
+  }
+
+  private async loadMediaServerData(adapter: MediaServerDetailAdapter, initial: boolean): Promise<void> {
+    const seq: number = ++this.msSeq;
+    try {
+      const item: MediaServerItem = await adapter.loadDetail();
+      if (!this.alive || seq !== this.msSeq) return;
+      this.msItem = item;
+      this.syncDetailFromMediaServer(item);
+      void this.loadMediaServerArtwork(adapter, item);
+      if (item.type === 'Series') {
+        const seasons: ReadonlyArray<MediaServerItem> = await adapter.loadSeasons();
+        if (!this.alive || seq !== this.msSeq) return;
+        this.msSeasons = seasons.slice();
+        if (seasons.length > 0) {
+          const idx: number = initial
+            ? this.pickInitialMediaServerSeason(seasons)
+            : Math.min(this.msSelectedSeasonIndex, seasons.length - 1);
+          this.msSelectedSeasonIndex = idx;
+          await this.loadMediaServerSeasonEpisodes(adapter, seasons[idx], initial || this.returnFromPlayback);
+        }
+      }
+    } catch (error) {
+      if (!this.alive || seq !== this.msSeq) return;
+      this.handleMediaServerError(adapter, error as Object);
+    }
+  }
+
+  private async refreshMediaServerProgress(adapter: MediaServerDetailAdapter): Promise<void> {
+    const seq: number = ++this.msSeq;
+    const wasPlayback: boolean = this.returnFromPlayback;
+    this.returnFromPlayback = false;
+    try {
+      const item: MediaServerItem = await adapter.loadDetail();
+      if (!this.alive || seq !== this.msSeq) return;
+      this.msItem = item;
+      this.syncDetailFromMediaServer(item);
+      if (item.type === 'Series' && this.msSeasons.length > 0) {
+        const seasons: ReadonlyArray<MediaServerItem> = await adapter.loadSeasons();
+        if (!this.alive || seq !== this.msSeq) return;
+        this.msSeasons = seasons.slice();
+        const idx: number = Math.min(this.msSelectedSeasonIndex, Math.max(0, seasons.length - 1));
+        this.msSelectedSeasonIndex = idx;
+        if (seasons[idx] !== undefined) {
+          await this.loadMediaServerSeasonEpisodes(adapter, seasons[idx], wasPlayback);
+        }
+      }
+    } catch (error) {
+      if (this.alive && seq === this.msSeq) this.handleMediaServerError(adapter, error as Object);
+    }
+  }
+
+  private async loadMediaServerSeasonEpisodes(
+    adapter: MediaServerDetailAdapter,
+    season: MediaServerItem,
+    locatePrimary: boolean
+  ): Promise<void> {
+    const epSeq: number = ++this.msEpisodesSeq;
+    this.msEpisodesLoading = true;
+    try {
+      const episodes: ReadonlyArray<MediaServerItem> = await adapter.loadEpisodes(season.id);
+      if (!this.alive || epSeq !== this.msEpisodesSeq) return;
+      this.msEpisodes = episodes.slice();
+      if (locatePrimary && episodes.length > 0) {
+        const primaryIdx: number = pickMediaServerPrimaryEpisodeIndex(episodes);
+        if (primaryIdx >= 0) {
+          this.pendingEpisodePath = episodes[primaryIdx].id;
+          this.locatedEpisodePath = episodes[primaryIdx].id;
+        }
+      }
+      for (const ep of episodes) {
+        this.requestMsEpisodeThumb(adapter, ep);
+      }
+    } catch (error) {
+      if (this.alive && epSeq === this.msEpisodesSeq) this.handleMediaServerError(adapter, error as Object);
+    } finally {
+      if (this.alive && epSeq === this.msEpisodesSeq) this.msEpisodesLoading = false;
+    }
+  }
+
+  private requestMsEpisodeThumb(adapter: MediaServerDetailAdapter, ep: MediaServerItem): void {
+    if (ep.primaryImageTag === undefined || this.msRequestedThumbs.has(ep.id)) return;
+    this.msRequestedThumbs.add(ep.id);
+    void adapter.resolveImage(ep.id, 'Primary', 440, ep.primaryImageTag).then((path: string | undefined): void => {
+      if (!this.alive || path === undefined) return;
+      this.msEpisodeThumbs.set(ep.id, path);
+      this.msEpisodeThumbsVersion += 1;
+    });
+  }
+
+  private msEpisodeThumbPath(ep: MediaServerItem): string | undefined {
+    return this.msEpisodeThumbsVersion >= 0 ? this.msEpisodeThumbs.get(ep.id) : undefined;
+  }
+
+  private msSeasonLabel(season: MediaServerItem): string {
+    if (season.name.trim().length > 0) return season.name.trim();
+    if (season.indexNumber === 0) return '特别篇';
+    if (season.indexNumber !== undefined) return `第 ${season.indexNumber} 季`;
+    return '剧集';
+  }
+
+  private msEpisodeCode(ep: MediaServerItem): string {
+    if (ep.parentIndexNumber !== undefined && ep.indexNumber !== undefined) {
+      const s: string = String(ep.parentIndexNumber).padStart(2, '0');
+      const e: string = String(ep.indexNumber).padStart(2, '0');
+      return `S${s}E${e}`;
+    }
+    if (ep.indexNumber !== undefined) return `第 ${ep.indexNumber} 集`;
+    return '剧集';
+  }
+
+  private msPrimaryButtonLabel(): string {
+    const item: MediaServerItem | undefined = this.msItem;
+    if (item === undefined) return '播放';
+    if (item.type === 'Series') {
+      if (this.msEpisodes.length === 0) return this.msEpisodesLoading ? '加载中…' : '播放';
+      const idx: number = pickMediaServerPrimaryEpisodeIndex(this.msEpisodes);
+      const ep: MediaServerItem | undefined = idx >= 0 ? this.msEpisodes[idx] : undefined;
+      if (ep === undefined) return '播放';
+      const resume: boolean = !ep.userData.played && ep.userData.playbackPositionMs > 0;
+      return `${resume ? '继续播放' : '播放'} ${this.msEpisodeCode(ep)}`;
+    }
+    return !item.userData.played && item.userData.playbackPositionMs > 0 ? '继续播放' : '播放';
+  }
+
+  private msProgressRatio(item: MediaServerItem): number {
+    if (item.userData.played) return 1;
+    if (item.userData.playbackPositionMs <= 0) return 0;
+    if (item.runTimeMs > 0) {
+      return Math.min(1, Math.max(0.03, item.userData.playbackPositionMs / item.runTimeMs));
+    }
+    return 0.05;
+  }
+
+  private msProgressText(item: MediaServerItem): string | undefined {
+    if (item.userData.played) return '已看完';
+    if (item.userData.playbackPositionMs <= 0) return undefined;
+    if (item.runTimeMs > 0) {
+      return `已看 ${formatPlaybackTime(item.userData.playbackPositionMs)} / ${formatPlaybackTime(item.runTimeMs)}`;
+    }
+    return `已看 ${formatPlaybackTime(item.userData.playbackPositionMs)}`;
+  }
+
+  private msSelectSeason(index: number): void {
+    const adapter: MediaServerDetailAdapter | undefined = this.payload?.mediaServer;
+    if (adapter === undefined || index < 0 || index >= this.msSeasons.length) return;
+    this.seasonMenuOpen = false;
+    if (index !== this.msSelectedSeasonIndex) {
+      this.msSelectedSeasonIndex = index;
+      this.scrollToEpisode(0);
+      this.locatedEpisodePath = '';
+      void this.loadMediaServerSeasonEpisodes(adapter, this.msSeasons[index], true);
+    }
+  }
+
+  private async playMediaServerItems(
+    items: ReadonlyArray<MediaServerItem>,
+    index: number,
+    engineOverride?: 'avplayer' | 'mpv'
+  ): Promise<void> {
+    const payload: PosterDetailPayload | undefined = this.payload;
+    const adapter: MediaServerDetailAdapter | undefined = payload?.mediaServer;
+    if (payload === undefined || adapter === undefined || this.openingVideoKey !== '') return;
+    const target: MediaServerItem | undefined = items[index];
+    if (target === undefined) return;
+    const engine: 'avplayer' | 'mpv' = engineOverride ?? payload.defaultEngine ?? 'avplayer';
+    const remember: boolean = payload.rememberPlaybackPosition ?? true;
+    const resumeMs: number | undefined =
+      remember && !target.userData.played && target.userData.playbackPositionMs > 0
+        ? target.userData.playbackPositionMs
+        : undefined;
+    this.openingVideoKey = target.id;
+    this.returnFromPlayback = true;
+    try {
+      await adapter.onPlayItems(items, index, engine, resumeMs, this.msQuality);
+    } catch (error) {
+      this.returnFromPlayback = false;
+      if (this.alive) {
+        if (isMediaServerAuthError(error as Object)) {
+          this.handleMediaServerError(adapter, error as Object);
+        } else {
+          this.toast('播放失败，请稍后重试');
+        }
+      }
+    } finally {
+      if (this.alive) this.openingVideoKey = '';
+    }
+  }
+
+  private async toggleMediaServerPlayed(itemId: string, played: boolean): Promise<void> {
+    const adapter: MediaServerDetailAdapter | undefined = this.payload?.mediaServer;
+    if (adapter === undefined || this.msActionBusy) return;
+    this.msActionBusy = true;
+    try {
+      await adapter.onTogglePlayed(itemId, played);
+      if (this.alive) {
+        await this.refreshMediaServerProgress(adapter);
+      }
+    } catch (error) {
+      if (this.alive) {
+        if (isMediaServerAuthError(error as Object)) {
+          this.handleMediaServerError(adapter, error as Object);
+        } else {
+          this.toast('操作失败，请重试');
+        }
+      }
+    } finally {
+      if (this.alive) this.msActionBusy = false;
+    }
+  }
+
+  private msResolutionLabel(source: MediaServerMediaSource): string | undefined {
+    const w: number | undefined = source.video?.width;
+    const h: number | undefined = source.video?.height;
+    if (w === undefined || h === undefined) return undefined;
+    if (w >= 3800 || h >= 2100) return '4K';
+    if (w >= 1900 || h >= 1060) return '1080p';
+    if (w >= 1260 || h >= 700) return '720p';
+    return `${w}×${h}`;
+  }
+
+  private msCodecLabel(source: MediaServerMediaSource): string | undefined {
+    const codec: string | undefined = source.video?.codec?.toUpperCase();
+    if (codec === undefined) return undefined;
+    const parts: Array<string> = [codec];
+    const range: string | undefined = source.video?.videoRange;
+    if (range !== undefined && range.toUpperCase() !== 'SDR') {
+      parts.push(range.toUpperCase());
+    }
+    if (source.video?.bitDepth !== undefined && source.video.bitDepth >= 10) {
+      parts.push(`${source.video.bitDepth}bit`);
+    }
+    return parts.join(' · ');
   }
 
   private isSelected(relativePath: string): boolean {
@@ -296,11 +631,101 @@ struct PosterDetailPage {
 
   private exitSelectMode(): void {
     this.selectedVideos.clear();
+    this.selectedMsItems.clear();
     this.selectedCount = 0;
     this.selectVersion += 1;
     this.getUIContext().animateTo({ curve: Motion.springList }, (): void => {
       this.selectMode = false;
     });
+  }
+
+  private isMsItemSelected(itemId: string): boolean {
+    return this.selectVersion >= 0 && this.selectedMsItems.has(itemId);
+  }
+
+  private toggleMsItemSelected(item: MediaServerItem): void {
+    if (this.selectedMsItems.has(item.id)) {
+      this.selectedMsItems.delete(item.id);
+    } else {
+      this.selectedMsItems.set(item.id, item);
+    }
+    this.selectedCount = this.selectedMsItems.size;
+    this.selectVersion += 1;
+  }
+
+  private isAllMsEpisodesSelected(): boolean {
+    if (this.selectVersion < 0 || this.msEpisodes.length === 0) return false;
+    for (const ep of this.msEpisodes) {
+      if (!this.selectedMsItems.has(ep.id)) return false;
+    }
+    return true;
+  }
+
+  private toggleSelectAllMsEpisodes(): void {
+    if (this.isAllMsEpisodesSelected()) {
+      for (const ep of this.msEpisodes) this.selectedMsItems.delete(ep.id);
+    } else {
+      for (const ep of this.msEpisodes) this.selectedMsItems.set(ep.id, ep);
+    }
+    this.selectedCount = this.selectedMsItems.size;
+    this.selectVersion += 1;
+  }
+
+  private openMsCopyTargetPicker(items: Array<MediaServerItem>): void {
+    if (items.length === 0) return;
+    if (this.copyBusy || NetworkCopyManager.hasActive()) { this.toast('已有传输任务进行中'); return; }
+    this.pendingCopyMsItems = items;
+    this.copyTargetOpen = true;
+    this.copyTargetDialog = new CustomDialogController({
+      builder: LocalTargetSheet({
+        folders: (this.payload?.localTargets ?? []).slice(),
+        onClose: (): void => { this.copyTargetOpen = false; },
+        onSelect: (uri?: string): void => { void this.copySelectedMsTo(uri); }
+      }),
+      customStyle: true, alignment: DialogAlignment.Center,
+      onWillDismiss: (action: DismissDialogAction): void => { this.copyTargetOpen = false; action.dismiss(); }
+    });
+    this.copyTargetDialog.open();
+  }
+
+  private async copySelectedMsTo(uri?: string): Promise<void> {
+    this.copyTargetOpen = false;
+    if (this.copyBusy || NetworkCopyManager.hasActive()) { this.toast('已有传输任务进行中'); return; }
+    const adapter: MediaServerDetailAdapter | undefined = this.payload?.mediaServer;
+    if (adapter === undefined || adapter.onCopyItems === undefined || this.pendingCopyMsItems.length === 0) return;
+    const items: Array<MediaServerItem> = this.pendingCopyMsItems.slice();
+    const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.copyBusy = true;
+    try {
+      const destination: string | undefined = uri === undefined
+        ? (await this.localRepository.pickWritableFolder(ctx))?.path
+        : await this.localRepository.writablePath(uri);
+      if (destination === undefined || !this.alive) return;
+      if (this.selectMode) this.exitSelectMode();
+      await adapter.onCopyItems(items, destination);
+      this.toast('复制完成');
+    } catch (error) {
+      if (this.alive && isMediaServerAuthError(error as Object)) {
+        this.handleMediaServerError(adapter, error as Object);
+        return;
+      }
+      const message: string = (error as Error).message;
+      if (message === 'FOLDER_PERMISSION_FAILED' && uri !== undefined && this.alive) {
+        this.getUIContext().showAlertDialog({
+          title: '需要写入授权',
+          message: '请重新选择此文件夹以授予写入权限。',
+          primaryButton: { value: '取消', action: (): void => {} },
+          secondaryButton: { value: '重新授权', action: (): void => { void this.copySelectedMsTo(); } }
+        });
+      } else {
+        this.toast(message === 'FOLDER_WRITE_BLOCKED' || message === 'FOLDER_PERMISSION_FAILED' ?
+          '系统拒绝写入，请稍后重试或选择其他目录' : message === 'MEDIA_SERVER_FILE_EXISTS' ?
+          '目标文件夹已存在同名文件' : message === 'NETWORK_COPY_BUSY' ? '已有传输任务进行中' :
+          message === 'NETWORK_COPY_CANCELLED' ? '已取消' : '复制未完成');
+      }
+    } finally {
+      this.copyBusy = false;
+    }
   }
 
   private openCopyTargetPicker(videos: Array<VideoEntry>): void {
@@ -748,6 +1173,14 @@ struct PosterDetailPage {
   }
 
   private ratingEntries(): Array<RatingEntry> {
+    if (this.isMediaServer()) {
+      const score: number | undefined = this.msItem?.communityRating;
+      const display: string | undefined = formatRating(score);
+      if (score !== undefined && display !== undefined) {
+        return [{ source: 'tmdb', label: '评分', score: score, display: display, color: '#F5C518' }];
+      }
+      return [];
+    }
     const seasonNum: number | undefined = this.currentSeasonNumber();
     const seasonVote: number | undefined = this.seasonDataVersion >= 0 && seasonNum !== undefined
       ? this.seasonArts.get(seasonNum)?.voteAverage
@@ -862,6 +1295,19 @@ struct PosterDetailPage {
   private triggerPrimaryPlay(): void {
     const p: PosterDetailPayload | undefined = this.payload;
     if (p === undefined) return;
+    if (p.mediaServer !== undefined) {
+      const item: MediaServerItem | undefined = this.msItem;
+      if (item === undefined) return;
+      if (item.type === 'Series') {
+        const idx: number = pickMediaServerPrimaryEpisodeIndex(this.msEpisodes);
+        if (idx >= 0) {
+          void this.playMediaServerItems(this.msEpisodes, idx);
+        }
+        return;
+      }
+      void this.playMediaServerItems([item], 0);
+      return;
+    }
     if (p.group.kind === 'tv') {
       const action: PrimaryPlayAction | undefined = this.primaryTvAction(p.group);
       if (action === undefined) return;
@@ -1093,6 +1539,7 @@ struct PosterDetailPage {
     .width(Tokens.touchMin).height(Tokens.touchMin)
     .position({ right: 0, top: 0 })
     .accessibilityText('更多操作')
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .bindMenu(this.detailVideoMenu(video, playWith), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
   }
 
@@ -1379,7 +1826,97 @@ struct PosterDetailPage {
         }
         .width('100%')
 
-        if (group.kind === 'tv' && this.primaryTvAction(group) !== undefined) {
+        if (this.isMediaServer() && this.msItem !== undefined) {
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.space2), cross: LengthMetrics.vp(Tokens.space2) } }) {
+            Button() {
+              Row({ space: Tokens.space2 }) {
+                SymbolGlyph($r('sys.symbol.play_fill'))
+                  .fontSize(16)
+                  .fontColor([Color.White])
+                Text(this.msPrimaryButtonLabel())
+                  .fontSize(Tokens.fontTitle)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Color.White)
+              }
+              .padding({ left: Tokens.space5, right: Tokens.space5 })
+            }
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .height(Tokens.touchMin)
+            .backgroundColor(Tokens.accentFill)
+            .borderRadius(Tokens.radiusM)
+            .enabled(!(this.msItem.type === 'Series' && this.msEpisodes.length === 0))
+            .opacity(this.openingVideoKey !== '' ? 0.55 : 1)
+            .onClick((): void => {
+              this.triggerPrimaryPlay();
+            })
+
+            Button() {
+              Row({ space: Tokens.space1 }) {
+                SymbolGlyph(this.msItem.userData.played
+                  ? $r('sys.symbol.checkmark_circle_fill')
+                  : $r('sys.symbol.circle'))
+                  .fontSize(16)
+                  .fontColor([DETAIL_TEXT])
+                Text(this.msItem.userData.played ? '标记未看' : '标记已看')
+                  .fontSize(Tokens.fontBody)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(DETAIL_TEXT)
+              }
+              .padding({ left: Tokens.space4, right: Tokens.space4 })
+            }
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .height(Tokens.touchMin)
+            .backgroundColor(DETAIL_CHIP_BG)
+            .borderRadius(Tokens.radiusM)
+            .enabled(!this.msActionBusy)
+            .onClick((): void => {
+              if (this.msItem !== undefined) {
+                void this.toggleMediaServerPlayed(this.msItem.id, !this.msItem.userData.played);
+              }
+            })
+
+            Button() {
+              Row({ space: Tokens.space1 }) {
+                Text(`画质 · ${getMediaServerQualityPreset(this.msQuality).shortLabel}`)
+                  .fontSize(Tokens.fontBody)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(DETAIL_TEXT)
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(14)
+                  .fontColor([DETAIL_TEXT_SECONDARY])
+              }
+              .padding({ left: Tokens.space4, right: Tokens.space3 })
+            }
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .height(Tokens.touchMin)
+            .backgroundColor(DETAIL_CHIP_BG)
+            .borderRadius(Tokens.radiusM)
+            .accessibilityText('选择画质')
+            .bindMenu(this.msQualityMenu(), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
+
+            if (this.msItem.type !== 'Series') {
+              Button() {
+                SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+                  .fontSize(16)
+                  .fontColor([DETAIL_TEXT])
+              }
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .width(Tokens.touchMin)
+              .height(Tokens.touchMin)
+              .padding(0)
+              .backgroundColor(DETAIL_CHIP_BG)
+              .borderRadius(Tokens.radiusM)
+              .accessibilityText('更多播放选项')
+              .bindMenu(this.msItemMenu(this.msItem, (engine: 'avplayer' | 'mpv'): void => {
+                if (this.msItem !== undefined) {
+                  void this.playMediaServerItems([this.msItem], 0, engine);
+                }
+              }), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
+            }
+          }
+          .width('100%')
+          .margin({ bottom: Tokens.space2 })
+        } else if (group.kind === 'tv' && this.primaryTvAction(group) !== undefined) {
           Button() {
             Row({ space: Tokens.space2 }) {
               SymbolGlyph($r('sys.symbol.play_fill'))
@@ -1392,6 +1929,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space5, right: Tokens.space5 })
           }
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .height(Tokens.touchMin)
           .backgroundColor(Tokens.accentFill)
           .borderRadius(Tokens.radiusM)
@@ -1413,6 +1951,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space5, right: Tokens.space5 })
           }
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .height(Tokens.touchMin)
           .backgroundColor(Tokens.accentFill)
           .borderRadius(Tokens.radiusM)
@@ -1435,6 +1974,7 @@ struct PosterDetailPage {
             .onAreaChange((_old: Area, area: Area) => { this.overviewWidth = Number(area.width); })
           if (this.overviewExpanded || this.overviewOverflows(this.detail.overview)) {
             Button(this.overviewExpanded ? '收起' : '展开')
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .height(Tokens.touchMin).fontSize(Tokens.fontCaption).fontColor(Tokens.accentFill).backgroundColor(Color.Transparent)
               .onClick((): void => {
                 this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.overviewExpanded = !this.overviewExpanded; });
@@ -1532,6 +2072,7 @@ struct PosterDetailPage {
       Row({ space: Tokens.space2 }) {
         if (group.seasons.length > 1) {
           Button(this.seasonLabel(group.seasons[this.sheetSeason])).height(Tokens.touchMin)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .backgroundColor(DETAIL_CARD_BG).fontColor(DETAIL_TEXT).layoutWeight(1)
             .bindMenu(this.sheetSeasonMenu(group), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
         } else {
@@ -1540,6 +2081,7 @@ struct PosterDetailPage {
         }
         if (group.seasons[this.sheetSeason].episodes.length > EPISODE_PAGE_SIZE) {
           Button(episodePageLabel(group.seasons[this.sheetSeason], this.sheetStart)).height(Tokens.touchMin)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .backgroundColor(DETAIL_CARD_BG).fontColor(DETAIL_TEXT)
             .bindMenu(this.sheetRangeMenu(group.seasons[this.sheetSeason]), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
         }
@@ -1570,6 +2112,7 @@ struct PosterDetailPage {
                   }
                 }.width('100%').alignItems(HorizontalAlign.Start)
               }
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .width('100%').height(SHEET_CARD_HEIGHT).borderRadius(Tokens.radiusM)
               .padding({ left: Tokens.space3, right: Tokens.space3 })
               .backgroundColor(this.locatedEpisodePath === ep.video.relativePath ? Tokens.accentFill : DETAIL_CARD_BG)
@@ -1615,6 +2158,7 @@ struct PosterDetailPage {
           .backgroundColor(DETAIL_SURFACE)
           .borderRadius(Tokens.radiusM)
           .alignItems(VerticalAlign.Center)
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .bindMenu(this.hasSeasonChoices(group) && this.seasonMenuOpen, this.seasonDropdownMenu, {
             placement: Placement.BottomLeft,
             systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel),
@@ -1630,6 +2174,7 @@ struct PosterDetailPage {
             Row({ space: Tokens.space2 }) {
               if (group.seasons.length > 0) {
                 Button('全部剧集')
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .height(Tokens.touchMin).fontSize(Tokens.fontCaption).fontColor(DETAIL_TEXT)
                   .backgroundColor(DETAIL_SURFACE).borderRadius(Tokens.radiusM)
                   .onClick((): void => this.showEpisodes(group))
@@ -1653,6 +2198,7 @@ struct PosterDetailPage {
                   }
                   .padding({ left: Tokens.space3, right: Tokens.space3 })
                 }
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .height(Tokens.touchMin)
                 .backgroundColor(DETAIL_SURFACE)
                 .borderRadius(Tokens.radiusM)
@@ -1663,6 +2209,7 @@ struct PosterDetailPage {
           } else if (this.canCopyToLocal()) {
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2) } }) {
               Button(this.isAllCurrentTabSelected(group) ? '取消全选' : '全选本页')
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .height(Tokens.touchMin)
                 .fontSize(Tokens.fontCaption)
                 .fontColor(DETAIL_TEXT)
@@ -1671,6 +2218,7 @@ struct PosterDetailPage {
                 .padding({ left: Tokens.space3, right: Tokens.space3 })
                 .onClick((): void => { this.toggleSelectAllCurrentTab(group); })
               Button(this.selectedCount > 0 ? `复制到本地 (${this.selectedCount})` : '复制到本地')
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .height(Tokens.touchMin)
                 .fontSize(Tokens.fontCaption)
                 .fontWeight(FontWeight.Medium)
@@ -1683,6 +2231,7 @@ struct PosterDetailPage {
                   this.openCopyTargetPicker(Array.from(this.selectedVideos.values()));
                 })
               Button('取消')
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .height(Tokens.touchMin)
                 .fontSize(Tokens.fontCaption)
                 .fontColor(DETAIL_TEXT_SECONDARY)
@@ -1727,6 +2276,417 @@ struct PosterDetailPage {
       .width('100%')
       .alignItems(HorizontalAlign.Start)
     }
+  }
+
+  @Builder
+  private msQualityMenu() {
+    Menu() {
+      ForEach(MEDIA_SERVER_QUALITY_PRESETS.slice(), (preset: MediaServerQualityPreset) => {
+        MenuItem({ content: preset.label })
+          .selected(this.msQuality === preset.id)
+          .selectIcon(true)
+          .onClick((): void => {
+            this.msQuality = preset.id;
+          })
+      }, (preset: MediaServerQualityPreset): string => preset.id)
+    }
+  }
+
+  @Builder
+  private msItemMenu(item: MediaServerItem, playWith: (engine: 'avplayer' | 'mpv') => void) {
+    Menu() {
+      MenuItem({ content: '用 AVPlayer 播放' }).onClick((): void => playWith('avplayer'))
+      MenuItem({ content: '用 MPV 播放' }).onClick((): void => playWith('mpv'))
+      if (this.canCopyToLocal()) {
+        MenuItem({ content: '复制到本地' }).onClick((): void => {
+          this.openMsCopyTargetPicker([item]);
+        })
+      }
+      if (item.userData.played) {
+        MenuItem({ content: '标记为未看' }).onClick((): void => {
+          void this.toggleMediaServerPlayed(item.id, false);
+        })
+      } else {
+        MenuItem({ content: '标记为已看完' }).onClick((): void => {
+          void this.toggleMediaServerPlayed(item.id, true);
+        })
+      }
+    }
+  }
+
+  @Builder
+  private msSeasonDropdownMenu() {
+    Menu() {
+      ForEach(this.msSeasons.slice(), (season: MediaServerItem, index: number) => {
+        MenuItem({ content: this.msSeasonLabel(season) })
+          .selected(index === this.msSelectedSeasonIndex)
+          .selectIcon(true)
+          .onClick((): void => {
+            this.msSelectSeason(index);
+          })
+      }, (season: MediaServerItem): string => season.id)
+    }
+  }
+
+  @Builder
+  private msEpisodeCard(ep: MediaServerItem, index: number) {
+    Column({ space: Tokens.space2 }) {
+      Stack({ alignContent: Alignment.BottomStart }) {
+        if (this.msEpisodeThumbPath(ep) !== undefined) {
+          Image(fileUri.getUriFromPath(this.msEpisodeThumbPath(ep) as string))
+            .sourceSize({ width: 440, height: 248 })
+            .draggable(false)
+            .interpolation(ImageInterpolation.High)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Cover)
+        } else {
+          Column() {
+            SymbolGlyph($r('sys.symbol.video_fill'))
+              .fontSize(28)
+              .fontColor([DETAIL_TEXT_SECONDARY])
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+        }
+
+        if (this.selectMode) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor(this.isMsItemSelected(ep.id) ? '#4D2563EB' : '#26000000')
+          Row() {
+            SymbolGlyph(this.isMsItemSelected(ep.id)
+              ? $r('sys.symbol.checkmark_circle_fill')
+              : $r('sys.symbol.circle'))
+              .fontSize(24)
+              .fontColor([this.isMsItemSelected(ep.id) ? Tokens.accentOnDark : '#CCFFFFFF'])
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.End)
+          .alignItems(VerticalAlign.Top)
+          .padding(Tokens.space2)
+        } else if (ep.userData.played) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+              .fontSize(22)
+              .fontColor([Tokens.accentOnDark])
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Start)
+          .alignItems(VerticalAlign.Top)
+          .padding(Tokens.space2)
+          .hitTestBehavior(HitTestMode.None)
+        } else if (this.msProgressRatio(ep) > 0) {
+          Stack({ alignContent: Alignment.Start }) {
+            Row().width('100%').height(3).backgroundColor(DETAIL_PROGRESS_TRACK)
+            Row()
+              .width(`${Math.round(this.msProgressRatio(ep) * 100)}%`)
+              .height(3)
+              .backgroundColor(Tokens.accentOnDark)
+          }
+          .width('100%')
+          .height(3)
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        if (!this.selectMode && ep.runTimeMs > 0) {
+          Row() {
+            Text(formatPlaybackTime(ep.runTimeMs))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor('#AA000000')
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.End)
+          .padding({ right: Tokens.space2, bottom: this.msProgressRatio(ep) > 0 ? 7 : Tokens.space2 })
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        if (!this.selectMode) {
+          Stack({ alignContent: Alignment.Center }) {
+            Stack({ alignContent: Alignment.Center }) {
+              SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(15).fontColor([Color.White])
+            }
+            .width(30).height(30).borderRadius(15)
+            .backgroundColor('#80000000')
+          }
+          .width(Tokens.touchMin).height(Tokens.touchMin)
+          .position({ right: 0, top: 0 })
+          .accessibilityText('更多操作')
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .bindMenu(this.msItemMenu(ep, (engine: 'avplayer' | 'mpv'): void => {
+            void this.playMediaServerItems(this.msEpisodes, index, engine);
+          }), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
+        }
+      }
+      .width(EPISODE_CARD_WIDTH)
+      .aspectRatio(16 / 9)
+      .backgroundColor(DETAIL_SURFACE)
+      .borderRadius(Tokens.radiusM)
+      .clip(true)
+
+      Text(this.msEpisodeCode(ep))
+        .fontSize(Tokens.fontCaption)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(DETAIL_TEXT_SECONDARY)
+        .maxLines(1)
+        .width(EPISODE_CARD_WIDTH)
+
+      Text(ep.name)
+        .fontSize(Tokens.fontBody)
+        .fontColor(this.locatedEpisodePath === ep.id ? Tokens.accentOnDark : DETAIL_TEXT)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width(EPISODE_CARD_WIDTH)
+    }
+    .width(EPISODE_CARD_WIDTH)
+    .alignItems(HorizontalAlign.Start)
+    .onAreaChange((): void => {
+      if (this.pendingEpisodePath === ep.id) this.scrollToEpisode(index);
+    })
+    .opacity(this.openingVideoKey === ep.id ? 0.55 : 1)
+    .scale({ x: this.pressedKey === ep.id ? 0.96 : 1, y: this.pressedKey === ep.id ? 0.96 : 1 })
+    .animation({ duration: 120, curve: Curve.EaseOut })
+    .onTouch((event: TouchEvent): void => {
+      if (event.type === TouchType.Down) this.pressedKey = ep.id;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressedKey = '';
+    })
+    .onClick((): void => {
+      if (this.selectMode) {
+        this.toggleMsItemSelected(ep);
+      } else {
+        void this.playMediaServerItems(this.msEpisodes, index);
+      }
+    })
+  }
+
+  @Builder
+  private msSeasonSection() {
+    if (this.msSeasons.length > 0 || this.msEpisodesLoading) {
+      Column({ space: Tokens.space4 }) {
+        if (this.msSeasons.length > 0) {
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+            Row({ space: Tokens.space2 }) {
+              Text(this.msSeasonLabel(this.msSeasons[Math.min(this.msSelectedSeasonIndex, this.msSeasons.length - 1)]))
+                .fontSize(Tokens.fontTitle)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accentOnDark)
+              if (this.msSeasons.length > 1) {
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(14)
+                  .fontColor([DETAIL_TEXT_SECONDARY])
+              }
+            }
+            .constraintSize({ minHeight: Tokens.touchMin })
+            .padding({ left: Tokens.space3, right: Tokens.space3 })
+            .backgroundColor(DETAIL_SURFACE)
+            .borderRadius(Tokens.radiusM)
+            .alignItems(VerticalAlign.Center)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .bindMenu(this.msSeasons.length > 1 && this.seasonMenuOpen, this.msSeasonDropdownMenu, {
+              placement: Placement.BottomLeft,
+              systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel),
+              onDisappear: (): void => {
+                this.seasonMenuOpen = false;
+              }
+            })
+            .onClick((): void => {
+              if (this.msSeasons.length > 1) this.seasonMenuOpen = true;
+            })
+
+            if (!this.selectMode && this.canCopyToLocal() && this.msEpisodes.length > 0) {
+              Button() {
+                Row({ space: Tokens.space1 }) {
+                  SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
+                    .fontSize(16)
+                    .fontColor([DETAIL_TEXT])
+                  Text('选择复制')
+                    .fontSize(Tokens.fontCaption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(DETAIL_TEXT)
+                }
+                .padding({ left: Tokens.space3, right: Tokens.space3 })
+              }
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .height(Tokens.touchMin)
+              .backgroundColor(DETAIL_SURFACE)
+              .borderRadius(Tokens.radiusM)
+              .enabled(!this.copyBusy)
+              .onClick((): void => { this.enterSelectMode(); })
+            } else if (this.selectMode && this.canCopyToLocal()) {
+              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2) } }) {
+                Button(this.isAllMsEpisodesSelected() ? '取消全选' : '全选本页')
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .height(Tokens.touchMin)
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(DETAIL_TEXT)
+                  .backgroundColor(DETAIL_SURFACE)
+                  .borderRadius(Tokens.radiusM)
+                  .padding({ left: Tokens.space3, right: Tokens.space3 })
+                  .onClick((): void => { this.toggleSelectAllMsEpisodes(); })
+                Button(this.selectedCount > 0 ? `复制到本地 (${this.selectedCount})` : '复制到本地')
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .height(Tokens.touchMin)
+                  .fontSize(Tokens.fontCaption)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Color.White)
+                  .backgroundColor(this.selectedCount > 0 ? Tokens.accentFill : DETAIL_SURFACE)
+                  .borderRadius(Tokens.radiusM)
+                  .padding({ left: Tokens.space3, right: Tokens.space3 })
+                  .enabled(this.selectedCount > 0 && !this.copyBusy)
+                  .onClick((): void => {
+                    this.openMsCopyTargetPicker(Array.from(this.selectedMsItems.values()));
+                  })
+                Button('取消')
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .height(Tokens.touchMin)
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(DETAIL_TEXT_SECONDARY)
+                  .backgroundColor(DETAIL_SURFACE)
+                  .borderRadius(Tokens.radiusM)
+                  .padding({ left: Tokens.space3, right: Tokens.space3 })
+                  .onClick((): void => { this.exitSelectMode(); })
+              }
+              .width(this.narrow() ? '100%' : 'auto')
+              .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
+            }
+          }
+          .width('100%')
+          .padding({ left: Tokens.space6, right: Tokens.space6 })
+        }
+
+        if (this.msEpisodesLoading && this.msEpisodes.length === 0) {
+          Row() {
+            LoadingProgress().width(24).height(24).color(DETAIL_TEXT_SECONDARY)
+          }
+          .width('100%')
+          .padding({ left: Tokens.space6, right: Tokens.space6, top: Tokens.space4, bottom: Tokens.space4 })
+        } else if (this.msEpisodes.length > 0) {
+          Scroll(this.episodeScroller) {
+            Row({ space: Tokens.space4 }) {
+              ForEach(this.msEpisodes.slice(), (ep: MediaServerItem, index: number) => {
+                this.msEpisodeCard(ep, index)
+              }, (ep: MediaServerItem): string => `${ep.id}|${ep.userData.played ? 1 : 0}|${ep.userData.playbackPositionMs}`)
+            }
+            .padding({ left: Tokens.space6, right: Tokens.space6, bottom: Tokens.space6 })
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+  }
+
+  @Builder
+  private msMediaSpecsSection(item: MediaServerItem) {
+    Column({ space: Tokens.space3 }) {
+      Row({ space: Tokens.space2 }) {
+        SymbolGlyph($r('sys.symbol.video_fill'))
+          .fontSize(18)
+          .fontColor([DETAIL_TEXT_SECONDARY])
+        Text('媒体信息')
+          .fontSize(Tokens.fontTitle)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(DETAIL_TEXT)
+        Blank()
+        if (this.canCopyToLocal()) {
+          Button() {
+            Row({ space: Tokens.space1 }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
+                .fontSize(16)
+                .fontColor([DETAIL_TEXT])
+              Text('复制到本地')
+                .fontSize(Tokens.fontCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(DETAIL_TEXT)
+            }
+            .padding({ left: Tokens.space3, right: Tokens.space3 })
+          }
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .height(Tokens.touchMin)
+          .backgroundColor(DETAIL_CHIP_BG)
+          .borderRadius(Tokens.radiusM)
+          .enabled(!this.copyBusy)
+          .onClick((): void => { this.openMsCopyTargetPicker([item]); })
+        }
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 680 })
+      .alignItems(VerticalAlign.Center)
+
+      Column({ space: Tokens.space3 }) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          if (selectDirectPlaySource(item.mediaSources) !== undefined) {
+            if (this.msResolutionLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) !== undefined) {
+              this.metaChip(this.msResolutionLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) as string)
+            }
+            if (this.msCodecLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) !== undefined) {
+              this.metaChip(this.msCodecLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) as string)
+            }
+            if ((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).container !== undefined) {
+              this.metaChip(((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).container as string).toUpperCase())
+            }
+            if (formatFileSize((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).size) !== undefined) {
+              this.metaChip(`大小 ${formatFileSize((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).size) as string}`)
+            }
+            if ((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).audioStreams.length > 0) {
+              this.metaChip(`${(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).audioStreams.length} 条音轨`)
+            }
+            if ((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).subtitleStreams.length > 0) {
+              this.metaChip(`${(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).subtitleStreams.length} 条字幕`)
+            }
+          }
+          if (item.runTimeMs > 0) {
+            this.metaChip(`时长 ${formatPlaybackTime(item.runTimeMs)}`)
+          }
+        }
+        .width('100%')
+
+        if (this.msProgressText(item) !== undefined) {
+          Row({ space: Tokens.space3 }) {
+            Stack({ alignContent: Alignment.Start }) {
+              Row().width('100%').height(4).backgroundColor(DETAIL_PROGRESS_TRACK)
+              Row()
+                .width(`${Math.round(this.msProgressRatio(item) * 100)}%`)
+                .height(4)
+                .backgroundColor(Tokens.accentOnDark)
+            }
+            .layoutWeight(1)
+            .height(4)
+            .borderRadius(2)
+            .clip(true)
+
+            Text(this.msProgressText(item) as string)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(DETAIL_TEXT_SECONDARY)
+              .maxLines(1)
+              .flexShrink(0)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 680 })
+      .padding(Tokens.space5)
+      .backgroundColor(DETAIL_CARD_BG)
+      .borderRadius(Tokens.radiusL)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding({ left: Tokens.space6, right: Tokens.space6 })
+    .alignItems(HorizontalAlign.Start)
   }
 
   private movieSizeText(video: VideoEntry): string | undefined {
@@ -1785,6 +2745,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space3, right: Tokens.space3 })
           }
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .height(Tokens.touchMin)
           .backgroundColor(DETAIL_CHIP_BG)
           .borderRadius(Tokens.radiusM)
@@ -1864,7 +2825,13 @@ struct PosterDetailPage {
         Scroll() {
           Column({ space: Tokens.space4 }) {
             this.heroSection(this.payload.group)
-            if (this.payload.group.kind === 'tv') {
+            if (this.isMediaServer() && this.msItem !== undefined) {
+              if (this.msItem.type === 'Series') {
+                this.msSeasonSection()
+              } else {
+                this.msMediaSpecsSection(this.msItem)
+              }
+            } else if (this.payload.group.kind === 'tv') {
               this.tvSeasonSection(this.payload.group)
             } else if (this.payload.group.kind === 'movie' && this.payload.group.video !== undefined) {
               this.movieFileInfoSection(this.payload.group.video)
@@ -1890,16 +2857,18 @@ struct PosterDetailPage {
         }
         .position({ left: Tokens.space5, top: this.topInsetVp + Tokens.space3 })
         .zIndex(2)
-        Column() {
-          TouchLightButton({
-            fixedHeight: Tokens.touchMin, horizontalPadding: Tokens.space3, darkGlass: true,
-            a11yLabel: '重新匹配', onTap: (): void => { void this.openRematch(); }
-          }) {
-            Text('重新匹配').fontColor(DETAIL_TEXT).fontSize(Tokens.fontBody).maxLines(1)
+        if (!this.isMediaServer()) {
+          Column() {
+            TouchLightButton({
+              fixedHeight: Tokens.touchMin, horizontalPadding: Tokens.space3, darkGlass: true,
+              a11yLabel: '重新匹配', onTap: (): void => { void this.openRematch(); }
+            }) {
+              Text('重新匹配').fontColor(DETAIL_TEXT).fontSize(Tokens.fontBody).maxLines(1)
+            }
           }
+          .position({ right: Tokens.space5, top: this.topInsetVp + Tokens.space3 })
+          .zIndex(2)
         }
-        .position({ right: Tokens.space5, top: this.topInsetVp + Tokens.space3 })
-        .zIndex(2)
         CopyTransferCapsule({ bottomInset: this.bottomInsetVp, darkGlass: true }).zIndex(3)
       } else {
         Column({ space: Tokens.space4 }) {
@@ -1907,6 +2876,7 @@ struct PosterDetailPage {
             .fontSize(Tokens.fontTitle)
             .fontColor(DETAIL_TEXT)
           Button('返回')
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .height(Tokens.touchMin)
             .backgroundColor(Tokens.accentFill)
             .fontColor(Color.White)
@@ -1928,7 +2898,7 @@ struct PosterDetailPage {
   }
 
   pageTransition() {
-    PageTransitionEnter({ duration: Motion.fadeNormal, curve: Curve.EaseOut }).opacity(0).scale({ x: 0.96, y: 0.96 });
-    PageTransitionExit({ duration: Motion.fadeFast, curve: Curve.EaseIn }).opacity(0).scale({ x: 0.96, y: 0.96 });
+    PageTransitionEnter({ duration: Motion.fadeNormal, curve: Curve.EaseOut }).opacity(0);
+    PageTransitionExit({ duration: Motion.fadeFast, curve: Curve.EaseIn }).opacity(0);
   }
 }

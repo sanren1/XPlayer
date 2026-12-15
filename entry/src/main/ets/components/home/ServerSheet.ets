@@ -1,15 +1,22 @@
-import { KeyboardAvoidMode, UIContext } from '@kit.ArkUI';
+import { TouchFeedback } from '../TouchFeedback';
+import { dialogTransition } from '../SheetDialog';
+import { KeyboardAvoidMode, LengthMetrics, UIContext } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { DialogCloseButton, GlassSurface } from '../GlassSurface';
 import { SegmentRow } from '../SegmentRow';
 import { SelectRow } from '../SelectRow';
 import {
-  cleanServerHost, clearedServerForm, defaultServerPort, getServerProtocol, initialPlainConfirmed, isValidSavedServer,
-  parsePastedServerUrl, parseRemoteServerAddress, parseServerPortInput, plainConfirmKept
+  cleanServerHost, clearedServerForm, defaultServerPort, getServerProtocol, initialPlainConfirmed,
+  isMediaServerProtocol, isValidSavedServer, parsePastedServerUrl, parseRemoteServerAddress, parseServerPortInput,
+  plainConfirmKept
 } from '../../data/ServerModel';
 import type { PastedServerUrl, SavedServer, ServerAddress, ServerFormFields, ServerProtocol } from '../../data/ServerModel';
 import { CredentialVault } from '../../data/CredentialVault';
+import { MediaServerClient } from '../../media/MediaServerClient';
+import type { MediaServerLoginResult } from '../../media/MediaServerClient';
+import { MediaServerError } from '../../media/MediaServerCore';
 import { encodeEndpointPath, parseWebDavAddress } from '../../media/WebDavCore';
 import { NOT_WEBDAV_MESSAGE } from '../../media/ServerBrowser';
 import type { ServerTestResult } from '../../media/ServerBrowser';
@@ -70,6 +77,7 @@ export struct ServerSheet {
   @StorageProp('homeTopInsetVp') private topInset: number = 0;
   @StorageProp('homeBottomInsetVp') private bottomInset: number = 0;
   @State private compactPanel: boolean = false;
+  @State private shortViewport: boolean = false;
   @Prop mode: ServerSheetMode = 'add';
   initial?: SavedServer;
   onSaved: (server: SavedServer) => void = () => {};
@@ -109,9 +117,9 @@ export struct ServerSheet {
     context.setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE_WITH_CARET);
     const s: SavedServer | undefined = this.initial;
     if (s !== undefined) {
-      this.protocolIndex = getServerProtocol(s) === 'ftp' ? 1 : getServerProtocol(s) === 'smb' ? 2 : 0;
+      this.protocolIndex = this.protocolIndexOf(getServerProtocol(s));
       this.name = s.name;
-      this.nameEditedByUser = true;
+      this.nameEditedByUser = s.name.trim().length > 0;
       this.schemeIndex = s.scheme === 'http' ? 0 : 1;
       this.host = s.host;
       this.port = s.port === undefined ? '' : `${s.port}`;
@@ -211,22 +219,76 @@ export struct ServerSheet {
       (port === undefined ? 445 : port) === device.port;
   }
 
+  private currentProtocol(): ServerProtocol {
+    if (this.protocolIndex === 1) return 'ftp';
+    if (this.protocolIndex === 2) return 'smb';
+    if (this.protocolIndex === 3) return 'jellyfin';
+    if (this.protocolIndex === 4) return 'emby';
+    return 'webdav';
+  }
+
+  private protocolIndexOf(protocol: ServerProtocol): number {
+    if (protocol === 'ftp') return 1;
+    if (protocol === 'smb') return 2;
+    if (protocol === 'jellyfin') return 3;
+    if (protocol === 'emby') return 4;
+    return 0;
+  }
+
+  private isMediaServer(): boolean {
+    return isMediaServerProtocol(this.currentProtocol());
+  }
+
+  private resolveMediaServerDeviceId(initial: SavedServer | undefined): string {
+    const existing: string | undefined = initial?.serverDeviceId;
+    if (existing !== undefined && existing.trim().length > 0) {
+      return existing.trim();
+    }
+    return util.generateRandomUUID(true);
+  }
+
+  private mediaServerErrorMessage(error: Object): string {
+    if (error instanceof MediaServerError) {
+      if (error.code === 'INVALID_CREDENTIALS') return '用户名或密码错误';
+      if (error.code === 'NOT_MEDIA_SERVER') return '地址不是 Jellyfin 或 Emby 服务';
+    }
+    return '无法连接服务器';
+  }
+
+  private needsMediaServerAuth(server: SavedServer): boolean {
+    if (this.mode !== 'edit') return true;
+    if (this.password.length > 0) return true;
+    const initial: SavedServer | undefined = this.initial;
+    if (initial === undefined) return true;
+    if (getServerProtocol(initial) !== getServerProtocol(server)) return true;
+    if (initial.scheme !== server.scheme || initial.host !== server.host ||
+      initial.port !== server.port || initial.path !== server.path ||
+      initial.username !== server.username) {
+      return true;
+    }
+    return initial.serverUserId === undefined || initial.serverUserId.trim().length === 0;
+  }
+
   private onHostInput(v: string): void {
-    const pasted: PastedServerUrl | undefined = parsePastedServerUrl(v, this.protocolIndex === 1 ? 'ftp' : this.protocolIndex === 2 ? 'smb' : 'webdav');
+    const protocol: ServerProtocol = this.currentProtocol();
+    const pasted: PastedServerUrl | undefined = parsePastedServerUrl(v, protocol);
     if (pasted === undefined) {
       this.host = v;
       return;
     }
     this.host = pasted.host;
     this.port = pasted.port;
-    if (this.protocolIndex !== 2) this.path = pasted.path;
-    if (this.protocolIndex === 0 && (pasted.scheme === 'http' || pasted.scheme === 'https')) {
+    if (protocol !== 'smb') this.path = pasted.path;
+    if ((protocol === 'webdav' || isMediaServerProtocol(protocol)) && (pasted.scheme === 'http' || pasted.scheme === 'https')) {
       this.schemeIndex = pasted.scheme === 'http' ? 0 : 1;
     }
   }
 
   private protocolLabel(): string {
-    return this.protocolIndex === 1 ? 'FTP' : this.protocolIndex === 2 ? 'SMB' : 'WebDAV';
+    const protocol: ServerProtocol = this.currentProtocol();
+    if (protocol === 'jellyfin') return 'Jellyfin';
+    if (protocol === 'emby') return 'Emby';
+    return protocol === 'ftp' ? 'FTP' : protocol === 'smb' ? 'SMB' : 'WebDAV';
   }
 
   // Returns undefined and sets this.message when the form is invalid.
@@ -253,7 +315,9 @@ export struct ServerSheet {
 
   private collectSettings(): SavedServer | undefined {
     const initial: SavedServer | undefined = this.initial;
-    const protocol: ServerProtocol = this.protocolIndex === 1 ? 'ftp' : this.protocolIndex === 2 ? 'smb' : 'webdav';
+    const protocol: ServerProtocol = this.protocolIndex === 1 ? 'ftp' : this.protocolIndex === 2 ? 'smb' :
+      this.protocolIndex === 3 ? 'jellyfin' : this.protocolIndex === 4 ? 'emby' : 'webdav';
+    const isMedia: boolean = protocol === 'jellyfin' || protocol === 'emby';
     const host: string | undefined = cleanServerHost(this.host);
     if (host === undefined) {
       this.message = this.host.indexOf('@') >= 0 ? '请把账号填在用户名栏' : '请填写有效的主机';
@@ -277,31 +341,72 @@ export struct ServerSheet {
         this.message = '请检查主机和路径';
         return undefined;
       }
+    } else if (isMedia) {
+      const normalizedPath: string = path.length === 0 ? '/' : path;
+      if (/[\s\u0000-\u001f\u007f?#\\]/.test(normalizedPath)) {
+        this.message = '请检查主机和路径';
+        return undefined;
+      }
+      endpoint = { scheme: scheme === 'http' ? 'http' : 'https', host: host, port: port, path: normalizedPath };
     } else {
-      endpoint = parseRemoteServerAddress(protocol,
-        `${authority}${protocol === 'smb' ? this.smbPath() : path.length === 0 ? '/' : path}`);
+      const remoteProtocol: 'ftp' | 'smb' = protocol === 'smb' ? 'smb' : 'ftp';
+      endpoint = parseRemoteServerAddress(remoteProtocol,
+        `${authority}${remoteProtocol === 'smb' ? this.smbPath() : path.length === 0 ? '/' : path}`);
       if (endpoint === undefined) {
         this.message = '请检查主机和路径';
         return undefined;
       }
     }
     const domain: string = protocol === 'smb' ? this.domain.trim() : '';
-    const server: SavedServer = {
+    const trimmedName: string = this.name.trim();
+    const trimmedUsername: string = this.username.trim();
+    const sameMediaEndpoint: boolean = isMedia && initial !== undefined &&
+      initial.protocol === protocol &&
+      initial.scheme === endpoint.scheme &&
+      initial.host === endpoint.host &&
+      initial.port === endpoint.port &&
+      initial.path === endpoint.path &&
+      initial.username === trimmedUsername;
+    if (isMedia && trimmedName.length === 0 && this.mode === 'edit' && sameMediaEndpoint && this.password.length === 0) {
+      this.message = '请填写名称';
+      return undefined;
+    }
+    const server: SavedServer = isMedia ? {
       id: initial !== undefined ? initial.id : `srv-${Date.now()}`,
-      name: this.name.trim(),
+      name: trimmedName.length > 0 ? trimmedName : host,
       protocol: protocol,
       scheme: endpoint.scheme,
       host: endpoint.host,
       port: endpoint.port,
       path: endpoint.path,
-      username: this.username.trim(),
+      username: trimmedUsername,
+      authType: 'basic',
+      serverUserId: sameMediaEndpoint ? initial?.serverUserId : undefined,
+      serverDeviceId: initial?.serverDeviceId,
+      apiPrefix: sameMediaEndpoint ? initial?.apiPrefix : undefined
+    } : {
+      id: initial !== undefined ? initial.id : `srv-${Date.now()}`,
+      name: trimmedName,
+      protocol: protocol,
+      scheme: endpoint.scheme,
+      host: endpoint.host,
+      port: endpoint.port,
+      path: endpoint.path,
+      username: trimmedUsername,
       authType: protocol === 'webdav' && this.authIndex === 1 ? 'digest' : 'basic',
       share: endpoint.share,
       domain: domain.length > 0 ? domain : undefined
     };
     if (!isValidSavedServer(server)) {
-      this.message = '请填写名称和有效的地址';
+      this.message = isMedia ? '请填写有效的地址' : '请填写名称和有效的地址';
       return undefined;
+    }
+    if (isMedia) {
+      if (server.username.length === 0) {
+        this.message = '请填写用户名';
+        return undefined;
+      }
+      return server;
     }
     if (server.username.length === 0 && this.password.length > 0) {
       this.message = '填写密码时需同时填写用户名';
@@ -321,6 +426,25 @@ export struct ServerSheet {
     this.busy = true;
     this.messageIsError = false;
     this.message = '正在连接…';
+    if (server.protocol === 'jellyfin' || server.protocol === 'emby') {
+      try {
+        const deviceId: string = this.resolveMediaServerDeviceId(this.initial);
+        const login: MediaServerLoginResult = await new MediaServerClient().authenticate(
+          server, server.username, this.password, deviceId);
+        const serverName: string = login.serverName.trim();
+        if ((!this.nameEditedByUser || this.name.trim().length === 0) && serverName.length > 0) {
+          this.name = serverName;
+        }
+        this.messageIsError = false;
+        this.message = serverName.length > 0 ? `连接成功 · ${serverName}` : '连接成功';
+      } catch (error) {
+        this.messageIsError = true;
+        this.message = this.mediaServerErrorMessage(error as Object);
+      } finally {
+        this.busy = false;
+      }
+      return;
+    }
     let password: string = this.password;
     if (this.mode === 'edit' && password.length === 0 && !this.clearStoredPassword && server.username.length > 0) {
       const saved: string | undefined = await new CredentialVault().load(server.id);
@@ -345,6 +469,64 @@ export struct ServerSheet {
     if (this.mode === 'password' && this.password.length === 0) {
       this.messageIsError = true;
       this.message = '请输入密码';
+      return;
+    }
+    if (server.protocol === 'jellyfin' || server.protocol === 'emby') {
+      if (!this.needsMediaServerAuth(server)) {
+        this.password = '';
+        this.onSaved(server);
+        return;
+      }
+      this.busy = true;
+      this.messageIsError = false;
+      this.message = '正在连接…';
+      const deviceId: string = this.resolveMediaServerDeviceId(this.initial);
+      let login: MediaServerLoginResult;
+      try {
+        login = await new MediaServerClient().authenticate(server, server.username, this.password, deviceId);
+      } catch (error) {
+        this.busy = false;
+        this.messageIsError = true;
+        this.message = this.mediaServerErrorMessage(error as Object);
+        return;
+      }
+      const vault: CredentialVault = new CredentialVault();
+      const tokenSaved: boolean = await vault.save(server.id, login.auth.accessToken);
+      if (!tokenSaved) {
+        this.busy = false;
+        this.messageIsError = true;
+        this.message = '无法在系统中保存凭据';
+        return;
+      }
+      const serverName: string = login.serverName.trim();
+      const finalName: string = (!this.nameEditedByUser || this.name.trim().length === 0) && serverName.length > 0
+        ? serverName : server.name;
+      if ((!this.nameEditedByUser || this.name.trim().length === 0) && serverName.length > 0) {
+        this.name = finalName;
+      }
+      const updated: SavedServer = {
+        id: server.id,
+        name: finalName,
+        protocol: server.protocol,
+        scheme: server.scheme,
+        host: server.host,
+        port: server.port,
+        path: server.path,
+        username: server.username,
+        authType: 'basic',
+        serverUserId: login.auth.userId,
+        serverDeviceId: deviceId,
+        apiPrefix: login.apiPrefix
+      };
+      if (!isValidSavedServer(updated)) {
+        this.busy = false;
+        this.messageIsError = true;
+        this.message = '服务器返回的信息无效';
+        return;
+      }
+      this.busy = false;
+      this.password = '';
+      this.onSaved(updated);
       return;
     }
     this.busy = true;
@@ -385,6 +567,7 @@ export struct ServerSheet {
       .enabled(!this.busy)
       .padding({ left: Tokens.space3, right: Tokens.space3 })
       .height(Tokens.touchMin)
+      .attributeModifier(new TouchFeedback(this.getUIContext()))
       .onClick(() => { if (!this.busy) onTap(); })
   }
 
@@ -398,6 +581,7 @@ export struct ServerSheet {
           .constraintSize({ minWidth: Tokens.touchMin })
           .textAlign(TextAlign.Center)
           .height(Tokens.touchMin)
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .onClick(() => {
             if (this.discoveryState === 'searching') {
               this.discovery.stop();
@@ -434,6 +618,7 @@ export struct ServerSheet {
           .accessibilitySelected(this.deviceSelected(device))
           .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 8 }))
             .animation({ curve: Motion.springList }))
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .onClick(() => this.pickDevice(device))
         }, (device: SmbDevice) => device.name)
     }
@@ -444,26 +629,28 @@ export struct ServerSheet {
   build() {
     Stack() {
       Column().width('100%').height('100%').backgroundColor(Tokens.scrim).onClick(() => this.requestClose(true))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast }))
       Column() {
-        GlassSurface({ radius: Tokens.radiusL, opaquePanel: true }) {
-          Column({ space: Tokens.space3 }) {
-              Row() {
-                Text(this.mode === 'add' ? '添加服务器'
-                  : this.mode === 'edit' ? '编辑服务器'
-                  : (this.name !== '' ? `输入密码 · ${this.name}` : '输入密码'))
-                  .fontSize(Tokens.fontHeadline).fontColor(Tokens.text).layoutWeight(1)
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                DialogCloseButton({ isEnabled: !this.busy, onClose: (): void => this.requestClose(true) })
-              }.width('100%').flexShrink(0)
-              if (this.message.length > 0) {
-                Text(this.message).fontSize(Tokens.fontCaption).fontColor(this.messageIsError ? Tokens.danger : Tokens.text)
-                  .width('100%').flexShrink(0)
-              }
-              Scroll() {
-                Column({ space: Tokens.space3 }) {
+        Column() {
+          GlassSurface({ radius: Tokens.radiusL, opaquePanel: true }) {
+          Flex({ direction: FlexDirection.Column, space: { main: LengthMetrics.vp(Tokens.space3) } }) {
+            Row() {
+              Text(this.mode === 'add' ? '添加服务器'
+                : this.mode === 'edit' ? '编辑服务器'
+                : (this.name !== '' ? `输入密码 · ${this.name}` : '输入密码'))
+                .fontSize(Tokens.fontHeadline).fontColor(Tokens.text).layoutWeight(1)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              DialogCloseButton({ isEnabled: !this.busy, onClose: (): void => this.requestClose(true) })
+            }.width('100%').flexShrink(0)
+            if (this.message.length > 0) {
+              Text(this.message).fontSize(Tokens.fontCaption).fontColor(this.messageIsError ? Tokens.danger : Tokens.text)
+                .width('100%').flexShrink(0)
+            }
+            Scroll() {
+              Column({ space: Tokens.space3 }) {
               if (this.mode === 'add') {
-                SelectRow({ title: '协议', options: ['WebDAV', 'FTP', 'SMB'], selectedIndex: this.protocolIndex })
+                SelectRow({ title: '协议', options: ['WebDAV', 'FTP', 'SMB', 'Jellyfin', 'Emby'], selectedIndex: this.protocolIndex })
               } else if (this.mode === 'edit') {
                 Row() {
                   Text('协议').fontSize(Tokens.fontTitle).fontColor(Tokens.text).layoutWeight(1)
@@ -472,25 +659,32 @@ export struct ServerSheet {
                 .width('100%')
                 .height(Tokens.touchMin)
               }
+              if (this.mode === 'password' && this.isMediaServer()) {
+                Text('登录已失效，请重新输入密码')
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(Tokens.textSecondary)
+                  .width('100%')
+              }
               if (this.mode !== 'password') {
-                FormField({ label: '名称', value: this.name, hint: '例如：家里的 NAS', onChange: (v: string): void => {
+                FormField({ label: '名称', value: this.name, hint: this.isMediaServer() ? '可选，留空自动获取' : '例如：家里的 NAS', onChange: (v: string): void => {
                   if (this.name !== v) this.nameEditedByUser = true;
                   this.name = v;
                 } })
                 if (this.protocolIndex === 2) {
                   this.nearby()
                 }
-                if (this.protocolIndex === 0) {
+                if (this.protocolIndex === 0 || this.isMediaServer()) {
                   SegmentRow({ title: '连接', options: ['HTTP', 'HTTPS'], selectedIndex: this.schemeIndex })
                 }
                 FormField({ label: '主机', value: this.host, hint: '例如 nas.local', onChange: (v: string): void => { this.onHostInput(v); } })
-                FormField({ label: '端口', value: this.port, hint: `${defaultServerPort(this.currentScheme())}`, inputType: InputType.Number,
+                FormField({ label: '端口', value: this.port, hint: `${defaultServerPort(this.currentScheme(), this.currentProtocol())}`, inputType: InputType.Number,
                   onChange: (v: string): void => { this.port = v.replace(/[^0-9]/g, ''); } })
                 if (this.protocolIndex !== 2) {
-                  FormField({ label: '路径', value: this.path, hint: this.protocolIndex === 0 ? '例如 /dav' : '例如 /video',
+                  FormField({ label: this.isMediaServer() ? '路径前缀' : '路径', value: this.path,
+                    hint: this.protocolIndex === 0 ? '例如 /dav' : this.protocolIndex === 3 ? '可选，例如 /jellyfin' : this.protocolIndex === 4 ? '可选，例如 /emby' : '例如 /video',
                     onChange: (v: string): void => { this.path = v; } })
                 }
-                FormField({ label: '用户名', value: this.username, hint: '匿名访问请留空', onChange: (v: string): void => { this.username = v; } })
+                FormField({ label: '用户名', value: this.username, hint: this.isMediaServer() ? '请输入用户名' : '匿名访问请留空', onChange: (v: string): void => { this.username = v; } })
               }
               FormField({ label: '密码', value: this.password,
                 hint: this.mode === 'edit' && !this.clearStoredPassword ? '留空则保持不变' : '', inputType: InputType.Password,
@@ -499,7 +693,7 @@ export struct ServerSheet {
                   if (v.length > 0) this.clearStoredPassword = false;
                 },
                 onSubmitAction: (): void => { void this.save(); } })
-              if (this.mode === 'edit' && this.password.length === 0) {
+              if (this.mode === 'edit' && this.password.length === 0 && !this.isMediaServer()) {
                 Row({ space: Tokens.space2 }) {
                   Text('保存时清除已存密码').fontSize(Tokens.fontBody).fontColor(Tokens.text).layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.clearStoredPassword })
@@ -519,10 +713,11 @@ export struct ServerSheet {
                   Text('更多').fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
                     .constraintSize({ minWidth: Tokens.touchMin }).height(Tokens.touchMin)
                     .padding({ right: Tokens.space3 })
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => { this.moreOpen = true; })
                 }
               }
-              if (this.protocolIndex === 1 || (this.mode !== 'password' && this.protocolIndex === 0 && this.schemeIndex === 0)) {
+              if (this.protocolIndex === 1 || (this.mode !== 'password' && (this.protocolIndex === 0 || this.isMediaServer()) && this.schemeIndex === 0)) {
                 Row({ space: Tokens.space2 }) {
                   Text(this.protocolIndex === 1 ? 'FTP 会以明文传输数据与密码，仅在可信的局域网中使用' :
                     'HTTP 会以明文传输数据与密码，仅在可信的局域网中使用').fontSize(Tokens.fontCaption)
@@ -533,13 +728,14 @@ export struct ServerSheet {
                 }
                 .width('100%')
               }
-                }.width('100%').alignItems(HorizontalAlign.Start)
-              }.width('100%').constraintSize({ maxHeight: 420 }).scrollBar(BarState.Auto).flexShrink(1)
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }.width('100%').scrollBar(BarState.Auto).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) }).flexShrink(1)
               Row({ space: Tokens.space1 }) {
                 if (this.mode === 'edit') {
                   Text('删除服务器').fontSize(Tokens.fontBody).fontColor(Tokens.danger)
                     .opacity(this.busy ? 0.4 : 1).enabled(!this.busy)
                     .height(Tokens.touchMin).padding({ left: Tokens.space2, right: Tokens.space3 })
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => { if (!this.busy) this.confirmRemoval(); })
                 }
                 Blank()
@@ -553,20 +749,24 @@ export struct ServerSheet {
               }
               .width('100%').flexShrink(0)
           }
-          .width('100%').constraintSize({ maxHeight: '100%' }).padding(Tokens.space4)
+          .width('100%').height('auto').constraintSize({ maxHeight: '100%' }).padding(Tokens.space4)
         }
+        }
+        .width('90%')
+        .constraintSize({ maxWidth: 420, maxHeight: this.shortViewport ? '96%' : '85%' })
+        .borderRadius(Tokens.radiusL)
+        .clip(true)
+        .transition(dialogTransition(true, this.compactPanel))
       }
-      .width('90%')
-      .constraintSize({ maxWidth: 420, maxHeight: '85%' })
-      .borderRadius(Tokens.radiusL)
-      .clip(true)
-        .transition(TransitionEffect.OPACITY.combine(this.compactPanel
-          ? TransitionEffect.move(TransitionEdge.BOTTOM) : TransitionEffect.scale({ x: 0.94, y: 0.94 }))
-          .animation({ curve: Motion.springPanel }))
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .padding({ top: this.topInset + (this.shortViewport ? Tokens.space1 : Tokens.space2), bottom: this.bottomInset + (this.shortViewport ? Tokens.space1 : Tokens.space2) })
+      .hitTestBehavior(HitTestMode.Transparent)
     }
     .width('100%')
     .height('100%')
-    .padding({ top: this.topInset + Tokens.space2, bottom: this.bottomInset + Tokens.space2 })
-    .onAreaChange((_old: Area, area: Area) => { this.compactPanel = Number(area.width) < Number(area.height); })
+    .onAreaChange((_old: Area, area: Area) => { this.compactPanel = Number(area.width) < Number(area.height); this.shortViewport = Number(area.height) < 520; })
   }
 }

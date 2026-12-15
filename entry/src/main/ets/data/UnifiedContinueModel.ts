@@ -21,6 +21,19 @@ export interface BtProgressEntry {
   readonly updatedAtMs: number;
 }
 
+export interface MediaServerContinueEntry {
+  readonly sourceKind: 'jellyfin' | 'emby';
+  readonly serverId: string;
+  readonly itemId: string;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly thumbPath?: string;
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly updatedAtMs: number;
+  readonly completed: boolean;
+}
+
 export interface UnifiedContinueItem {
   readonly id: string;
   readonly sourceKind: ContinueSourceKind;
@@ -34,6 +47,9 @@ export interface UnifiedContinueItem {
   readonly networkKey?: string;
   readonly btInfoHash?: string;
   readonly btFileIndex?: number;
+  readonly mediaServerItemId?: string;
+  readonly mediaServerSubtitle?: string;
+  readonly thumbPath?: string;
 }
 
 interface Candidate {
@@ -52,7 +68,7 @@ function fraction(positionMs: number, durationMs: number): number {
 }
 
 export function mergeContinueWatching(local: ReadonlyArray<PlaybackHistoryRecord>, network: ReadonlyArray<NetworkProgressEntry>,
-  bt: ReadonlyArray<BtProgressEntry>, limit?: number): Array<UnifiedContinueItem> {
+  bt: ReadonlyArray<BtProgressEntry>, limit?: number, mediaServer?: ReadonlyArray<MediaServerContinueEntry>): Array<UnifiedContinueItem> {
   const latest: Map<string, Candidate> = new Map<string, Candidate>();
   const add = (item: UnifiedContinueItem, completed: boolean): void => {
     const key: string = `${item.sourceKind === 'local' ? 'local:' : ''}${item.id}`;
@@ -78,6 +94,17 @@ export function mergeContinueWatching(local: ReadonlyArray<PlaybackHistoryRecord
     add({ id: `bt:${row.infoHash}:${row.fileIndex}`, sourceKind: 'bt', title: row.title, positionMs: row.positionMs,
       durationMs: row.durationMs, progress: fraction(row.positionMs, row.durationMs), updatedAtMs: row.updatedAtMs,
       btInfoHash: row.infoHash, btFileIndex: row.fileIndex }, false);
+  }
+  if (mediaServer !== undefined) {
+    for (const row of mediaServer) {
+      const itemId: string = row.itemId.trim();
+      if ((row.sourceKind !== 'jellyfin' && row.sourceKind !== 'emby') ||
+        !/^[A-Za-z0-9_-]+$/.test(row.serverId) || itemId.length === 0) continue;
+      add({ id: `mediaserver:${row.serverId}:${itemId}`, sourceKind: row.sourceKind, title: row.title,
+        positionMs: row.positionMs, durationMs: row.durationMs, progress: fraction(row.positionMs, row.durationMs),
+        updatedAtMs: row.updatedAtMs, serverId: row.serverId, mediaServerItemId: itemId,
+        mediaServerSubtitle: row.subtitle, thumbPath: row.thumbPath }, row.completed);
+    }
   }
   const active: Array<UnifiedContinueItem> = Array.from(latest.values()).filter((candidate: Candidate): boolean =>
     worthRemembering(candidate.item.positionMs, false) &&

@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Motion } from '../../theme/Motion';
@@ -10,6 +11,8 @@ export struct PlayerErrorCard {
   @Prop canRetry: boolean = false;
   @Prop canRetryWithMpv: boolean = false;
   @Prop canRetryWithAvPlayer: boolean = false;
+  @Prop canTryTranscode: boolean = false;
+  @Prop canFallbackOriginal: boolean = false;
   @Prop technicalDetail: string = '';
   @Prop historyRouteError: boolean = false;
   @Prop historyReselecting: boolean = false;
@@ -18,6 +21,8 @@ export struct PlayerErrorCard {
   onRetry: () => void = () => {};
   onRetryMpv: () => void = () => {};
   onRetryAvPlayer: () => void = () => {};
+  onTryTranscode: () => void = () => {};
+  onFallbackOriginal: () => void = () => {};
   onReselectHistory: () => void = () => {};
   onBack: () => void = () => {};
 
@@ -50,9 +55,11 @@ export struct PlayerErrorCard {
                 Row({ space: Tokens.space2 }) {
                   Text(this.detailExpanded ? '收起技术详情' : '技术详情')
                     .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick((): void => { this.detailExpanded = !this.detailExpanded; })
                   if (this.detailExpanded) {
                     Text('复制').fontSize(Tokens.fontCaption).fontColor('#CCFFFFFF')
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
                       .onClick((): void => { void this.copyDetail(); })
                   }
                 }.width('100%')
@@ -85,6 +92,28 @@ export struct PlayerErrorCard {
                   onTap: (): void => this.onRetryAvPlayer()
                 }) {
                   Text('用 AVPlayer 重试').fontSize(Tokens.fontBody).fontWeight(FontWeight.Medium).fontColor(Color.White)
+                    .padding({ left: Tokens.space5, right: Tokens.space5 })
+                }
+              }
+              if (this.canTryTranscode) {
+                ImmersivePressSurface({
+                  bgColor: '#33FFFFFF',
+                  radius: Tokens.touchMin / 2,
+                  a11yLabel: '服务端转码（720p）',
+                  onTap: (): void => this.onTryTranscode()
+                }) {
+                  Text('服务端转码（720p）').fontSize(Tokens.fontBody).fontWeight(FontWeight.Medium).fontColor(Color.White)
+                    .padding({ left: Tokens.space5, right: Tokens.space5 })
+                }
+              }
+              if (this.canFallbackOriginal) {
+                ImmersivePressSurface({
+                  bgColor: Tokens.accentFill,
+                  radius: Tokens.touchMin / 2,
+                  a11yLabel: '切回原画',
+                  onTap: (): void => this.onFallbackOriginal()
+                }) {
+                  Text('切回原画').fontSize(Tokens.fontBody).fontWeight(FontWeight.Medium).fontColor(Color.White)
                     .padding({ left: Tokens.space5, right: Tokens.space5 })
                 }
               }

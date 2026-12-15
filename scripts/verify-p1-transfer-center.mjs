@@ -26,7 +26,9 @@ assert.equal(normalizeBtMagnet(`magnet:?xt=urn:btih:${hash}&dn=a\nb`), undefined
 
 const browse = read('components/bt/BtBrowseContent.ets');
 assert.doesNotMatch(browse.slice(browse.indexOf('private filterPopup'), browse.indexOf('private header')), /this\.onDownloads\(/);
-assert.doesNotMatch(browse.slice(browse.indexOf('private header'), browse.indexOf('private actionButtons')), /this\.onDownloads\(|this\.openAddLink\(/);
+const browseHeader = browse.slice(browse.indexOf('private header'), browse.indexOf('private actionButtons'));
+assert.doesNotMatch(browseHeader, /this\.openAddLink\(/);
+assert.match(browseHeader, /if\s*\(this\.narrow\)\s*\{[\s\S]*?this\.onDownloads\(\)/);
 const add = read('components/bt/BtAddLinkDialog.ets');
 assert.match(add, /'stream'\s*\|\s*'download'/);
 assert.match(add, /DocumentViewPicker[\s\S]*?在线播放[\s\S]*?下载到本地/);

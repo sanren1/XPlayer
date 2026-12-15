@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { BtSubscriptionService } from '../../media/BtSubscriptionService';
 import { BtSubscriptionRecord, DEFAULT_ANIMEKO_SUBSCRIPTION_URL } from '../../media/BtSubscriptionModel';
 import { sanitizeBtTrackerUrl } from '../../media/TrackerListModel';
@@ -88,6 +89,7 @@ export struct BtSubscriptionDialog {
       }
       if (this.editing !== undefined) {
         Button('删除订阅源', { type: ButtonType.Capsule })
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
           .width('100%').height(Tokens.touchMin).margin({ top: Tokens.space2 })
           .backgroundColor(Tokens.card).fontColor(Tokens.danger)
           .enabled(!this.saving)

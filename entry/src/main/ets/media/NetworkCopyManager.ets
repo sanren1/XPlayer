@@ -53,6 +53,12 @@ export class NetworkCopyManager {
 
   constructor(report: (progress: NetworkCopyProgress) => void) { this.report = report; }
   cancel(): void { this.cancelled = true; }
+  isCancelled(): boolean { return this.cancelled; }
+  reportProgress(progress: NetworkCopyProgress): void { this.report(progress); }
+  async awaitReady(): Promise<void> {
+    await this.ready;
+    this.check();
+  }
 
   static hasActive(): boolean { return NetworkCopyManager.active !== undefined; }
 

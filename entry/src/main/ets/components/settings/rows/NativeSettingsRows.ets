@@ -1,3 +1,5 @@
+import { UIContext } from '@kit.ArkUI';
+import { TouchFeedback } from '../../TouchFeedback';
 import type { MaterialLevelOption } from '../../../data/PreferencesModel';
 import { Tokens } from '../../../theme/Tokens';
 import { immersiveMenuMaterial } from '../../GlassSurface';
@@ -18,21 +20,22 @@ export function settingsGroupHeader(title: string) {
 }
 
 @Builder
-export function mpvEngineNotice(onSwitchToMpv: () => void) {
+export function mpvEngineNotice(ui: UIContext, onSwitchToMpv: () => void) {
   ListItem() {
-    mpvEngineNoticeContent(onSwitchToMpv)
+    mpvEngineNoticeContent(ui, onSwitchToMpv)
   }
 }
 
 @Builder
-export function mpvEngineNoticeContent(onSwitchToMpv: () => void) {
+export function mpvEngineNoticeContent(ui: UIContext, onSwitchToMpv: () => void) {
   Row({ space: 12 }) {
     SymbolGlyph($r('sys.symbol.info_circle_fill')).fontSize(18).fontColor([Tokens.accent])
     Text('当前默认引擎为 AVPlayer，以下选项仅 MPV 生效')
       .fontSize(Tokens.fontCaption)
       .fontColor(Tokens.textSecondary)
       .layoutWeight(1)
-    Button('切至 MPV')
+    Button('切至 MPV', { stateEffect: false })
+      .attributeModifier(new TouchFeedback(ui))
       .fontSize(Tokens.fontCaption)
       .fontWeight(FontWeight.Medium)
       .fontColor(Tokens.accent)
@@ -96,6 +99,18 @@ export struct SelectRow {
   @State private menuOpen: boolean = false;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  private touchFeedback: TouchFeedback | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  private ensureTouchFeedback(): TouchFeedback {
+    if (this.touchFeedback === undefined) {
+      this.touchFeedback = new TouchFeedback(this.getUIContext());
+    }
+    return this.touchFeedback;
+  }
 
   private visibleIndices(): number[] {
     return this.options.map((_item: string, index: number): number => index)
@@ -112,7 +127,7 @@ export struct SelectRow {
     }
   }
   build() {
-    Button({ type: ButtonType.Normal }) {
+    Button({ type: ButtonType.Normal, stateEffect: false }) {
       Row({ space: 8 }) {
         Text(this.title)
           .fontSize(Tokens.fontBody)
@@ -142,6 +157,7 @@ export struct SelectRow {
       .constraintSize({ minHeight: 56 })
       .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }
+    .attributeModifier(this.ensureTouchFeedback())
     .width('100%').height('auto').padding(0)
     .backgroundColor(Color.Transparent)
     .accessibilityText(this.title + ' ' + (this.options[this.excludedIndices.includes(this.selectedIndex) ? 0 : this.selectedIndex] ?? ''))
@@ -172,6 +188,18 @@ export struct ListRow {
   @Prop isEnabled: boolean = true;
   @Prop interactive: boolean = true;
   onTap: () => void = () => {};
+  private touchFeedback: TouchFeedback | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  private ensureTouchFeedback(): TouchFeedback {
+    if (this.touchFeedback === undefined) {
+      this.touchFeedback = new TouchFeedback(this.getUIContext());
+    }
+    return this.touchFeedback;
+  }
   @Builder private rowContent() {
     Row({ space: 8 }) {
       Column({ space: 4 }) {
@@ -194,9 +222,10 @@ export struct ListRow {
 
   build() {
     if (this.interactive) {
-      Button({ type: ButtonType.Normal }) {
+      Button({ type: ButtonType.Normal, stateEffect: false }) {
         this.rowContent()
       }
+      .attributeModifier(this.ensureTouchFeedback())
       .width('100%').height('auto').padding(0)
       .backgroundColor(Color.Transparent)
       .accessibilityText(this.title + ' ' + this.detail + ' ' + this.trailing)

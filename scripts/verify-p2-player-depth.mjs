@@ -24,6 +24,7 @@ assert.match(page, /WebDavPlaybackLeaseRegistry\.progressIdentity\(route\.media\
 const info = read('components/home/FileInfoDialog.ets');
 assert.match(info, /GroupCard/);
 assert.match(info, /分辨率/);
-assert.match(info, /Motion\.springPanel/);
+assert.match(info, /dialogTransition\(true, this\.compactPanel\)/);
+assert.match(read('components/SheetDialog.ets'), /panel \? Motion\.springPanel : Motion\.springQuick/);
 
 console.log('P2-2 player depth: subtitle delay steps/pos/ASS override/codepage, unified audio menu, WebDAV intro/outro key & rich FileInfoDialog passed.');

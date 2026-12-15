@@ -171,7 +171,7 @@ assert.match(home, /import \{[^}]*homeFolderEntries[^}]*\} from '\.\.\/component
 assert.match(homeEntries, /import \{[^}]*buildChildFolderViews[^}]*\} from '\.\.\/\.\.\/media\/FolderBrowseModel';/);
 assert.match(home, /@State\s+private\s+childViews:\s*Map<string,\s*FolderView>\s*=\s*new Map<string,\s*FolderView>\(\);/);
 assert.match(home, /homeFolderEntries\(this\.rawView,\s*this\.location,\s*this\.localPaths,[\s\S]*?this\.childViews = entries\.childViews/);
-assert.match(homeEntries, /childViews: local \? buildChildFolderViews\(paths,\s*raw\.folders\)/);
+assert.match(homeEntries, /childViews: (?:local|wantsPosterChildren) \? buildChildFolderViews\(paths,\s*raw\.folders\)/);
 assert.match(home, /FolderContent\(\{[\s\S]*?localChildViews:\s*this\.childViews/);
 
 // 8. ServerBrowser.ets: software/game directory pruning & TTL directory cache

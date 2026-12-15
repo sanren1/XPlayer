@@ -3,6 +3,11 @@ import { MediaItem } from '../../media/MediaItem';
 import { PlayerEngineId } from '../../player/PlayerEngine';
 import { ServerBrowser, ServerOpenResult } from '../../media/ServerBrowser';
 import { WebDavPlaybackLeaseRegistry } from '../../media/WebDavPlaybackLease';
+import { CredentialVault } from '../../data/CredentialVault';
+import { MediaServerClient } from '../../media/MediaServerClient';
+import { MediaServerError, MediaServerItem } from '../../media/MediaServerCore';
+import { formatMediaServerContinueTitle } from '../../media/MediaServerBrowser';
+import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from '../../media/MediaServerPlaybackLease';
 import { LocalFolderRepository, resolvePickerPath, hasSupportedVideoSuffix } from '../../media/LocalFolderRepository';
 import { BtDownloadManager, BtDownloadTaskDetail, BtDownloadTaskView } from '../../media/BtDownloadManager';
 import { btExtra, btPlaybackTitle, compareBtFilePaths } from '../bt/BtFileOrder';
@@ -34,8 +39,13 @@ export interface PlayerRouteParams {
 
 export function pushPlayer(ui: UIContext, route: PlayerRouteParams, leaseId?: string): Promise<void> {
   return ui.getRouter().pushUrl({ url: 'pages/PlayerPage', params: route }).catch(async (): Promise<void> => {
-    if (leaseId !== undefined) await WebDavPlaybackLeaseRegistry.close(leaseId);
-    else await stopBtPlayerPlayback(route.media.uri);
+    if (leaseId !== undefined) {
+      if (MediaServerPlaybackLeaseRegistry.isLeaseUri(route.media.uri)) {
+        await MediaServerPlaybackLeaseRegistry.close(leaseId);
+      } else {
+        await WebDavPlaybackLeaseRegistry.close(leaseId);
+      }
+    } else await stopBtPlayerPlayback(route.media.uri);
   });
 }
 
@@ -195,6 +205,11 @@ export async function openRemoteContinue(ui: UIContext, context: common.UIAbilit
     return;
   }
 
+  if (item.sourceKind === 'jellyfin' || item.sourceKind === 'emby') {
+    await openMediaServerContinue(ui, item, settings, isCurrent, onBeforePush, onRetry);
+    return;
+  }
+
   const server: SavedServer | undefined = settings.servers?.find((entry: SavedServer): boolean => entry.id === item.serverId);
   if (server === undefined) {
     ui.showAlertDialog({ message: '原服务器已移除', primaryButton: { value: '取消', action: (): void => {} },
@@ -249,4 +264,78 @@ function showContinueFailure(ui: UIContext, message: string, onRetry: () => void
     { value: '移除播放记录', action: onRemove },
     { value: '重试', action: onRetry }
   ] });
+}
+
+function showMediaServerContinueFailure(ui: UIContext, message: string, onRetry?: () => void): void {
+  if (onRetry !== undefined) {
+    ui.showAlertDialog({ title: '无法继续观看', message, buttons: [
+      { value: '取消', action: (): void => {} },
+      { value: '重试', action: onRetry }
+    ] });
+    return;
+  }
+  ui.showAlertDialog({ title: '无法继续观看', message, primaryButton: { value: '确定', action: (): void => {} } });
+}
+
+async function openMediaServerContinue(ui: UIContext, item: UnifiedContinueItem, settings: AppPreferences,
+  isCurrent: () => boolean, onBeforePush: () => void, onRetry: () => void): Promise<void> {
+  const server: SavedServer | undefined = settings.servers?.find((entry: SavedServer): boolean => entry.id === item.serverId);
+  if (server === undefined) {
+    showMediaServerContinueFailure(ui, '原服务器已移除');
+    return;
+  }
+  const itemId: string | undefined = item.mediaServerItemId;
+  if (itemId === undefined || itemId.trim().length === 0) return;
+
+  const vault: CredentialVault = new CredentialVault();
+  const token: string | undefined = await vault.load(server.id).catch((): undefined => undefined);
+  if (!isCurrent()) return;
+  if (token === undefined || token.trim().length === 0 || server.serverUserId === undefined || server.serverUserId.trim().length === 0) {
+    showMediaServerContinueFailure(ui, '登录凭证已失效，请在网络页编辑服务器并重新登录。');
+    return;
+  }
+
+  const client: MediaServerClient = new MediaServerClient();
+  try {
+    const detail: MediaServerItem = await client.getItem(server, token, itemId);
+    if (!isCurrent()) return;
+    let queue: ReadonlyArray<MediaServerItem> = [detail];
+    let startIndex: number = 0;
+    if (detail.type === 'Episode' && detail.seriesId !== undefined && detail.seasonId !== undefined) {
+      const episodes: ReadonlyArray<MediaServerItem> = await client.listEpisodes(server, token, detail.seriesId, detail.seasonId)
+        .catch((): ReadonlyArray<MediaServerItem> => []);
+      if (!isCurrent()) return;
+      const foundIndex: number = episodes.findIndex((ep: MediaServerItem): boolean => ep.id === detail.id);
+      if (foundIndex >= 0) {
+        queue = episodes;
+        startIndex = foundIndex;
+      }
+    }
+    const leaseItems: Array<MediaServerLeaseItem> = queue.map((entry: MediaServerItem): MediaServerLeaseItem => ({
+      itemId: entry.id,
+      title: entry.name,
+      displayTitle: formatMediaServerContinueTitle(entry),
+      durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined
+    }));
+    const leaseId: string = MediaServerPlaybackLeaseRegistry.create(server, token, leaseItems, settings.networkBufferMb);
+    const playlist: Array<MediaItem> = MediaServerPlaybackLeaseRegistry.playlistFor(leaseId, leaseItems);
+    const route: PlayerRouteParams = networkRoute(playlist, startIndex, settings.defaultEngine);
+    route.rememberPlaybackPosition = settings.rememberPlaybackPosition;
+    const resumeMs: number = detail.userData.playbackPositionMs > 0 && !detail.userData.played
+      ? detail.userData.playbackPositionMs : item.positionMs;
+    if (settings.rememberPlaybackPosition && resumeMs > 0) {
+      route.resumePositionMs = resumeMs;
+    }
+    onBeforePush();
+    await pushPlayer(ui, route, leaseId);
+  } catch (error) {
+    if (!isCurrent()) return;
+    if (error instanceof MediaServerError && error.code === 'INVALID_CREDENTIALS') {
+      showMediaServerContinueFailure(ui, '登录已过期，请在网络页编辑服务器并重新登录。');
+    } else if (error instanceof MediaServerError && error.code === 'NOT_FOUND') {
+      showMediaServerContinueFailure(ui, '媒体服务器上已找不到该视频。');
+    } else {
+      showMediaServerContinueFailure(ui, '无法连接媒体服务器，请检查网络后重试。', onRetry);
+    }
+  }
 }

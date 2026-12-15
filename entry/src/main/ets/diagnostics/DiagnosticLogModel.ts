@@ -23,7 +23,7 @@ export type DiagnosticEventCode =
   | 'TRACK_COMMAND' | 'TRACK_RESULT' | 'SUBTITLE_COMMAND' | 'SUBTITLE_RESULT'
   | 'NETWORK_REQUEST' | 'NETWORK_RESULT' | 'NETWORK_CLOSE' | 'NETWORK_ERROR' | 'NETWORK_PROXY' | 'CREDENTIAL_UNAVAILABLE' | 'MEDIA_PROBE_FAILED';
 export type DiagnosticEngine = 'avplayer' | 'mpv';
-export type DiagnosticProtocol = 'local' | 'webdav' | 'ftp' | 'smb';
+export type DiagnosticProtocol = 'local' | 'webdav' | 'ftp' | 'smb' | 'jellyfin' | 'emby';
 export type DiagnosticMeasurement = 'px' | 'vp';
 export type DiagnosticReason = 'initial' | 'avoid-area-change' | 'home-state' | 'player-state' |
   'mpv-ready' | 'mpv-open-submitted' | 'mpv-start-file' | 'mpv-end-file-not-ready' |

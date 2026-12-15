@@ -1,3 +1,4 @@
+import { TouchFeedback } from './TouchFeedback';
 import { Tokens } from '../theme/Tokens';
 
 @Component
@@ -39,6 +40,7 @@ export struct StepperRow {
         .enabled(this.canDecrease())
         .opacity(this.canDecrease() ? 1 : 0.35)
         .accessibilityText('减少')
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
         .onClick(() => {
           this.value = Math.max(this.min, this.value - this.step);
         })
@@ -61,6 +63,7 @@ export struct StepperRow {
         .enabled(this.canIncrease())
         .opacity(this.canIncrease() ? 1 : 0.35)
         .accessibilityText('增加')
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
         .onClick(() => {
           this.value = Math.min(this.max, this.value + this.step);
         })

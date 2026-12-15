@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { SymbolButton } from '../SymbolButton';
@@ -43,6 +44,7 @@ export struct DockedContent {
             onSecondary: () => { this.onAddServer(); } })
           if (this.collapsed) {
             Button('或打开单个文件', { type: ButtonType.Normal }).height(Tokens.touchMin).margin({ top: Tokens.space2 })
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .fontSize(Tokens.fontBody).fontColor(Tokens.accent).backgroundColor(Color.Transparent)
               .onClick(() => { this.onOpenFile(); })
           }

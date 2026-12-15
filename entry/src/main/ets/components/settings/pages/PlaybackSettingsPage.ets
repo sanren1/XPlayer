@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { Tokens } from '../../../theme/Tokens';
 import { SelectRow, SettingsChoice, SwitchRow, settingsGroupHeader } from '../rows/NativeSettingsRows';
 import { LONG_PRESS_SPEEDS } from '../../../data/PreferencesModel';
@@ -23,6 +24,7 @@ export struct PlaybackSettingsPage {
   @Link longPressIndex: number;
   @Link networkBufferIndex: number;
   @Link gesturesEnabled: boolean;
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   onChoice: (choice: SettingsChoice) => void = () => {};
 
@@ -65,6 +67,6 @@ export struct PlaybackSettingsPage {
             .padding({ left: 16, right: 16, top: 8, bottom: 4 })
         }
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 }

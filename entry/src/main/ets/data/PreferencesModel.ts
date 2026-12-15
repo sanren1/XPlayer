@@ -126,6 +126,8 @@ export interface AppPreferences {
   readonly gesturesEnabled?: boolean;
   readonly immersiveMaterialEnabled?: boolean;
   readonly immersiveMaterialLevel?: MaterialLevelOption;
+  readonly autoCheckUpdate?: boolean;
+  readonly ignoredUpdateTag?: string;
 }
 
 export type PosterLanguage = 'zh-CN' | 'en-US';
@@ -187,7 +189,9 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   subtitleShadowOffset: 1,
   gesturesEnabled: true,
   immersiveMaterialEnabled: true,
-  immersiveMaterialLevel: 'adaptive'
+  immersiveMaterialLevel: 'adaptive',
+  autoCheckUpdate: true,
+  ignoredUpdateTag: ''
 };
 
 function hasOnlyKeys(value: Record<string, Object>, allowed: ReadonlyArray<string>): boolean {
@@ -264,6 +268,8 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.gesturesEnabled === undefined || typeof settings.gesturesEnabled === 'boolean') &&
     (settings.immersiveMaterialEnabled === undefined || typeof settings.immersiveMaterialEnabled === 'boolean') &&
     (settings.immersiveMaterialLevel === undefined || MATERIAL_LEVELS.indexOf(settings.immersiveMaterialLevel) >= 0) &&
+    (settings.autoCheckUpdate === undefined || typeof settings.autoCheckUpdate === 'boolean') &&
+    (settings.ignoredUpdateTag === undefined || typeof settings.ignoredUpdateTag === 'string') &&
     (speed === undefined || DEFAULT_SPEEDS.indexOf(speed) >= 0) &&
     (step === undefined || SEEK_STEPS.indexOf(step) >= 0) &&
     (settings.longPressSpeed === undefined || LONG_PRESS_SPEEDS.indexOf(settings.longPressSpeed) >= 0) &&
@@ -286,7 +292,10 @@ function cloneServers(servers: Array<SavedServer>): Array<SavedServer> {
   // Field-by-field copy: anything outside the model (a stray password) is dropped.
   return servers.map((s: SavedServer): SavedServer => ({
     id: s.id, name: s.name, protocol: getServerProtocol(s), scheme: s.scheme, host: s.host, port: s.port,
-    path: s.path, username: s.username, authType: s.authType, share: s.share, domain: s.domain
+    path: s.path, username: s.username, authType: s.authType, share: s.share, domain: s.domain,
+    ...(s.serverUserId !== undefined ? { serverUserId: s.serverUserId } : {}),
+    ...(s.serverDeviceId !== undefined ? { serverDeviceId: s.serverDeviceId } : {}),
+    ...(s.apiPrefix !== undefined ? { apiPrefix: s.apiPrefix } : {})
   }));
 }
 
@@ -343,7 +352,9 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     subtitleShadowOffset: settings.subtitleShadowOffset ?? DEFAULT_PREFERENCES.subtitleShadowOffset,
     gesturesEnabled: settings.gesturesEnabled ?? DEFAULT_PREFERENCES.gesturesEnabled,
     immersiveMaterialEnabled: settings.immersiveMaterialEnabled ?? DEFAULT_PREFERENCES.immersiveMaterialEnabled,
-    immersiveMaterialLevel: settings.immersiveMaterialLevel ?? DEFAULT_PREFERENCES.immersiveMaterialLevel
+    immersiveMaterialLevel: settings.immersiveMaterialLevel ?? DEFAULT_PREFERENCES.immersiveMaterialLevel,
+    autoCheckUpdate: settings.autoCheckUpdate ?? DEFAULT_PREFERENCES.autoCheckUpdate,
+    ignoredUpdateTag: settings.ignoredUpdateTag ?? ''
   };
   if (settings.localFolders !== undefined) encoded['localFolders'] = cloneSavedLocalFolders(settings.localFolders);
   if (settings.btDefaultDownloadDirUri !== undefined) encoded['btDefaultDownloadDirUri'] = settings.btDefaultDownloadDirUri;
@@ -435,7 +446,10 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
         ? data['immersiveMaterialEnabled'] as boolean : DEFAULT_PREFERENCES.immersiveMaterialEnabled,
       immersiveMaterialLevel: typeof data['immersiveMaterialLevel'] === 'string' &&
         MATERIAL_LEVELS.indexOf(data['immersiveMaterialLevel'] as MaterialLevelOption) >= 0
-        ? data['immersiveMaterialLevel'] as MaterialLevelOption : DEFAULT_PREFERENCES.immersiveMaterialLevel
+        ? data['immersiveMaterialLevel'] as MaterialLevelOption : DEFAULT_PREFERENCES.immersiveMaterialLevel,
+      autoCheckUpdate: typeof data['autoCheckUpdate'] === 'boolean'
+        ? data['autoCheckUpdate'] as boolean : DEFAULT_PREFERENCES.autoCheckUpdate,
+      ignoredUpdateTag: typeof data['ignoredUpdateTag'] === 'string' ? data['ignoredUpdateTag'] as string : ''
     };
     const folders: Array<SavedLocalFolder> = Array.isArray(data['localFolders'])
       ? cloneSavedLocalFolders((data['localFolders'] as Array<Object>).filter(isLocalFolderShape) as Array<SavedLocalFolder>)
@@ -557,6 +571,8 @@ export interface PreferencesPatch {
   readonly gesturesEnabled?: boolean;
   readonly immersiveMaterialEnabled?: boolean;
   readonly immersiveMaterialLevel?: MaterialLevelOption;
+  readonly autoCheckUpdate?: boolean;
+  readonly ignoredUpdateTag?: string;
 }
 
 // ArkTS has no object spread. A patch cannot clear an optional field to undefined (acceptable for now).
@@ -616,6 +632,8 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     subtitleShadowOffset: patch.subtitleShadowOffset !== undefined ? patch.subtitleShadowOffset : s.subtitleShadowOffset,
     gesturesEnabled: patch.gesturesEnabled !== undefined ? patch.gesturesEnabled : s.gesturesEnabled,
     immersiveMaterialEnabled: patch.immersiveMaterialEnabled !== undefined ? patch.immersiveMaterialEnabled : s.immersiveMaterialEnabled,
-    immersiveMaterialLevel: patch.immersiveMaterialLevel !== undefined ? patch.immersiveMaterialLevel : s.immersiveMaterialLevel
+    immersiveMaterialLevel: patch.immersiveMaterialLevel !== undefined ? patch.immersiveMaterialLevel : s.immersiveMaterialLevel,
+    autoCheckUpdate: patch.autoCheckUpdate !== undefined ? patch.autoCheckUpdate : s.autoCheckUpdate,
+    ignoredUpdateTag: patch.ignoredUpdateTag !== undefined ? patch.ignoredUpdateTag : s.ignoredUpdateTag
   };
 }

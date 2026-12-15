@@ -31,7 +31,8 @@ export struct SymbolButton {
         }
       }
       .justifyContent(FlexAlign.Center)
-      .padding({ left: Tokens.space2, right: Tokens.space2 })
+      .alignItems(HorizontalAlign.Center)
+      .padding(this.label !== undefined ? { left: Tokens.space2, right: Tokens.space2 } : 0)
     }
   }
 }

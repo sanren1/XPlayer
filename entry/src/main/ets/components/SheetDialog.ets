@@ -1,7 +1,20 @@
+import { TouchFeedback } from './TouchFeedback';
 import { LengthMetrics } from '@kit.ArkUI';
 import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
 import { DialogCloseButton, GlassSurface } from './GlassSurface';
+
+export function dialogTransition(panel: boolean, compact: boolean = false): TransitionEffect {
+  const enter: TransitionEffect = compact ? TransitionEffect.move(TransitionEdge.BOTTOM) :
+    TransitionEffect.scale({ x: 0.96, y: 0.96 });
+  const exit: TransitionEffect = compact ? TransitionEffect.translate({ y: 24 }) :
+    TransitionEffect.scale({ x: 0.98, y: 0.98 });
+  return TransitionEffect.asymmetric(
+    TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+      .combine(enter.animation({ curve: panel ? Motion.springPanel : Motion.springQuick })),
+    TransitionEffect.OPACITY.combine(exit).animation({ duration: Motion.fadeFast, curve: Curve.EaseIn })
+  );
+}
 
 // Panel for @CustomDialog bodies (open the controller with customStyle: true): title row with close, content, optional primary pill.
 @Component
@@ -36,12 +49,16 @@ export struct SheetDialog {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
             DialogCloseButton({ onClose: (): void => this.onClose() })
-          }.width('100%').constraintSize({ minHeight: Tokens.touchMin }).padding({ left: Tokens.space2 }).flexShrink(0)
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touchMin })
+          .padding({ left: Tokens.space2 })
+          .flexShrink(0)
           Scroll() {
             Column() {
               this.content()
             }.width('100%')
-          }.width('100%').scrollBar(BarState.Auto).flexShrink(1)
+          }.width('100%').scrollBar(BarState.Auto).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) }).flexShrink(1)
           if (this.primaryLabel.length > 0) {
             if (this.actionHint.length > 0) {
               Text(this.actionHint).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -50,10 +67,12 @@ export struct SheetDialog {
             Row({ space: Tokens.space2 }) {
               if (this.secondaryLabel.length > 0) {
                 Button(this.secondaryLabel).layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontBody)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .backgroundColor(Tokens.accentSoft).fontColor(Tokens.accent)
                   .enabled(this.primaryEnabled).onClick((): void => this.onSecondary())
               }
               Button(this.primaryLabel).layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontBody)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .fontWeight(FontWeight.Medium).fontColor(Color.White)
                 .backgroundColor(this.primaryTone === 'danger' ? Tokens.dangerFill : Tokens.accentFill)
                 .enabled(this.primaryEnabled).onClick((): void => this.onPrimary())
@@ -64,9 +83,6 @@ export struct SheetDialog {
     }
     .width('92%')
     .constraintSize({ maxWidth: 460, maxHeight: '80%' })
-    .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
-      .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }).animation({
-        curve: this.panelMotion ? Motion.springPanel : Motion.springQuick
-      })))
+    .transition(dialogTransition(this.panelMotion))
   }
 }

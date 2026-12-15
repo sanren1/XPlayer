@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import type { MaterialLevelOption } from '../../data/PreferencesModel';
 import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
@@ -138,8 +139,18 @@ export struct BtDownloadContent {
     this.alive = true;
     this.barHeight = this.topInset + Tokens.space3 + HEADER_VP;
     const context: common.UIAbilityContext = this.context();
-    const manager: BtDownloadManager = BtDownloadManager.get(context);
-    this.manager = manager;
+    this.manager = BtDownloadManager.get(context);
+    this.observeRows(true);
+  }
+
+  private observeRows(visible: boolean): void {
+    if (!visible) {
+      this.unsubscribe?.();
+      this.unsubscribe = undefined;
+      return;
+    }
+    const manager: BtDownloadManager | undefined = this.manager;
+    if (!this.alive || manager === undefined || this.unsubscribe !== undefined) return;
     this.rows = manager.list();
     this.unsubscribe = manager.subscribe((): void => { if (this.alive) this.rows = manager.list(); });
   }
@@ -153,8 +164,7 @@ export struct BtDownloadContent {
     this.pickerDialog?.close();
     this.bufferDialog?.close();
     this.cancelManual();
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
+    this.observeRows(false);
   }
 
   private cancelManual(): void {
@@ -585,27 +595,30 @@ export struct BtDownloadContent {
           a11yLabel: this.showBack ? '返回 BT 搜索' : '显示侧栏',
           onTap: (): void => { if (this.showBack) this.onBack(); else this.onShowSidebar(); }
         }) {
-          SymbolGlyph(this.showBack ? $r('sys.symbol.arrowshape_left_fill') : $r('sys.symbol.list_bullet_square_fill'))
+          SymbolGlyph(this.showBack ? $r('sys.symbol.chevron_left') : $r('sys.symbol.line_3_horizontal'))
             .fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
         }
       }
-      GlassSurface({ radius: HEADER_VP / 2, translucent: true, fitWidth: true }) {
-        Row() {
-          Text('下载管理').fontSize(Tokens.fontTitle).fontColor(Tokens.text).fontWeight(FontWeight.Medium)
-        }.height(HEADER_VP).padding({ left: Tokens.space4, right: Tokens.space4 })
-      }
+      Row() {
+        GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, fitWidth: true, interactive: true }) {
+          Row() {
+            Text('下载管理').fontSize(Tokens.fontTitle).fontColor(Tokens.text).fontWeight(FontWeight.Medium).maxLines(1)
+          }.constraintSize({ minWidth: 108 }).height('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+            .padding({ left: Tokens.space4, right: Tokens.space4 })
+        }
+      }.height(HEADER_VP)
       Blank()
       if (this.completedRows().length > 0) {
         TouchLightButton({
-          fixedHeight: HEADER_VP, horizontalPadding: Tokens.space4, a11yLabel: '清除已完成记录', lightGroup: 'bt-download-bar',
+          fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '清除已完成记录',
           isEnabled: this.pendingTarget === undefined && !this.deletingTask && !this.query,
           onTap: (): void => this.confirmClearCompleted()
         }) {
-          Text('清除已完成记录').fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
+          SymbolGlyph($r('sys.symbol.clean')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
         }
       }
       TouchLightButton({
-        fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '添加 BT 链接或种子', lightGroup: 'bt-download-bar',
+        fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '添加 BT 链接或种子',
         onTap: (): void => this.openAddLink()
       }) {
         SymbolGlyph($r('sys.symbol.plus')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
@@ -616,16 +629,14 @@ export struct BtDownloadContent {
     .zIndex(2)
   }
 
-  @Builder private fileToggle(task: RepeatItem<BtDownloadTaskView>, compact: boolean) {
-    Button({ type: ButtonType.Capsule }) {
-      Row({ space: Tokens.space1 }) {
-        Text(this.filesVisible(task.item) ? '收起' : (compact ? '展开' : '展开 ' + task.item.savedLocalPaths.length + ' 个文件'))
-          .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
-        SymbolGlyph($r('sys.symbol.play_fill')).fontSize(10).fontColor([Tokens.accent])
-          .rotate({ angle: this.filesVisible(task.item) ? 90 : 0 })
-      }
+  @Builder private fileToggle(task: RepeatItem<BtDownloadTaskView>, _compact: boolean) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph($r('sys.symbol.chevron_down'))
+        .fontSize(18).fontWeight(FontWeight.Medium).fontColor([Tokens.text])
+        .rotate({ angle: this.filesVisible(task.item) ? 180 : 0 })
     }
-    .height(Tokens.touchMin).backgroundColor(Color.Transparent)
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
+    .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
     .accessibilityText((this.filesVisible(task.item) ? '收起文件 ' : '展开文件 ') + task.item.title)
     .onClick((): void => {
       this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => this.toggleFiles(task.item))
@@ -806,7 +817,8 @@ export struct BtDownloadContent {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.textSecondary])
         }
-        .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
+        .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
         .margin({ right: Tokens.space2 }).accessibilityText('文件操作').enabled(this.pendingTarget === undefined)
         .bindMenu(this.completedFileMenu(taskId, file), {
           placement: Placement.BottomRight,
@@ -883,6 +895,7 @@ export struct BtDownloadContent {
               }
               if (this.query.length > 0 || this.completedRows().length >= 8) {
                 Search({ value: this.query, placeholder: '搜索已完成任务' })
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onChange((value: string): void => { this.query = value; })
                 if (this.completedRows().length === 0) {
                   Text('没有匹配的已完成任务').fontColor(Tokens.textSecondary)
@@ -905,7 +918,8 @@ export struct BtDownloadContent {
                           }
                           Button({ type: ButtonType.Circle }) {
                             SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.text])
-                          }.width(Tokens.touchMin).height(Tokens.touchMin).margin({ right: Tokens.space2 })
+                          }.width(Tokens.touchMin).height(Tokens.touchMin).padding(0).margin({ right: Tokens.space2 })
+                            .attributeModifier(new TouchFeedback(this.getUIContext()))
                             .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + task.item.title)
                             .bindMenu(this.completedMenu(task.item), { placement: Placement.BottomRight,
                               systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
@@ -935,5 +949,6 @@ export struct BtDownloadContent {
       this.header()
       this.floatingToggleAction()
     }.width('100%').height('100%').backgroundColor(Tokens.bg)
+    .onVisibleAreaChange([0], (visible: boolean, ratio: number): void => this.observeRows(visible && ratio > 0))
   }
 }

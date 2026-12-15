@@ -7,13 +7,14 @@ import { publishMaterialPreferences } from '../components/GlassSurface';
 import { DockedContent } from '../components/home/DockedContent';
 import { FloatingSidebar } from '../components/home/FloatingSidebar';
 import { FolderContent, VideoTileInfo } from '../components/home/FolderContent';
+import { MediaServerBrowseContent } from '../components/home/MediaServerBrowseContent';
 import { FolderCounter, MediaInfoLoader } from '../components/home/MediaInfoLoader';
 import { NarrowHome, narrowBarClearance } from '../components/home/NarrowHome';
-import { removeDeletedHistory, homeFolderEntries, HomeFolderEntries, infoFacts, patchTile, continueEntries, initialWidthVp, initialHeightVp, folderEntries, rootTitle, serverEntries, focusEntry, pickLocalFolder, loadHomeHistory, HomeHistory, removeContinueItem, clearContinueItems } from '../components/home/HomeEntries';
+import { removeDeletedHistory, homeFolderEntries, HomeFolderEntries, infoFacts, patchTile, continueEntries, initialWidthVp, initialHeightVp, folderEntries, rootTitle, serverEntries, focusEntry, pickLocalFolder, loadHomeHistory, loadMediaServerHistory, HomeHistory, removeContinueItem, clearContinueItems, checkAutoAppUpdate } from '../components/home/HomeEntries';
 import { confirmRemoveServer, removeServerCredential, ServerSheet, ServerSheetMode } from '../components/home/ServerSheet';
 import { PlayerRouteParams, pushPlayer, localRoute, localPlaylistRoute, pushNetworkPlaylist, pushBtPlayback, localContinueRoute, openRemoteContinue } from '../components/home/HomePlayback';
 import { FileInfoDialog } from '../components/home/FileInfoDialog';
-import { buildPosterDetailPayload, openPosterDetail } from '../components/home/PosterDetailBridge';
+import { buildPosterDetailPayload, openMediaServerDetail, openPosterDetail } from '../components/home/PosterDetailBridge';
 import { MediaFacts } from '../data/MediaInfoModel';
 import { SettingsPanel } from '../components/settings/SettingsPanel';
 import { BtHomeContent } from '../components/bt/BtBrowseContent';
@@ -22,6 +23,8 @@ import { DocumentViewPickerAdapter } from '../media/DocumentPickerAdapter';
 import { FolderPathListing, LocalFolderRepository, PickedLocalFolder } from '../media/LocalFolderRepository';
 import { buildFolderView, descendServerView, ServerDescendResult, defaultAscending, FolderView, VideoEntry } from '../media/FolderBrowseModel';
 import { NOT_WEBDAV_MESSAGE, ServerBrowser, ServerOpenResult, testServer } from '../media/ServerBrowser';
+import { MediaServerBrowser } from '../media/MediaServerBrowser';
+import { MediaServerItem } from '../media/MediaServerCore';
 import { MediaItem } from '../media/MediaItem';
 import { PosterGroup } from '../media/PosterAggregateModel';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, PosterMatch } from '../media/TmdbModel';
@@ -33,13 +36,11 @@ import { PlaybackHistorySaveResult, PlaybackHistoryStore } from '../data/Playbac
 import { PlaybackHistoryRecord } from '../data/PlaybackHistoryModel';
 import type { UnifiedContinueItem } from '../data/UnifiedContinueModel';
 import { SavedLocalFolder } from '../data/LocalFolderModel';
-import { SavedServer } from '../data/ServerModel';
+import { getServerProtocol, isMediaServerProtocol, SavedServer } from '../data/ServerModel';
 import { PosterLayoutCache, PosterLayoutSnapshot } from '../data/PosterLayoutCache';
 import { parentLocation, playlistFor, PlaylistSlice, resolveStartLocation } from '../data/HomeNavigationModel';
-import {
-  baseName, BtHomeSection, EMPTY_MEMORY, forget, mergeFolder, memoryOf, NarrowMemory, NarrowTab, pruneMemory, relativeServerView, remember, sameLocation,
-  tabForLocation, toServerAbsolute, unwatchedRecord, upsertServer, watchedRecord, withFolderStatus
-} from '../data/HomePageModel';
+import { baseName, BtHomeSection, EMPTY_MEMORY, forget, mergeFolder, memoryOf, NarrowMemory, NarrowTab, pruneMemory, relativeServerView, remember, sameLocation,
+  tabForLocation, toServerAbsolute, unwatchedRecord, upsertServer, watchedRecord, withFolderStatus } from '../data/HomePageModel';
 
 type ContentStatus = 'loading' | 'ready' | 'permission-required' | 'error';
 const SETTINGS_ENTRY_ID: string = 'home-settings-entry';
@@ -48,7 +49,6 @@ const EMPTY_VIEW: FolderView = { folders: [], videos: [], exists: true };
 @Entry
 @Component
 struct HomePage {
-  // AppStorage, not a plain field: the ability publishes the insets after the page exists, so they must re-render.
   @StorageLink('homeTopInsetVp') private homeTopInsetVp: number = 0;
   @StorageLink('homeBottomInsetVp') private homeBottomInsetVp: number = 0;
   @StorageProp('btDownloadCompletedRevision') @Watch('localTransfersChanged') private btDownloadCompletedRevision: number = 0;
@@ -62,24 +62,22 @@ struct HomePage {
   @State private tiles: Array<VideoTileInfo> = [];
   @State private status: ContentStatus = 'loading'; @State private message: string = '';
   @State private recent: Array<UnifiedContinueItem> = [];
-  @State private windowWidth: number = initialWidthVp(); // onAreaChange takes over
-  @State private windowHeight: number = initialHeightVp(); @State private collapsed: boolean = false;
+  @State private windowWidth: number = initialWidthVp(); @State private windowHeight: number = initialHeightVp(); @State private collapsed: boolean = false;
   @State private narrowTab: NarrowTab = 'continue'; @State private btSection: BtHomeSection | undefined = undefined; private returnBtSection: BtHomeSection | undefined = undefined;
-  // Last place opened in each narrow tab; undefined means the tab shows its list.
   @State private memory: NarrowMemory = EMPTY_MEMORY;
   @State private settingsVisible: boolean = false; @State private settingsSplit: boolean = false;
   @State private sheetVisible: boolean = false; @State private sheetMode: ServerSheetMode = 'add';
   @State private sheetServer: SavedServer | undefined = undefined;
   @State private infoPath: string = ''; @State private posterSnapshot: PosterLayoutSnapshot | undefined = undefined;
+  private localPoster: PosterLayoutSnapshot | undefined = undefined;
   private readonly settingsStack: NavPathStack = new NavPathStack();
-  @State private selectionActive: boolean = false;
+  @State private selectionActive: boolean = false; @State private mediaServerRevision: number = 0;
   private folderBack: (() => boolean) | undefined = undefined; private sheetBack: (() => void) | undefined = undefined;
   private context: common.UIAbilityContext | undefined = undefined;
-  private prefsStore: PreferencesStore | undefined = undefined;
-  private historyStore: PlaybackHistoryStore | undefined = undefined;
+  private prefsStore: PreferencesStore | undefined = undefined; private historyStore: PlaybackHistoryStore | undefined = undefined;
   private prefsWritable: boolean = false; // A save built from defaults would erase folders and servers.
   private readonly folders: LocalFolderRepository = new LocalFolderRepository();
-  private readonly browser: ServerBrowser = new ServerBrowser();
+  private readonly browser: ServerBrowser = new ServerBrowser(); private readonly mediaServerBrowser: MediaServerBrowser = new MediaServerBrowser();
   private readonly picker: DocumentViewPickerAdapter = new DocumentViewPickerAdapter();
   private readonly counter: FolderCounter = new FolderCounter(this.folders, (c: Map<string, number>): void => { this.counts = c; });
   private readonly loader: MediaInfoLoader = new MediaInfoLoader((uri: string): void => {
@@ -96,15 +94,15 @@ struct HomePage {
     if (host === undefined) return;
     this.context = host as common.UIAbilityContext;
     this.prefsStore = new PreferencesStore(this.context); this.historyStore = new PlaybackHistoryStore(this.context);
-    this.loader.open(this.context.cacheDir); this.browser.progressStore = new NetworkProgressStore(this.context);
+    this.loader.open(this.context.cacheDir); this.browser.progressStore = new NetworkProgressStore(this.context); this.mediaServerBrowser.setCacheDir(this.context.cacheDir);
     void this.start();
   }
   onPageShow(): void {
     const stopped: Promise<void> = stopBtPlayerPlayback().catch((): void => {});
     if (this.returnBtSection !== undefined) { this.btSection = this.returnBtSection; this.returnBtSection = undefined; if (!this.docked()) this.narrowTab = 'bt'; }
-    if (this.started) { void stopped.then((): Promise<void> => this.loadHistory()); if (this.btSection === undefined && this.location?.kind === 'server') this.openPath(this.location.path); else this.loadMediaInfo(); }
+    if (this.started) { void stopped.then((): Promise<void> => this.loadHistory()); if (this.btSection === undefined && this.location?.kind === 'server' && this.activeMediaServer() === undefined) this.openPath(this.location.path); else this.loadMediaInfo(); }
   }
-  aboutToDisappear(): void { this.token += 1; this.historyGen += 1; void this.browser.close(); this.loader.reset(); }
+  aboutToDisappear(): void { this.token += 1; this.historyGen += 1; void this.browser.close(); this.mediaServerBrowser.close(); this.loader.reset(); }
   onBackPress(): boolean {
     if (this.closeTopLayer()) return true;
     if (this.btSection !== undefined) {
@@ -119,7 +117,6 @@ struct HomePage {
     else return false;
     return true;
   }
-  // Restores what the tab showed last; a tab without memory shows its list.
   private changeTab(tab: NarrowTab): void {
     if (tab !== this.narrowTab) this.narrowInteractionRevision++;
     this.narrowTab = tab;
@@ -153,7 +150,7 @@ struct HomePage {
     await this.loadHistory();
     if (token !== this.token) return;
     this.narrowTab = tabForLocation(start, this.continueList().length > 0); this.started = true;
-    if (start !== undefined) void this.open(start);
+    if (start !== undefined) void this.open(start); void checkAutoAppUpdate(this.getUIContext(), this.context, this.settings, (tag: string): void => this.update({ ignoredUpdateTag: tag }));
     for (const folder of this.savedFolders().slice()) {
       this.setFolderStatus(folder.uri, (await this.folders.hasActiveReadPermission(folder)) ? 'ready' : 'authorization-lost');
     }
@@ -172,11 +169,11 @@ struct HomePage {
     }
   }
 
-  // SettingsPanel builds `next` with withPreferences(settings, …)
   private applySettings(next: AppPreferences): void {
-    this.settings = next;
-    this.syncMaterial(); applyBtNetworkPreferences(this.context, this.settings);
+    const reloadHistory: boolean = !this.settings.rememberPlaybackPosition && next.rememberPlaybackPosition;
+    this.localPoster = undefined; this.settings = next; this.syncMaterial(); applyBtNetworkPreferences(this.context, this.settings);
     if (this.prefsStore !== undefined && this.prefsWritable) void this.prefsStore.save(next);
+    if (reloadHistory) void this.loadHistory();
   }
   private syncMaterial(): void { publishMaterialPreferences(this.settings.immersiveMaterialEnabled ?? true, this.settings.immersiveMaterialLevel ?? 'adaptive'); }
   private thumbsCleared(): void { if (this.context === undefined) return; this.loader.invalidate(this.context.cacheDir); void this.loadHistory(); this.loadMediaInfo(); }
@@ -190,8 +187,8 @@ struct HomePage {
     this.recent = result.items;
     this.historyById = new Map<string, PlaybackHistoryRecord>(result.records.map((r: PlaybackHistoryRecord): [string, PlaybackHistoryRecord] => [r.mediaId, r]));
     this.refreshView();
-    void this.loader.withContinueThumbnails(result.records, (): boolean => g === this.historyGen,
-      (): void => { this.recent = this.recent.slice(); });
+    void this.loader.withContinueThumbnails(result.records, (): boolean => g === this.historyGen, (): void => { this.recent = this.recent.slice(); });
+    if (this.settings.rememberPlaybackPosition) void loadMediaServerHistory(this.context.cacheDir, this.savedServers(), result, (): boolean => g === this.historyGen, (items: Array<UnifiedContinueItem>): void => { this.recent = items; });
   }
 
   private setFolderStatus(uri: string, status: 'ready' | 'authorization-lost'): void {
@@ -205,23 +202,35 @@ struct HomePage {
   private async open(rawLoc: BrowseLocation, forceRefresh: boolean = false, fromSidebar: boolean = false): Promise<void> {
     const loc: BrowseLocation = rawLoc.kind === 'server' && rawLoc.path === '' ? { kind: rawLoc.kind, rootId: rawLoc.rootId, path: '/' } : rawLoc;
     const token: number = ++this.token;
-    const sameRoot: boolean = loc.kind === 'local' && this.listedRootId === loc.rootId;
-    const keepView: boolean = forceRefresh && sameLocation(this.location, loc) && this.status === 'ready';
-    this.offlinePoster = false;
+    const folder = loc.kind === 'local' ? this.savedFolders().find((f: SavedLocalFolder): boolean => f.uri === loc.rootId) : undefined;
+    const authorized: boolean = loc.kind === 'server' || (folder !== undefined && folder.status !== 'authorization-lost');
+    const sameRoot: boolean = authorized && loc.kind === 'local' && this.listedRootId === loc.rootId;
+    const keepView: boolean = (forceRefresh || (fromSidebar && sameRoot)) && authorized && sameLocation(this.location, loc) && this.status === 'ready';
+    const resume = keepView && fromSidebar && sameRoot ? this.localPoster : undefined;
+    this.localPoster = undefined; this.offlinePoster = false;
     this.location = loc; this.memory = remember(this.memory, loc); this.infoPath = ''; this.loader.reset(); this.update({ lastBrowse: loc });
     const server: SavedServer | undefined = loc.kind === 'server' ? this.savedServers().find((s: SavedServer): boolean => s.id === loc.rootId) : undefined;
+    if (server !== undefined && isMediaServerProtocol(getServerProtocol(server))) {
+      if (this.mediaServerBrowser.activeServer()?.id !== server.id) this.mediaServerBrowser.close();
+      this.posterSnapshot = undefined; this.rawView = EMPTY_VIEW; this.status = 'ready'; this.refreshView(); return;
+    }
+    this.mediaServerBrowser.close();
     if (server !== undefined) this.serverPrefix = server.path;
     if (server !== undefined && this.browser.ownsServer(server.id) && !forceRefresh && !fromSidebar) {
       const cached: FolderView | undefined = this.browser.peekCached(toServerAbsolute(server.path, loc.path));
       if (cached !== undefined) { this.posterSnapshot = undefined; this.rawView = relativeServerView(this.serverPrefix, cached); this.status = 'ready'; this.refreshView(); return; }
     }
-    if (!keepView) this.posterSnapshot = undefined;
+    if (sameRoot && !forceRefresh && !fromSidebar && loc.kind === 'local') { this.posterSnapshot = undefined; this.rawView = buildFolderView(this.localPaths, loc.path); this.status = 'ready'; this.refreshView(); this.loadMediaInfo(); return; }
+    if (!keepView || fromSidebar) this.posterSnapshot = undefined;
+    if (fromSidebar && folder !== undefined) this.status = 'loading';
     if (!keepView && (!sameRoot || loc.kind === 'server')) { this.status = 'loading'; this.rawView = EMPTY_VIEW; this.refreshView(); }
-    const cachedSnap: PosterLayoutSnapshot | undefined = !keepView && this.context !== undefined && (this.settings.homeLayout === 'poster' && (this.settings.posterWallEnabled ?? false))
+    const cachedSnap: PosterLayoutSnapshot | undefined = !keepView && authorized && this.context !== undefined && (this.settings.homeLayout === 'poster' && (this.settings.posterWallEnabled ?? false))
       ? await PosterLayoutCache.of(this.context.cacheDir).load(loc.kind, loc.rootId, loc.path) : undefined;
+    const seed = resume ?? cachedSnap;
+    const showSeed = seed !== undefined && (folder === undefined || await this.folders.hasActiveReadPermission(folder));
     if (token !== this.token) return;
-    if (cachedSnap !== undefined) { this.posterSnapshot = cachedSnap; this.rawView = EMPTY_VIEW; this.status = 'ready'; this.refreshView(); }
-    if (loc.kind === 'local') await this.openLocal(loc, sameRoot && !forceRefresh, token, forceRefresh);
+    if (showSeed) { this.posterSnapshot = seed; this.status = 'ready'; if (!resume) { this.rawView = EMPTY_VIEW; this.refreshView(); } }
+    if (loc.kind === 'local') await this.openLocal(loc, sameRoot && !forceRefresh && !fromSidebar, token, forceRefresh);
     else await this.openServer(loc, server, token, forceRefresh, fromSidebar);
   }
 
@@ -232,6 +241,7 @@ struct HomePage {
       const listing: FolderPathListing = await this.folders.listVideoPaths(folder);
       if (token !== this.token) return;
       if (listing.status === 'permission-required') {
+        this.localPoster = undefined; this.posterSnapshot = undefined; this.listedRootId = '';
         this.setFolderStatus(folder.uri, 'authorization-lost');
         this.status = 'permission-required';
         return;
@@ -242,7 +252,7 @@ struct HomePage {
       this.localPaths = listing.relativePaths;
       this.listedRootId = loc.rootId;
     }
-    this.posterSnapshot = undefined; this.rawView = buildFolderView(this.localPaths, loc.path);
+    this.rawView = buildFolderView(this.localPaths, loc.path); if (!cached || !this.rawView.folders.length && !this.rawView.videos.length) this.posterSnapshot = undefined;
     if (forceRefresh && !this.rawView.exists) this.rawView = EMPTY_VIEW;
     this.status = 'ready';
     this.refreshView();
@@ -285,7 +295,6 @@ struct HomePage {
     if (this.posterSnapshot !== undefined) { this.offlinePoster = true; return; }
     this.message = message; this.status = 'error';
   }
-  // Generic wording only: never show the host or user name. The next open starts from scratch.
   private showError(message: string): void { this.listedRootId = ''; this.message = message; this.status = 'error'; }
 
   private reresolve(): void {
@@ -322,7 +331,6 @@ struct HomePage {
   private isBrowsing(loc: BrowseLocation): boolean {
     return sameLocation(loc, this.location) && (this.docked() || sameLocation(loc, memoryOf(this.memory, this.narrowTab)));
   }
-  // FolderContent may fire this twice in one update, so a root load already in flight wins.
   private goRoot(): void {
     const loc: BrowseLocation | undefined = this.location;
     if (loc === undefined) return;
@@ -423,30 +431,21 @@ struct HomePage {
     const token: number = this.token;
     openPosterDetail(this.getUIContext(), buildPosterDetailPayload({
       group, match, posterFile, settings: this.settings, browseVideos: this.view.videos, backdropMode: this.settings.posterDetailBackdrop ?? 'still',
-      playback: {
-        ui: this.getUIContext(), location: loc, engine: this.settings.defaultEngine,
-        rememberPlaybackPosition: this.settings.rememberPlaybackPosition, browser: this.browser, serverPrefix: this.serverPrefix,
-        recordFor: (id: string): PlaybackHistoryRecord | undefined => this.recordFor(id),
-        mediaIdFor: (p: string): string => this.mediaIdFor(p),
-        isCurrent: (): boolean => token === this.token && (loc.kind === 'local' || this.browser.ownsServer(loc.rootId)),
-        onBeforePush: (): void => { this.loader.reset(); },
-        beginNetworkOpening: (path: string): boolean => this.beginNetworkOpening(path),
-        endNetworkOpening: (): void => { this.openingVideoKey = ''; }
-      },
+      playback: { ui: this.getUIContext(), location: loc, engine: this.settings.defaultEngine, rememberPlaybackPosition: this.settings.rememberPlaybackPosition,
+        browser: this.browser, serverPrefix: this.serverPrefix, recordFor: (id: string): PlaybackHistoryRecord | undefined => this.recordFor(id),
+        mediaIdFor: (p: string): string => this.mediaIdFor(p), isCurrent: (): boolean => token === this.token && (loc.kind === 'local' || this.browser.ownsServer(loc.rootId)),
+        onBeforePush: (): void => { this.loader.reset(); }, beginNetworkOpening: (path: string): boolean => this.beginNetworkOpening(path),
+        endNetworkOpening: (): void => { this.openingVideoKey = ''; } },
       fileFactsOf: (p: string): MediaFacts | undefined => this.loader.facts.get(this.mediaIdFor(p)),
-      refreshLocalHistory: (): Promise<void> => this.loadHistory(),
-      onToggleWatched: (p: string, watched: boolean): Promise<void> => this.toggleWatched(p, watched).catch((): void => this.getUIContext().getPromptAction().showToast({ message: '标记失败' })),
-      localTargets: this.savedFolders()
+      refreshLocalHistory: (): Promise<void> => this.loadHistory(), localTargets: this.savedFolders(),
+      onToggleWatched: (p: string, watched: boolean): Promise<void> => this.toggleWatched(p, watched).catch((): void => this.getUIContext().getPromptAction().showToast({ message: '标记失败' }))
     }));
   }
   private async openSingleFile(): Promise<void> {
     if (this.context === undefined) return;
     const uri: string | undefined = await this.picker.pickOneVideo(this.context).catch((): undefined => undefined);
-    if (uri === undefined) return;
-    this.push(this.routeFor({ id: uri, uri: uri, title: baseName(uri) }, this.settings.defaultEngine,
-      this.recordFor(uri) !== undefined));
+    if (uri !== undefined) this.push(this.routeFor({ id: uri, uri: uri, title: baseName(uri) }, this.settings.defaultEngine, this.recordFor(uri) !== undefined));
   }
-
   private async toggleWatched(relativePath: string, watched: boolean, batch: boolean = false): Promise<void> {
     if (this.location?.kind === 'server') {
       const store: NetworkProgressStore | undefined = this.browser.progressStore;
@@ -462,47 +461,57 @@ struct HomePage {
     }
     if (this.historyStore === undefined || this.location?.kind !== 'local') return;
     const uri: string = this.mediaIdFor(relativePath); const previous: PlaybackHistoryRecord | undefined = this.recordFor(uri);
-    const record: PlaybackHistoryRecord | undefined = watched
-      ? watchedRecord(previous, uri, baseName(relativePath), Date.now()) : unwatchedRecord(previous);
+    const record: PlaybackHistoryRecord | undefined = watched ? watchedRecord(previous, uri, baseName(relativePath), Date.now()) : unwatchedRecord(previous);
     const result: PlaybackHistorySaveResult = record === undefined ? await this.historyStore.remove(uri) : await this.historyStore.save(record);
     if (result.status !== 'saved') throw new Error('HISTORY_WRITE_FAILED');
     if (!batch) await this.loadHistory();
   }
-
   private async addFolder(reauthorizeUri?: string): Promise<void> {
     if (this.context === undefined) return;
     const picked: PickedLocalFolder | undefined = await pickLocalFolder(this.folders, this.context);
     if (picked === undefined) return;
-    this.update({ localFolders: mergeFolder(this.savedFolders(), { uri: picked.uri, title: picked.title, status: 'ready' },
-      reauthorizeUri) });
+    this.update({ localFolders: mergeFolder(this.savedFolders(), { uri: picked.uri, title: picked.title, status: 'ready' }, reauthorizeUri) });
     this.selectRoot('local', picked.uri);
   }
-
   private async removeFolder(uri: string): Promise<void> {
     const folder: SavedLocalFolder | undefined = this.savedFolders().find((f: SavedLocalFolder): boolean => f.uri === uri);
     if (folder === undefined) return;
     this.update({ localFolders: this.savedFolders().filter((f: SavedLocalFolder): boolean => f.uri !== uri) });
     if (this.location !== undefined && this.location.rootId === uri) this.reresolve();
     if (this.context !== undefined) void PosterLayoutCache.of(this.context.cacheDir).clearRoot(uri);
-    // The entry is gone either way; a leftover read grant is harmless.
     await this.folders.revokeReadPermission(folder).catch((): void => {});
   }
-
   private showSheet(mode: ServerSheetMode, server: SavedServer | undefined): void { this.sheetMode = mode; this.sheetServer = server; this.sheetVisible = true; }
+  private activeMediaServer(): SavedServer | undefined {
+    if (this.location?.kind !== 'server') return undefined;
+    const server: SavedServer | undefined = this.savedServers().find((s: SavedServer): boolean => s.id === this.location?.rootId);
+    return server !== undefined && isMediaServerProtocol(getServerProtocol(server)) ? server : undefined;
+  }
+  private openMediaServerDetailPage(item: MediaServerItem, posterFile?: string): void {
+    const server: SavedServer | undefined = this.activeMediaServer();
+    if (server === undefined) return;
+    openMediaServerDetail({ ui: this.getUIContext(), server, browser: this.mediaServerBrowser, item, posterFile,
+      backdropMode: this.settings.posterDetailBackdrop ?? 'still', defaultEngine: this.settings.defaultEngine,
+      rememberPlaybackPosition: this.settings.rememberPlaybackPosition, bufferMb: this.settings.networkBufferMb,
+      localTargets: this.savedFolders(), onNeedsReauth: (): void => this.showSheet('password', server) });
+  }
   private serverSaved(server: SavedServer): void {
     const reopen: boolean = this.sheetMode !== 'edit' || (this.location !== undefined && this.location.rootId === server.id);
     this.sheetVisible = false;
     if (this.browser.ownsServer(server.id)) void this.browser.close();
+    if (isMediaServerProtocol(getServerProtocol(server)) || this.mediaServerBrowser.activeServer()?.id === server.id) this.mediaServerBrowser.close();
     this.update({ servers: upsertServer(this.savedServers(), server) });
+    if (isMediaServerProtocol(getServerProtocol(server))) { if (reopen) this.mediaServerRevision += 1; void this.loadHistory(); }
     if (reopen) this.selectRoot('server', server.id);
   }
-  private confirmDeleteServer(id: string): void {
-    confirmRemoveServer(this.getUIContext(), (): void => { void removeServerCredential(id).then(() => this.serverDeleted(id)); });
-  }
+  private confirmDeleteServer(id: string): void { confirmRemoveServer(this.getUIContext(), (): void => { void removeServerCredential(id).then(() => this.serverDeleted(id)); }); }
   private serverDeleted(id: string): void {
+    const deleted: SavedServer | undefined = this.savedServers().find((s: SavedServer): boolean => s.id === id);
     this.sheetVisible = false;
     if (this.browser.ownsServer(id)) void this.browser.close();
+    if (deleted === undefined || isMediaServerProtocol(getServerProtocol(deleted)) || this.mediaServerBrowser.activeServer()?.id === id) this.mediaServerBrowser.close();
     this.update({ servers: this.savedServers().filter((s: SavedServer): boolean => s.id !== id) });
+    if (deleted !== undefined && isMediaServerProtocol(getServerProtocol(deleted))) void this.loadHistory();
     if (this.location !== undefined && this.location.rootId === id) this.reresolve();
     if (this.context !== undefined) void PosterLayoutCache.of(this.context.cacheDir).clearRoot(id);
   }
@@ -518,61 +527,60 @@ struct HomePage {
         onPlayLocal: (uri: string, title: string, playlist: ReadonlyArray<MediaItem>): void => { this.returnBtSection = this.btSection;
           this.push(localRoute({ id: uri, uri, title }, this.settings.defaultEngine, false, this.settings.rememberPlaybackPosition, this.recordFor(uri), playlist)); },
         onDefaultDir: (uri: string): void => this.update({ btDefaultDownloadDirUri: uri }) })
+    } else if (this.activeMediaServer() !== undefined) {
+      MediaServerBrowseContent({
+        server: this.activeMediaServer() as SavedServer, browser: this.mediaServerBrowser, reloadRevision: this.mediaServerRevision,
+        topInset, bottomInset, showBack: narrow, showSidebarButton: !narrow && this.collapsed,
+        defaultEngine: this.settings.defaultEngine, rememberPlaybackPosition: this.settings.rememberPlaybackPosition,
+        onBack: () => { this.onBackPress(); }, onShowSidebar: () => { this.setSidebarCollapsed(false); },
+        onEditServer: () => this.showSheet('edit', this.activeMediaServer()),
+        onNeedsReauth: () => this.showSheet('password', this.activeMediaServer()),
+        onOpenDetail: (item: MediaServerItem, posterFile?: string) => this.openMediaServerDetailPage(item, posterFile),
+        onBackHandlerChanged: (handler: () => boolean, active: boolean): void => { if (active || this.folderBack === handler) this.folderBack = active ? handler : undefined; }
+      })
     } else if (this.location !== undefined) {
-          FolderContent({
-            title: rootTitle(this.location, this.savedFolders(), this.savedServers()), topInset: topInset, bottomInset: bottomInset,
-            showBack: narrow || ((this.status === 'error' || this.status === 'permission-required') && parentLocation(this.location) !== undefined),
-            showSidebarButton: !narrow && this.collapsed, view: this.view, localChildViews: this.childViews, path: this.location.path, status: this.status, message: this.message,
-            layout: this.settings.homeLayout ?? 'compact', posterWallEnabled: this.settings.posterWallEnabled ?? false, posterLanguage: this.settings.posterLanguage ?? 'zh-CN',
-            tmdbApiBaseUrl: this.settings.tmdbApiBaseUrl ?? DEFAULT_TMDB_API_BASE, tmdbImageBaseUrl: this.settings.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE, posterSnapshot: this.posterSnapshot,
-            sortField: this.settings.sortField === 'recent' ? 'recent' : 'name',
-            sortAscending: this.settings.sortAscending ?? defaultAscending(this.settings.sortField === 'recent' ? 'recent' : 'name'),
-            defaultEngine: this.settings.defaultEngine, isNetwork: this.location?.kind === 'server',
-            tiles: this.tiles, rootId: this.location.rootId, serverPrefix: this.serverPrefix, localTargets: this.savedFolders(), browser: this.browser,
-            refreshing: this.refreshing, offlinePoster: this.offlinePoster, openingVideoKey: this.openingVideoKey,
-            onRefresh: (): Promise<void> => this.refreshCurrentLocation(),
-            onSelectionChange: (active: boolean) => { this.selectionActive = active; },
-            onDeleted: (p: string, directory: boolean) => removeDeletedHistory(this.localPaths, p, directory, (v: string): string => this.mediaIdFor(v), this.historyStore, this.location?.kind === 'local'),
-            onFilesChanged: (deleted: boolean) => { void this.loadHistory(); if (deleted || this.location?.kind === 'server') { this.listedRootId = ''; void this.refreshCurrentLocation(); } },
-            onOpenFolder: (path: string) => this.openPath(path),
-            onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined, posterFile?: string) => this.openPosterDetailPage(group, match, posterFile),
-            onNavigate: (path: string) => this.openPath(path),
-            onPlay: (p: string) => this.play(p, this.settings.defaultEngine),
-            onPlayWith: (p: string, engine: 'avplayer' | 'mpv') => this.play(p, engine),
-            onToggleWatched: (p: string, watched: boolean, batch: boolean) => this.toggleWatched(p, watched, batch),
-            onShowInfo: (p: string) => { this.infoPath = p; },
-            onSortChange: (field: 'name' | 'recent', ascending: boolean) => { this.update({ sortField: field, sortAscending: ascending }); this.refreshView(); },
-            onLayoutChange: (layout: HomeLayout) => this.update({ homeLayout: layout }),
-            onReauthorize: () => { void this.addFolder(this.location?.kind === 'local' ? this.location.rootId : undefined); },
-            onRootFallback: () => this.goRoot(), onRetry: () => { void this.refreshCurrentLocation(); },
-            onEditServer: () => this.showSheet('edit', this.savedServers().find((s: SavedServer): boolean => s.id === this.location?.rootId)),
-            onOpenSettings: () => { this.settingsVisible = true; },
-            onBack: () => { this.onBackPress(); }, onShowSidebar: () => { this.setSidebarCollapsed(false); },
-            onBackHandlerChanged: (handler: () => boolean, active: boolean): void => { if (active || this.folderBack === handler) this.folderBack = active ? handler : undefined; }
-          })
+      FolderContent({
+        title: rootTitle(this.location, this.savedFolders(), this.savedServers()), topInset, bottomInset,
+        showBack: narrow || parentLocation(this.location) !== undefined, showSidebarButton: !narrow && this.collapsed,
+        view: this.view, localChildViews: this.childViews, path: this.location.path, status: this.status, message: this.message,
+        layout: this.settings.homeLayout ?? 'compact', posterWallEnabled: this.settings.posterWallEnabled ?? false, posterLanguage: this.settings.posterLanguage ?? 'zh-CN',
+        tmdbApiBaseUrl: this.settings.tmdbApiBaseUrl ?? DEFAULT_TMDB_API_BASE, tmdbImageBaseUrl: this.settings.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE, posterSnapshot: this.posterSnapshot,
+        sortField: this.settings.sortField === 'recent' ? 'recent' : 'name', sortAscending: this.settings.sortAscending ?? defaultAscending(this.settings.sortField === 'recent' ? 'recent' : 'name'),
+        defaultEngine: this.settings.defaultEngine, isNetwork: this.location?.kind === 'server',
+        tiles: this.tiles, rootId: this.location.rootId, serverPrefix: this.serverPrefix, localTargets: this.savedFolders(), browser: this.browser,
+        onLocalPoster: (snap: PosterLayoutSnapshot): void => { this.localPoster = snap; }, refreshing: this.refreshing, offlinePoster: this.offlinePoster, openingVideoKey: this.openingVideoKey,
+        onRefresh: (): Promise<void> => this.refreshCurrentLocation(), onSelectionChange: (active: boolean) => { this.selectionActive = active; },
+        onDeleted: (p: string, directory: boolean) => removeDeletedHistory(this.localPaths, p, directory, (v: string): string => this.mediaIdFor(v), this.historyStore, this.location?.kind === 'local'),
+        onFilesChanged: (deleted: boolean) => { void this.loadHistory(); if (deleted || this.location?.kind === 'server') { this.listedRootId = ''; void this.refreshCurrentLocation(); } },
+        onOpenFolder: (path: string) => this.openPath(path), onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined, posterFile?: string) => this.openPosterDetailPage(group, match, posterFile),
+        onNavigate: (path: string) => this.openPath(path), onPlay: (p: string) => this.play(p, this.settings.defaultEngine), onPlayWith: (p: string, engine: 'avplayer' | 'mpv') => this.play(p, engine),
+        onToggleWatched: (p: string, watched: boolean, batch: boolean) => this.toggleWatched(p, watched, batch), onShowInfo: (p: string) => { this.infoPath = p; },
+        onSortChange: (field: 'name' | 'recent', ascending: boolean) => { this.update({ sortField: field, sortAscending: ascending }); this.refreshView(); },
+        onLayoutChange: (layout: HomeLayout) => { this.update({ homeLayout: layout }); this.refreshView(); },
+        onReauthorize: () => { void this.addFolder(this.location?.kind === 'local' ? this.location.rootId : undefined); },
+        onRootFallback: () => this.goRoot(), onRetry: () => { void this.refreshCurrentLocation(); },
+        onEditServer: () => this.showSheet('edit', this.savedServers().find((s: SavedServer): boolean => s.id === this.location?.rootId)),
+        onOpenSettings: () => { this.settingsVisible = true; }, onBack: () => { this.onBackPress(); }, onShowSidebar: () => { this.setSidebarCollapsed(false); },
+        onBackHandlerChanged: (handler: () => boolean, active: boolean): void => { if (active || this.folderBack === handler) this.folderBack = active ? handler : undefined; }
+      })
     }
   }
 
   @Builder
   private narrow() {
-    NarrowHome({
-      tab: this.narrowTab, selectionActive: this.selectionActive,
-      openingContinueId: this.openingVideoKey, continueItems: continueEntries(this.continueList(), this.loader.facts, this.loader.frames),
+    NarrowHome({ tab: this.narrowTab, selectionActive: this.selectionActive, openingContinueId: this.openingVideoKey,
+      continueItems: continueEntries(this.continueList(), this.loader.facts, this.loader.frames),
       folders: folderEntries(this.savedFolders(), this.counts), servers: serverEntries(this.savedServers()),
-      selectedRootId: this.location === undefined ? '' : this.location.rootId,
-      browsing: memoryOf(this.memory, this.narrowTab) !== undefined,
+      selectedRootId: this.location === undefined ? '' : this.location.rootId, browsing: memoryOf(this.memory, this.narrowTab) !== undefined,
       topInset: this.homeTopInsetVp, bottomInset: this.homeBottomInsetVp,
       browser: (): void => { this.folderContent(this.homeTopInsetVp, narrowBarClearance(this.homeBottomInsetVp), true); },
       onOpenFile: () => { void this.openSingleFile(); }, onRemoveContinue: (id: string) => this.removeContinue(id),
-      onTabChange: (tab: NarrowTab) => this.changeTab(tab), onOpenContinue: (id: string) => this.openContinue(id),
-      onTabInteraction: () => { this.narrowInteractionRevision++; },
+      onTabChange: (tab: NarrowTab) => this.changeTab(tab), onOpenContinue: (id: string) => this.openContinue(id), onTabInteraction: () => { this.narrowInteractionRevision++; },
       onSelectFolder: (id: string) => this.selectRoot('local', id), onAddFolder: () => { void this.addFolder(); },
       onSelectServer: (id: string) => this.selectRoot('server', id, true), onAddServer: () => this.showSheet('add', undefined),
       onEditServer: (id: string) => this.showSheet('edit', this.savedServers().find((s: SavedServer): boolean => s.id === id)),
       onDeleteServer: (id: string) => this.confirmDeleteServer(id), onRemoveFolder: (id: string) => { void this.removeFolder(id); },
-      onBackToList: () => { if (this.narrowTab === 'settings') this.settingsStack.clear();
-        else if (this.narrowTab === 'bt') this.btSection = 'bt-browse'; else this.memory = forget(this.memory, this.narrowTab); }
-    })
+      onBackToList: () => { if (this.narrowTab === 'settings') this.settingsStack.clear(); else if (this.narrowTab === 'bt') this.btSection = 'bt-browse'; else this.memory = forget(this.memory, this.narrowTab); } })
   }
 
   private setSidebarCollapsed(value: boolean): void { this.getUIContext().animateTo({ curve: Motion.springPanel }, () => { this.collapsed = value; }); }
@@ -595,29 +603,21 @@ struct HomePage {
             btSection: this.btSection,
             onBtSection: (section: BtHomeSection): void => { this.btSection = section; this.settingsVisible = false; this.loader.reset(); },
             onOpenContinue: (id: string) => this.openContinue(id), onRemoveContinue: (id: string) => this.removeContinue(id), onClearContinue: () => this.clearContinue(),
-            onSelectFolder: (id: string) => this.selectRoot('local', id), onAddFolder: () => { void this.addFolder(); }, onOpenFile: () => { void this.openSingleFile(); },
+            onSelectFolder: (id: string) => this.selectRoot('local', id, this.btSection !== undefined), onAddFolder: () => { void this.addFolder(); }, onOpenFile: () => { void this.openSingleFile(); },
             onSelectServer: (id: string) => this.selectRoot('server', id, true), onAddServer: () => this.showSheet('add', undefined),
             onEditServer: (id: string) => this.showSheet('edit', this.savedServers().find((s: SavedServer): boolean => s.id === id)),
             onDeleteServer: (id: string) => this.confirmDeleteServer(id), onRemoveFolder: (id: string) => { void this.removeFolder(id); }, onOpenSettings: () => { this.settingsVisible = true; }, onCollapse: () => { this.setSidebarCollapsed(true); }
           })
         }
-        .enabled(!this.selectionActive).height('100%').padding({ left: Tokens.sidebarInset, top: this.homeTopInsetVp + Tokens.sidebarInset, bottom: this.homeBottomInsetVp + Tokens.sidebarInset }).renderGroup(true)
+        .enabled(!this.selectionActive).height('100%').padding({ left: Tokens.sidebarInset, top: this.homeTopInsetVp + Tokens.sidebarInset, bottom: this.homeBottomInsetVp + Tokens.sidebarInset })
         .transition(TransitionEffect.move(TransitionEdge.START).animation({ curve: Motion.springPanel }).combine(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })))
       }
-      SettingsPanel({
-        visible: $settingsVisible, settings: $settings, stack: this.settingsStack, split: $settingsSplit,
-        embedded: !this.docked(), topInset: this.homeTopInsetVp, bottomInset: narrowBarClearance(this.homeBottomInsetVp), safeBottomInset: this.homeBottomInsetVp,
-        windowWidth: this.windowWidth, windowHeight: this.windowHeight, onBack: () => this.closeTopLayer(),
-        onChange: (next: AppPreferences) => this.applySettings(next),
-        onBtChange: (patch: PreferencesPatch): void => this.update(patch),
-        onClosed: () => this.focusSettingsEntry(), onHistoryCleared: () => { void this.loadHistory(); }, onThumbsCleared: () => this.thumbsCleared()
-      })
+      SettingsPanel({ visible: $settingsVisible, settings: $settings, stack: this.settingsStack, split: $settingsSplit, embedded: !this.docked(),
+        topInset: this.homeTopInsetVp, bottomInset: narrowBarClearance(this.homeBottomInsetVp), safeBottomInset: this.homeBottomInsetVp,
+        windowWidth: this.windowWidth, windowHeight: this.windowHeight, onBack: () => this.closeTopLayer(), onChange: (next: AppPreferences) => this.applySettings(next),
+        onBtChange: (patch: PreferencesPatch): void => this.update(patch), onClosed: () => this.focusSettingsEntry(), onHistoryCleared: () => { void this.loadHistory(); }, onThumbsCleared: () => this.thumbsCleared() })
       if (this.infoPath !== '') { FileInfoDialog({ path: this.infoPath, facts: infoFacts(this.view.videos, this.infoPath, this.location?.kind === 'local', this.loader.facts, (p: string): string => this.mediaIdFor(p)), onClose: () => { this.infoPath = ''; } }) }
-      if (this.sheetVisible) {
-        ServerSheet({ mode: this.sheetMode, initial: this.sheetServer,
-          onSaved: (server: SavedServer) => this.serverSaved(server), onDeleted: (id: string) => this.serverDeleted(id),
-          onTest: testServer, onClose: () => { this.sheetVisible = false; }, onBackHandlerChanged: (handler) => { this.sheetBack = handler; } })
-      }
+      if (this.sheetVisible) { ServerSheet({ mode: this.sheetMode, initial: this.sheetServer, onSaved: (server: SavedServer) => this.serverSaved(server), onDeleted: (id: string) => this.serverDeleted(id), onTest: testServer, onClose: () => { this.sheetVisible = false; }, onBackHandlerChanged: (handler) => { this.sheetBack = handler; } }) }
     }
     .width('100%').height('100%').backgroundColor(Tokens.bg)
     .opacity(this.started ? 1 : 0).scale({ x: this.started ? 1 : 0.985, y: this.started ? 1 : 0.985 })

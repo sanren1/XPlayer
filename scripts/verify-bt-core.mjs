@@ -465,7 +465,7 @@ for (const [name, tokens] of [
   const component = read(`ets/components/bt/${name}.ets`);
   for (const token of tokens) assert.match(component, new RegExp(`\\b${token}\\b`));
   assert.doesNotMatch(component, /\.border\s*\(/);
-  for (const [, symbol] of component.matchAll(/sys\.symbol\.([a-z_0-9]+)/g)) assert.match(symbol, /(?:_fill|^plus)$/);
+  for (const [, symbol] of component.matchAll(/sys\.symbol\.([a-z_0-9]+)/g)) assert.match(symbol, /(?:_fill|^plus|^clean|^chevron_down|^chevron_left|^line_3_horizontal|^arrow_down_to_line|^magnifyingglass)$/);
 }
 console.log('PASS: BT dialogs and browse/download UI follow the shared native component contracts.');
 

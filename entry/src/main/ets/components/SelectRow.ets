@@ -1,3 +1,4 @@
+import { TouchFeedback } from './TouchFeedback';
 import type { MaterialLevelOption } from '../data/PreferencesModel';
 import { Tokens } from '../theme/Tokens';
 import { immersiveMenuMaterial } from './GlassSurface';
@@ -65,6 +66,7 @@ export struct SelectRow {
       .constraintSize({ minHeight: Tokens.touchMin })
       .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
     }
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .width('100%').height('auto').padding(0)
     .backgroundColor(Color.Transparent)
     .accessibilityText(this.title + ' ' + this.currentLabel())

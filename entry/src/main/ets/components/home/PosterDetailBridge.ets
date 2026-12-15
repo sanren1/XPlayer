@@ -1,20 +1,53 @@
+import { common } from '@kit.AbilityKit';
 import { UIContext } from '@kit.ArkUI';
 import { PosterEpisode, PosterGroup } from '../../media/PosterAggregateModel';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, PosterMatch } from '../../media/TmdbModel';
 import { EpisodeProgress } from '../../media/TmdbDetailModel';
 import { TmdbEndpoints } from '../../media/TmdbClient';
 import { VideoEntry } from '../../media/FolderBrowseModel';
+import { MediaItem } from '../../media/MediaItem';
+import { MediaServerItem, MediaServerQuality } from '../../media/MediaServerCore';
+import { MediaServerBrowser } from '../../media/MediaServerBrowser';
+import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from '../../media/MediaServerPlaybackLease';
 import { ServerBrowser } from '../../media/ServerBrowser';
 import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
 import { MediaFacts } from '../../data/MediaInfoModel';
 import { SavedLocalFolder } from '../../data/LocalFolderModel';
+import { SavedServer } from '../../data/ServerModel';
 import { PlaybackHistoryRecord } from '../../data/PlaybackHistoryModel';
 import { NetworkProgressRecord } from '../../data/NetworkProgressModel';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
 import { folderKey } from '../../data/FolderTrackModel';
 import { PlaylistSlice } from '../../data/HomeNavigationModel';
 import { toServerAbsolute } from '../../data/HomePageModel';
-import { localPlaylistRoute, PlayerRouteParams, pushNetworkPlaylist, pushPlayer } from './HomePlayback';
+import { localPlaylistRoute, networkRoute, PlayerRouteParams, pushNetworkPlaylist, pushPlayer } from './HomePlayback';
+
+export interface MediaServerDetailAdapter {
+  readonly server: SavedServer;
+  readonly rootItem: MediaServerItem;
+  readonly loadDetail: () => Promise<MediaServerItem>;
+  readonly loadSeasons: () => Promise<ReadonlyArray<MediaServerItem>>;
+  readonly loadEpisodes: (seasonId: string) => Promise<ReadonlyArray<MediaServerItem>>;
+  readonly resolveImage: (itemId: string, kind: 'Primary' | 'Backdrop' | 'Thumb', maxWidth: number, tag?: string) => Promise<string | undefined>;
+  readonly onPlayItems: (items: ReadonlyArray<MediaServerItem>, index: number, engine: 'avplayer' | 'mpv', resumePositionMs?: number, quality?: MediaServerQuality) => Promise<void>;
+  readonly onCopyItems?: (items: ReadonlyArray<MediaServerItem>, destinationDirPath: string) => Promise<void>;
+  readonly onTogglePlayed: (itemId: string, played: boolean) => Promise<void>;
+  readonly onNeedsReauth: () => void;
+}
+
+export interface MediaServerDetailOpenOptions {
+  readonly ui: UIContext;
+  readonly server: SavedServer;
+  readonly browser: MediaServerBrowser;
+  readonly item: MediaServerItem;
+  readonly posterFile?: string;
+  readonly backdropMode: 'still' | 'poster';
+  readonly defaultEngine: 'avplayer' | 'mpv';
+  readonly rememberPlaybackPosition: boolean;
+  readonly bufferMb?: number;
+  readonly localTargets?: ReadonlyArray<SavedLocalFolder>;
+  readonly onNeedsReauth: () => void;
+}
 
 export interface DetailFileFacts {
   readonly sizeBytes?: number;
@@ -43,6 +76,9 @@ export interface PosterDetailPayload {
   readonly browser?: ServerBrowser;
   readonly serverPrefix?: string;
   readonly localTargets?: ReadonlyArray<SavedLocalFolder>;
+  readonly mediaServer?: MediaServerDetailAdapter;
+  readonly defaultEngine?: 'avplayer' | 'mpv';
+  readonly rememberPlaybackPosition?: boolean;
 }
 
 export interface PosterDetailRouteParams {
@@ -258,4 +294,95 @@ export function getPosterDetailPayload(token: string): PosterDetailPayload | und
 
 export function releasePosterDetailPayload(token: string): void {
   payloads.delete(token);
+}
+
+function formatEpisodeDisplayTitle(entry: MediaServerItem, fallbackSeriesName?: string): string {
+  if (entry.type !== 'Episode') return entry.name;
+  const show: string = (entry.seriesName ?? fallbackSeriesName ?? '').trim();
+  const parts: Array<string> = [];
+  if (show.length > 0) parts.push(show);
+  if (entry.parentIndexNumber !== undefined && entry.indexNumber !== undefined) {
+    const s: string = String(entry.parentIndexNumber).padStart(2, '0');
+    const e: string = String(entry.indexNumber).padStart(2, '0');
+    parts.push(`S${s}E${e}`);
+  } else if (entry.indexNumber !== undefined) {
+    parts.push(`E${String(entry.indexNumber).padStart(2, '0')}`);
+  }
+  if (entry.name.trim().length > 0) parts.push(entry.name.trim());
+  return parts.join(' ');
+}
+
+export function openMediaServerDetail(opts: MediaServerDetailOpenOptions): void {
+  const kind: 'tv' | 'movie' = opts.item.type === 'Series' ? 'tv' : 'movie';
+  const group: PosterGroup = {
+    id: `ms-${opts.server.id}-${opts.item.id}`,
+    matchKey: `ms-${opts.server.id}-${opts.item.id}`,
+    kind,
+    title: opts.item.name,
+    parsed: { query: opts.item.name, year: opts.item.productionYear, isEpisode: kind === 'tv' },
+    seasons: []
+  };
+  const adapter: MediaServerDetailAdapter = {
+    server: opts.server,
+    rootItem: opts.item,
+    loadDetail: (): Promise<MediaServerItem> => opts.browser.getItem(opts.item.id, true),
+    loadSeasons: (): Promise<ReadonlyArray<MediaServerItem>> => opts.browser.listSeasons(opts.item.id, true),
+    loadEpisodes: (seasonId: string): Promise<ReadonlyArray<MediaServerItem>> =>
+      opts.browser.listEpisodes(opts.item.id, seasonId, true),
+    resolveImage: (
+      itemId: string,
+      imageKind: 'Primary' | 'Backdrop' | 'Thumb',
+      maxWidth: number,
+      tag?: string
+    ): Promise<string | undefined> => opts.browser.resolveImage(itemId, imageKind, maxWidth, tag),
+    onPlayItems: async (
+      items: ReadonlyArray<MediaServerItem>,
+      index: number,
+      engine: 'avplayer' | 'mpv',
+      resumePositionMs?: number,
+      quality?: MediaServerQuality
+    ): Promise<void> => {
+      if (items.length === 0 || index < 0 || index >= items.length) return;
+      const leaseItems: Array<MediaServerLeaseItem> = items.map((entry: MediaServerItem): MediaServerLeaseItem => ({
+        itemId: entry.id,
+        title: entry.name,
+        displayTitle: formatEpisodeDisplayTitle(entry, opts.item.name),
+        durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined
+      }));
+      const leaseId: string = opts.browser.createLease(leaseItems, opts.bufferMb, quality);
+      const playlist: Array<MediaItem> = MediaServerPlaybackLeaseRegistry.playlistFor(leaseId, leaseItems);
+      const route: PlayerRouteParams = networkRoute(playlist, index, engine);
+      route.rememberPlaybackPosition = opts.rememberPlaybackPosition;
+      if (opts.rememberPlaybackPosition && resumePositionMs !== undefined && resumePositionMs > 0) {
+        route.resumePositionMs = resumePositionMs;
+      }
+      await pushPlayer(opts.ui, route);
+    },
+    onCopyItems: async (items: ReadonlyArray<MediaServerItem>, destinationDirPath: string): Promise<void> => {
+      const host: common.Context | undefined = opts.ui.getHostContext();
+      if (host === undefined) return;
+      await opts.browser.copyItemsToLocal(host as common.UIAbilityContext, items, destinationDirPath);
+    },
+    onTogglePlayed: (itemId: string, played: boolean): Promise<void> => opts.browser.setPlayed(itemId, played),
+    onNeedsReauth: opts.onNeedsReauth
+  };
+  const payload: PosterDetailPayload = {
+    group,
+    posterFile: opts.posterFile,
+    isNetwork: true,
+    language: 'zh-CN',
+    backdropMode: opts.backdropMode,
+    endpoints: { apiBase: DEFAULT_TMDB_API_BASE, imageBase: DEFAULT_TMDB_IMAGE_BASE },
+    thumbOf: (): string | undefined => undefined,
+    fileFactsOf: (): DetailFileFacts | undefined => undefined,
+    progressOf: (): EpisodeProgress | undefined => undefined,
+    refreshProgress: async (): Promise<void> => {},
+    onPlaySeason: async (): Promise<void> => {},
+    onPlayMovie: async (): Promise<void> => {},
+    mediaServer: adapter,
+    localTargets: opts.localTargets,
+    defaultEngine: opts.defaultEngine,
+    rememberPlaybackPosition: opts.rememberPlaybackPosition
+  };
+  openPosterDetail(opts.ui, payload);
 }

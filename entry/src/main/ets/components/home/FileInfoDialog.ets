@@ -1,3 +1,6 @@
+import { TouchFeedback } from '../TouchFeedback';
+import { dialogTransition } from '../SheetDialog';
+import { LengthMetrics } from '@kit.ArkUI';
 import pasteboard from '@ohos.pasteboard';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
@@ -51,51 +54,61 @@ export struct FileInfoDialog {
   build() {
     Stack() {
       Column().width('100%').height('100%').backgroundColor(Tokens.scrim).onClick(() => this.onClose())
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast }))
       Column() {
-        GlassSurface({ radius: Tokens.radiusXL, dialogPanel: true }) {
-          Column({ space: Tokens.space3 }) {
+        Column() {
+          GlassSurface({ radius: Tokens.radiusXL, dialogPanel: true }) {
+          Flex({ direction: FlexDirection.Column, space: { main: LengthMetrics.vp(Tokens.space3) } }) {
             Row() {
               Text('文件信息').fontSize(Tokens.fontHeadline).fontColor(Tokens.text).fontWeight(FontWeight.Bold).layoutWeight(1)
               DialogCloseButton({ a11yLabel: '关闭文件信息', onClose: (): void => this.onClose() })
             }.width('100%').flexShrink(0)
             Scroll() {
-              GroupCard() {
-                this.infoRow('文件名', baseName(this.path))
-                RowDivider()
-                this.infoRow('所在文件夹', folderOf(this.path))
-                RowDivider()
-                this.infoRow('格式', this.format())
-                RowDivider()
-                this.infoRow('分辨率', this.resolutionText())
-                RowDivider()
-                this.infoRow('大小', this.facts?.sizeBytes === undefined ? '未知' : formatSize(this.facts.sizeBytes))
-                RowDivider()
-                this.infoRow('时长', this.facts?.durationMs === undefined ? '未知' : formatDuration(this.facts.durationMs))
-                if (resolveColorTag(this.facts) !== '') {
+              Column() {
+                GroupCard() {
+                  this.infoRow('文件名', baseName(this.path))
                   RowDivider()
-                  this.infoRow('动态范围 / 色域', resolveColorTag(this.facts))
+                  this.infoRow('所在文件夹', folderOf(this.path))
+                  RowDivider()
+                  this.infoRow('格式', this.format())
+                  RowDivider()
+                  this.infoRow('分辨率', this.resolutionText())
+                  RowDivider()
+                  this.infoRow('大小', this.facts?.sizeBytes === undefined ? '未知' : formatSize(this.facts.sizeBytes))
+                  RowDivider()
+                  this.infoRow('时长', this.facts?.durationMs === undefined ? '未知' : formatDuration(this.facts.durationMs))
+                  if (resolveColorTag(this.facts) !== '') {
+                    RowDivider()
+                    this.infoRow('动态范围 / 色域', resolveColorTag(this.facts))
+                  }
                 }
-              }
-            }.width('100%').scrollBar(BarState.Off).flexShrink(1)
+              }.width('100%')
+            }.width('100%').scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) }).flexShrink(1)
             Row({ space: Tokens.space2 }) {
               Button('复制路径').height(Tokens.touchMin).backgroundColor(Tokens.card).fontColor(Tokens.text)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => { void this.copyPath(); })
             }.width('100%').justifyContent(FlexAlign.End).flexShrink(0)
           }
-          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .height('auto')
           .padding(Tokens.space5)
         }
+        }
+        .width('80%')
+        .constraintSize({ maxWidth: 420, maxHeight: '85%' })
+        .transition(dialogTransition(true, this.compactPanel))
       }
-      .width('80%')
-      .constraintSize({ maxWidth: 420, maxHeight: '85%' })
-        .transition(TransitionEffect.OPACITY.combine(this.compactPanel
-          ? TransitionEffect.move(TransitionEdge.BOTTOM) : TransitionEffect.scale({ x: 0.94, y: 0.94 }))
-          .animation({ curve: Motion.springPanel }))
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .padding({ top: this.topInset + Tokens.space2, bottom: this.bottomInset + Tokens.space2 })
+      .hitTestBehavior(HitTestMode.Transparent)
     }
     .width('100%')
     .height('100%')
-    .padding({ top: this.topInset + Tokens.space2, bottom: this.bottomInset + Tokens.space2 })
     .onAreaChange((_old: Area, area: Area) => { this.compactPanel = Number(area.width) < Number(area.height); })
   }
 }

@@ -34,7 +34,7 @@ test('clearing folder memory persists through the store queue and notifies setti
 });
 
 test('all subtitle swatches have distinct, localized accessibility names', () => {
-  const source = read('ColorRow.ets').split('\n@Component')[0].replace(/^import [^\n]+\n/, '');
+  const source = read('ColorRow.ets').split('\n@Component')[0].replace(/^import [^\n]+\n/gm, '');
   const describeColor = runInNewContext(`${stripTypeScriptTypes(source)}\ncolorNameForA11y`);
   const palette = [...SUBTITLE_COLORS, ...SUBTITLE_BORDER_COLORS];
   assert.equal(palette.length, 8);

@@ -1,7 +1,9 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { VideoTile } from './VideoTile';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { ListRow } from '../ListRow';
+import { EdgeFades } from '../EdgeFades';
 import { EmptyState } from '../EmptyState';
 import { FolderTile } from './FolderTile';
 import { MaterialLevelOption } from '../../data/PreferencesModel';
@@ -146,42 +148,54 @@ export struct NarrowHome {
 
   @Builder
   private list(kind: NarrowTab) {
-    Column() {
-      Row() {
-        Text(kind === 'continue' ? '继续观看' : kind === 'local' ? '本地' : '网络')
-          .fontSize(28).fontWeight(FontWeight.Bold).fontColor(Tokens.text).layoutWeight(1)
-        if (kind === 'local') {
-          Button('打开文件').height(Tokens.touchMin).fontColor(Tokens.accent).backgroundColor(Color.Transparent)
-            .onClick(() => this.onOpenFile())
-        }
-      }.padding({ left: Tokens.space4, right: Tokens.space4, top: this.topInset + Tokens.space2, bottom: Tokens.space2 })
-      if (kind === 'continue' && this.continueItems.length > 0) {
-        Scroll() {
-          GridRow({ columns: this.containerWidth >= 480 ? 3 : 2, gutter: Tokens.space3 }) {
-            ForEach(this.continueItems, (item: SidebarEntry) => {
-              GridCol() {
-                Stack({ alignContent: Alignment.TopEnd }) {
-                  VideoTile({ title: this.current(item).title, subtitle: this.openingContinueId === item.id ? '准备中 · 再点取消' : this.current(item).detail ?? '',
-                    badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
-                    showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
-                    .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                    .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                  this.cardMenuButton('continue', item.id)
+    Stack({ alignContent: Alignment.Top }) {
+      Column() {
+        Row() {
+          Text(kind === 'continue' ? '继续观看' : kind === 'local' ? '本地' : '网络')
+            .fontSize(28).fontWeight(FontWeight.Bold).fontColor(Tokens.text).layoutWeight(1)
+          if (kind === 'local') {
+            Button('打开文件').height(Tokens.touchMin).fontColor(Tokens.accent).backgroundColor(Color.Transparent)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .onClick(() => this.onOpenFile())
+          }
+        }.padding({ left: Tokens.space4, right: Tokens.space4, top: this.topInset + Tokens.space2, bottom: Tokens.space2 })
+        if (kind === 'continue' && this.continueItems.length > 0) {
+          Scroll() {
+            GridRow({ columns: this.containerWidth >= 480 ? 3 : 2, gutter: Tokens.space3 }) {
+              ForEach(this.continueItems, (item: SidebarEntry) => {
+                GridCol() {
+                  if (this.current(item).removable !== false) {
+                    Stack({ alignContent: Alignment.TopEnd }) {
+                      VideoTile({ title: this.current(item).title, subtitle: this.openingContinueId === item.id ? '准备中 · 再点取消' : this.current(item).detail ?? '',
+                        badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
+                        showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
+                        .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                        .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                      this.cardMenuButton('continue', item.id)
+                    }
+                  } else {
+                    VideoTile({ title: this.current(item).title, subtitle: this.openingContinueId === item.id ? '准备中 · 再点取消' : this.current(item).detail ?? '',
+                      badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
+                      showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
+                  }
                 }
-              }
-            }, (item: SidebarEntry) => item.id)
-          }.padding({ left: Tokens.space3, right: Tokens.space3, bottom: narrowBarClearance(this.bottomInset) })
-        }.layoutWeight(1).width('100%').align(Alignment.Top)
-      } else if (kind === 'continue') {
-        Column() {
-          EmptyState({ symbol: $r('sys.symbol.clock_fill'), title: '没有可继续观看的视频' })
+              }, (item: SidebarEntry) => item.id)
+            }.padding({ left: Tokens.space3, right: Tokens.space3, bottom: narrowBarClearance(this.bottomInset) })
+          }.layoutWeight(1).width('100%').align(Alignment.Top)
+        } else if (kind === 'continue') {
+          Column() {
+            EmptyState({ symbol: $r('sys.symbol.clock_fill'), title: '没有可继续观看的视频' })
+          }
+          .width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+          .padding({ bottom: narrowBarClearance(this.bottomInset) })
+        } else {
+          this.cards(kind)
         }
-        .width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
-        .padding({ bottom: narrowBarClearance(this.bottomInset) })
-      } else {
-        this.cards(kind)
-      }
-    }.width('100%').height('100%').backgroundColor(Tokens.bg)
+      }.width('100%').height('100%').backgroundColor(Tokens.bg)
+      EdgeFades({ topInset: this.topInset, bottomInset: 0, showTop: true, showBottom: false })
+    }
+    .width('100%').height('100%')
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
   }
 
   // Saved folders / servers as the same cards the directory grid uses; the add row sits below them.

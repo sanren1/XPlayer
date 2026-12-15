@@ -1,9 +1,44 @@
 import assert from 'node:assert/strict';
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 
 const read = (path) => readFileSync(new URL(`../entry/src/main/ets/${path}`, import.meta.url), 'utf8');
 
 const page = read('pages/PlayerPage.ets');
+{
+  const methods = page.slice(page.indexOf('private syncStatsPolling('), page.indexOf('private seekPreviewText('));
+  const timers = new Set();
+  const player = runInNewContext(stripTypeScriptTypes(`new class { ${methods} }`), {
+    setInterval: fn => { timers.add(fn); return fn; },
+    clearInterval: fn => timers.delete(fn)
+  });
+  let reads = 0;
+  Object.assign(player, { showStatsOverlay: true, pageActive: true, pageShown: true,
+    presentation: { engineId: 'mpv', phase: 'playing' }, trackCommandPort: { readRenderStats: () => ++reads } });
+  player.syncStatsPolling();
+  assert.equal(timers.size, 1);
+  player.presentation.phase = 'paused';
+  player.syncStatsPolling();
+  assert.equal(timers.size, 0);
+  assert.equal(player.renderStats, 2);
+  player.pageShown = false;
+  player.presentation.phase = 'playing';
+  player.syncStatsPolling();
+  assert.equal(reads, 2);
+  player.pageShown = true;
+  player.presentation.phase = 'opening';
+  player.syncStatsPolling();
+  assert.equal(player.renderStats, undefined);
+  assert.equal(timers.size, 0);
+  player.presentation.phase = 'playing';
+  player.syncStatsPolling();
+  assert.equal(timers.size, 1);
+  player.presentation.engineId = 'avplayer';
+  player.syncStatsPolling();
+  assert.equal(timers.size, 0);
+  assert.equal(player.renderStats, undefined);
+}
 assert.match(page, /CONTROL_HIDE_DELAY_MS:\s*number\s*=\s*3500/);
 assert.match(page, /openingBoot:\s*boolean\s*=\s*false/, 'PlayerPage marks cold-start openingBoot before awaiting history/prefs');
 assert.match(page, /avSurfaceId === ''[\s\S]*?showTransientOsd\(/, 'AVPlayer surface timeout reports toast instead of silent return');

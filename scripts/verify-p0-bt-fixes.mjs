@@ -8,6 +8,25 @@ import { planBtSavePaths, splitBtRelativePath } from '../entry/src/main/ets/medi
 const read = path => readFileSync(new URL(`../entry/src/main/ets/${path}`, import.meta.url), 'utf8');
 const managerSource = read('media/BtDownloadManager.ets');
 const content = read('components/bt/BtDownloadContent.ets');
+{
+  const method = content.slice(content.indexOf('private observeRows('), content.indexOf('aboutToDisappear()', content.indexOf('private observeRows(')));
+  const panel = runInNewContext(stripTypeScriptTypes(`new class { ${method} }`));
+  const listeners = new Set();
+  let progress = 0;
+  panel.alive = true;
+  panel.manager = { list: () => [progress], subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  panel.observeRows(true);
+  panel.observeRows(true);
+  assert.equal(listeners.size, 1);
+  panel.observeRows(false);
+  assert.equal(listeners.size, 0);
+  progress = 75;
+  panel.observeRows(true);
+  assert.equal(panel.rows[0], 75);
+  progress = 100;
+  listeners.forEach(fn => fn());
+  assert.equal(panel.rows[0], 100);
+}
 const detail = read('components/bt/BtTaskDetailDialog.ets');
 
 const files = new Set(['/original/first.mkv', '/original/second.mkv']);

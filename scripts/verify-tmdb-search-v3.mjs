@@ -153,7 +153,7 @@ racingFile = true;
 assert.equal(await usage.usage(), undefined, 'a failed stat does not report a partial size');
 missing = true;
 assert.equal(await usage.usage(), 0, 'known absent cache has zero bytes');
-assert.match(panel, /this\.posterCacheText = bytes === undefined \? '' : formatCacheSize\(bytes\)/);
+assert.match(panel, /this\.posterCacheText = (bytes|totalBytes) === undefined \? '' : formatCacheSize\(\1\)/);
 
 assert.match(client, /searchSequence\(parsed\)/);
 assert.match(client, /searchUrl\(step\.kind,\s*step\.query,\s*step\.year,\s*this\.language,\s*auth\.apiKey,\s*this\.apiBase\)/);
@@ -173,7 +173,7 @@ assert.match(wall, /!outcome\.networkFailed|outcome\.networkFailed\)/); // a net
 assert.match(wall, /needsTitle\(/);
 assert.match(wall, /titleOf\(key: string\)/);
 assert.match(view, /row\.title|title:\s*this\.row\.title/);
-assert.match(folder, /setTitle\(/);
+assert.match(folder, /setArtwork\(key, this\.session\?\.fileOf\(key\), this\.session\?\.titleOf\(key\)\)/);
 
 // LRU: access times are kept in memory and flushed in batches, never per display
 assert.match(cache, /touch\(name: string\): void/);

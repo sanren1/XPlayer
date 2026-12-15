@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { KeyCode } from '@kit.InputKit';
 import { LengthMetrics, SymbolGlyphModifier, UIUtils } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
@@ -18,6 +19,7 @@ import { VideoTile } from './VideoTile';
 import { FolderTile } from './FolderTile';
 import { LocalTargetSheet } from './LocalTargetSheet';
 import { GlassSurface, immersiveMenuMaterial, TouchLightButton } from '../GlassSurface';
+import { HeaderTitleBar } from './HeaderTitleBar';
 import { initialWidthVp } from './HomeEntries';
 import { PosterFailureCapsule, PosterSession } from './PosterWall';
 import { RematchDialog } from './RematchDialog';
@@ -65,6 +67,10 @@ export struct FolderContent {
   private readonly bodyScroller: Scroller = new Scroller();
   private readonly scrollOffsets: Map<string, number> = new Map<string, number>();
   @State private posterCount: number = 0;
+  @State private posterScope: string = '';
+  @State private keyPending: boolean = true;
+  private keyRequest: number = 0;
+  onLocalPoster: (snapshot: PosterLayoutSnapshot) => void = () => {};
   private selectionRevision: number = 0;
   private scopePaths: Array<string> = [];
   @State private selectionMode: boolean = false;
@@ -449,9 +455,9 @@ export struct FolderContent {
     this.dropPosterSession();
     const nextDepth: number = breadcrumb(this.path).length;
     const prevDepth: number = breadcrumb(this.previousPath).length;
-    this.contentOffset = nextDepth >= prevDepth ? 18 : -18;
+    this.contentOffset = nextDepth >= prevDepth ? 10 : -10;
     this.previousPath = this.path;
-    this.contentAlpha = 0;
+    this.contentAlpha = 0.35;
     this.enterPending = true;
     if (this.status !== 'loading') this.playEnter(); // local listings are synchronous; network ones wait for statusChanged
     this.searchExpanded = false;
@@ -508,7 +514,6 @@ export struct FolderContent {
     this.dropPosterSession();
     this.posterNetworkFailed = false;
     this.posterRows.clearPosters();
-    this.posterRows.reapplyGroups();
     this.posterRows.retryVisible((g: PosterGroup): void => this.requestGroupPoster(g));
   }
 
@@ -581,7 +586,9 @@ export struct FolderContent {
 
   // The key is only looked up while the feature is on, so with it off the vault is never touched.
   refreshKey(): void {
+    const request: number = ++this.keyRequest;
     if (!this.posterWallEnabled) {
+      this.keyPending = false;
       const hadKey: boolean = this.posterKey !== '';
       this.posterKey = '';
       this.posterNetworkFailed = false;
@@ -591,10 +598,16 @@ export struct FolderContent {
     }
     void loadTmdbKey().then((key: string | undefined): void => {
       if (!this.alive) return;
+      if (request !== this.keyRequest) return;
+      const initial: boolean = this.keyPending;
+      this.keyPending = false;
       const nextKey: string = key ?? '';
       const changed: boolean = nextKey !== this.posterKey;
       this.posterKey = nextKey;
-      if (changed) this.endpointsChanged();
+      if (initial) {
+        // First key resolution must not erase a restored wall or its localized sort keys.
+        this.posterRows.retryVisible((g: PosterGroup): void => this.requestGroupPoster(g));
+      } else if (changed) this.endpointsChanged();
       this.refreshChildViews();
     });
   }
@@ -612,7 +625,7 @@ export struct FolderContent {
     const snap: PosterLayoutSnapshot | undefined = this.posterSnapshot;
     if (snap === undefined) return;
     const scope: string = `${this.rootId}|${this.path}`;
-    if (snap.scopeKey !== scope) return;
+    if (snap.scopeKey !== scope || snap.kind !== (this.isNetwork ? 'server' : 'local')) return;
     this.posterRows.hydrateFromSnapshot(scope, snap);
   }
 
@@ -631,6 +644,7 @@ export struct FolderContent {
     const snapshot: PosterLayoutSnapshot | undefined = this.posterRows.exportSnapshot(
       this.isNetwork ? 'server' : 'local', this.rootId, this.path);
     if (snapshot !== undefined) {
+      if (!this.isNetwork) this.onLocalPoster(snapshot);
       void PosterLayoutCache.of((host as common.UIAbilityContext).cacheDir).save(snapshot);
     }
   }
@@ -678,6 +692,7 @@ export struct FolderContent {
     const filtered: Array<PosterGroup> = q === ''
       ? merged
       : merged.filter((g: PosterGroup): boolean => this.posterGroupMatchesQuery(g, q));
+    this.posterScope = `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}`;
     this.posterCount = filtered.length;
     const dir: number = this.sortAscending ? 1 : -1;
     const byRecent: boolean = !this.isNetwork && this.sortField === 'recent';
@@ -766,6 +781,16 @@ export struct FolderContent {
     this.session = undefined;
   }
 
+  private wantsPoster(): boolean {
+    return this.layoutNow() === 'poster' || this.showingCachedPoster() ||
+      (this.keyPending && this.layout === 'poster' && this.posterWallEnabled);
+  }
+
+  private awaitingPoster(): boolean {
+    return this.wantsPoster() && this.posterScope !== `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}` &&
+      (this.view.videos.length > 0 || this.view.folders.length > 0);
+  }
+
   private posterAvailable(): boolean {
     return posterLayoutAvailable(this.posterWallEnabled, this.posterKey !== '');
   }
@@ -792,8 +817,7 @@ export struct FolderContent {
         { apiBase: this.tmdbApiBaseUrl, imageBase: this.tmdbImageBaseUrl },
         (key: string): void => {
           this.posterNetworkFailed = false;
-          this.posterRows.setPoster(key, this.session?.fileOf(key));
-          this.posterRows.setTitle(key, this.session?.titleOf(key));
+          this.posterRows.setArtwork(key, this.session?.fileOf(key), this.session?.titleOf(key));
           if (this.posterRows.hasMergeCandidate((k: string): PosterMatch | undefined => this.session?.matchOf(k))) {
             this.posterRows.reapplyGroups();
           }
@@ -930,34 +954,24 @@ export struct FolderContent {
     }
   }
 
-  // Left glass capsule hugs its content: title pinned to the top, second line below, so the title never moves.
-  @Builder
-  private titleCapsule() {
-    Row() {
-      Column() {
-        Text(this.title)
-          .fontSize(Tokens.fontTitle).fontWeight(FontWeight.Medium).fontColor(Tokens.text)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).height(TITLE_VP)
-        if (!this.navigationOnly()) {
-          if (breadcrumb(this.path).length === 0) {
-            Text(this.layoutNow() === 'poster' || this.showingCachedPoster() ? `${this.posterCount} 组` : `${this.shownVideos().length} 个视频`).fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
-              .height(LINE_VP).maxLines(1)
-          } else {
-            this.crumbs()
-          }
-        }
-      }
-      .constraintSize({ minWidth: 40 })
-      .alignItems(HorizontalAlign.Start)
-      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.navigationOnly() ? 0 : Tokens.space2 })
+  private rootSubtitle(): string {
+    if (this.status === 'loading' || this.awaitingPoster()) return '加载中…';
+    return this.wantsPoster() ? `${this.posterCount} 组` : `${this.shownVideos().length} 个视频`;
+  }
+
+  private crumbMeasureText(): string {
+    const crumbs: Array<Crumb> = breadcrumb(this.path);
+    if (crumbs.length === 0) return '';
+    const parts: Array<string> = ['根目录'];
+    for (const c of crumbs) {
+      parts.push(c.name);
     }
-    .height('100%').alignItems(VerticalAlign.Center)
-    .animation({ curve: Motion.springPanel })
+    return parts.join('  ›  ');
   }
 
   @Builder
   private headerButton(symbol: Resource, label: string, action: () => void) {
-    TouchLightButton({ fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: label, onTap: action, lightGroup: 'folder-bar' }) {
+    TouchLightButton({ fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: label, onTap: action }) {
       SymbolGlyph(symbol).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
     }
   }
@@ -977,7 +991,8 @@ export struct FolderContent {
 
   private isCompactTools(): boolean {
     // Two outer insets, two gaps and room for the title before showing the inline search.
-    const leading: number = this.showBack || this.showSidebarButton ? HEADER_VP + Tokens.space3 : 0;
+    const leading: number = (this.showBack ? HEADER_VP + Tokens.space3 : 0) +
+      (this.showSidebarButton ? HEADER_VP + Tokens.space3 : 0);
     const actions: number = this.isNetwork ? TWO_ACTIONS_VP : THREE_ACTIONS_VP;
     return this.widthVp < leading + 4 * Tokens.space3 + 2 * HEADER_VP + SEARCH_VP + actions;
   }
@@ -987,11 +1002,90 @@ export struct FolderContent {
   }
 
   @Builder
+  private compactMoreMenu() {
+    Menu() {
+      if (!this.isNetwork) {
+        MenuItemGroup({ header: '排序' }) {
+          MenuItem({
+            content: this.effectiveSort() === 'name'
+              ? `名称（${this.effectiveAscending() ? '升序' : '降序'}）`
+              : '名称',
+            symbolEndIcon: this.effectiveSort() === 'name'
+              ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+              : undefined
+          })
+            .contentFontColor(this.effectiveSort() === 'name' ? Tokens.accent : Tokens.text)
+            .onClick((): void => {
+              this.moreMenuShown = false;
+              this.onSortChange('name', this.effectiveSort() === 'name' ? !this.effectiveAscending() : defaultAscending('name'));
+            })
+          MenuItem({
+            content: this.effectiveSort() === 'recent'
+              ? `最近观看（${this.effectiveAscending() ? '升序' : '降序'}）`
+              : '最近观看',
+            symbolEndIcon: this.effectiveSort() === 'recent'
+              ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+              : undefined
+          })
+            .contentFontColor(this.effectiveSort() === 'recent' ? Tokens.accent : Tokens.text)
+            .onClick((): void => {
+              this.moreMenuShown = false;
+              this.onSortChange('recent', this.effectiveSort() === 'recent' ? !this.effectiveAscending() : defaultAscending('recent'));
+            })
+        }
+      }
+      MenuItemGroup({ header: '布局' }) {
+        MenuItem({
+          content: '小卡片网格',
+          symbolEndIcon: this.layoutNow() === 'compact'
+            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+            : undefined
+        })
+          .contentFontColor(this.layoutNow() === 'compact' ? Tokens.accent : Tokens.text)
+          .onClick((): void => { this.moreMenuShown = false; this.onLayoutChange('compact'); })
+        MenuItem({
+          content: '大卡片网格',
+          symbolEndIcon: this.layoutNow() === 'grid'
+            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+            : undefined
+        })
+          .contentFontColor(this.layoutNow() === 'grid' ? Tokens.accent : Tokens.text)
+          .onClick((): void => { this.moreMenuShown = false; this.onLayoutChange('grid'); })
+        MenuItem({
+          content: '列表视图',
+          symbolEndIcon: this.layoutNow() === 'list'
+            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+            : undefined
+        })
+          .contentFontColor(this.layoutNow() === 'list' ? Tokens.accent : Tokens.text)
+          .onClick((): void => { this.moreMenuShown = false; this.onLayoutChange('list'); })
+        if (this.posterAvailable()) {
+          MenuItem({
+            content: '海报墙',
+            symbolEndIcon: this.layoutNow() === 'poster'
+              ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+              : undefined
+          })
+            .contentFontColor(this.layoutNow() === 'poster' ? Tokens.accent : Tokens.text)
+            .onClick((): void => { this.moreMenuShown = false; this.onLayoutChange('poster'); })
+        } else {
+          MenuItem({ content: '海报墙（去设置开启）' })
+            .onClick((): void => { this.moreMenuShown = false; this.onOpenSettings(); })
+        }
+      }
+      MenuItemGroup() {
+        MenuItem({ content: '刷新' })
+          .onClick((): void => { this.moreMenuShown = false; void this.onRefresh(); })
+      }
+    }
+  }
+
+  @Builder
   private searchCapsule() {
     Row({ space: Tokens.space2 }) {
       SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(19).fontWeight(FontWeight.Medium).fontColor([Tokens.textSecondary])
       TextInput({ placeholder: this.layoutNow() === 'poster' ? '搜索作品和剧集' : '搜索当前目录', text: this.query })
-        .height(Tokens.touchMin)
+        .height('100%')
         .layoutWeight(1)
         .backgroundColor(Color.Transparent)
         .padding({ left: 0, right: 0 })
@@ -1002,7 +1096,7 @@ export struct FolderContent {
         .onChange((value: string) => { this.query = value; })
     }
     .width('100%').height('100%').alignItems(VerticalAlign.Center)
-    .padding({ left: Tokens.space4, right: Tokens.space3 })
+    .padding({ left: Tokens.space3, right: Tokens.space2 })
   }
 
   @Builder
@@ -1016,13 +1110,13 @@ export struct FolderContent {
             this.moreMenuShown = true;
           })
         }
-        .bindMenu(this.moreMenuShown, this.compactItems(), {
+        .bindMenu(this.moreMenuShown, this.compactMoreMenu, {
           systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
           onDisappear: () => { this.moreMenuShown = false; }
         })
       } else {
         TouchLightButton({
-          fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '刷新', lightGroup: 'folder-bar',
+          fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '刷新',
           onTap: (): void => this.triggerButtonRefresh()
         }) {
           SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
@@ -1053,31 +1147,39 @@ export struct FolderContent {
     .height(HEADER_VP).flexShrink(0)
   }
 
-  // Keep crumb hit areas within the path row so they cannot cover the title.
+  // Keep crumb hit areas within the path row so they cannot cover the title; pin 根目录 on the left.
   @Builder
   private crumbs() {
-    Scroll(this.crumbScroller) {
-      Row() {
-        Text('根目录').fontSize(Tokens.fontCaption).fontColor(Tokens.accent).height(LINE_VP)
-          .padding({ right: CRUMB_PAD })
-          .onClick(() => this.onNavigate(''))
-        ForEach(breadcrumb(this.path), (c: Crumb, i: number) => {
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(CHEVRON_VP).fontColor([Tokens.textSecondary])
-            .margin({ right: Tokens.space1 })
-          Text(c.name).fontSize(Tokens.fontCaption).maxLines(1).height(LINE_VP)
-            .fontColor(i === breadcrumb(this.path).length - 1 ? Tokens.textSecondary : Tokens.accent)
-            .padding({ right: CRUMB_PAD })
-            .enabled(i !== breadcrumb(this.path).length - 1)
-            .onClick(() => this.onNavigate(c.path))
-        }, (c: Crumb, _index: number) => c.path)
+    Row() {
+      Text('根目录').fontSize(Tokens.fontCaption).fontColor(Tokens.accent).height(LINE_VP)
+        .padding({ right: CRUMB_PAD })
+        .flexShrink(0)
+        .onClick(() => this.onNavigate(''))
+      Scroll(this.crumbScroller) {
+        Row() {
+          ForEach(breadcrumb(this.path), (c: Crumb, i: number) => {
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(CHEVRON_VP).fontColor([Tokens.textSecondary])
+              .margin({ right: Tokens.space1 })
+            Text(c.name).fontSize(Tokens.fontCaption).maxLines(1).height(LINE_VP)
+              .fontColor(i === breadcrumb(this.path).length - 1 ? Tokens.textSecondary : Tokens.accent)
+              .padding({ right: CRUMB_PAD })
+              .enabled(i !== breadcrumb(this.path).length - 1)
+              .onClick(() => this.onNavigate(c.path))
+          }, (c: Crumb, _index: number) => c.path)
+        }
+        .height(LINE_VP).alignItems(VerticalAlign.Center)
+        .onAppear(() => { this.crumbScroller.scrollEdge(Edge.Start); })
       }
-      .height(LINE_VP).alignItems(VerticalAlign.Center)
-      .onAreaChange(() => { this.crumbScroller.scrollEdge(Edge.End); }) // the current folder is always in view
+      .layoutWeight(1)
+      .constraintSize({ minWidth: 0 })
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(CRUMB_FADE_VP) })
+      .height(LINE_VP)
     }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
-    .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(CRUMB_FADE_VP) })
+    .width('100%')
     .height(LINE_VP)
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -1135,7 +1237,8 @@ export struct FolderContent {
                     Button({ type: ButtonType.Circle }) {
                       SymbolGlyph($r('sys.symbol.more')).fontSize(16).fontColor([Color.White])
                     }
-                    .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
                     .accessibilityText('更多操作')
                     .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                   }
@@ -1171,7 +1274,8 @@ export struct FolderContent {
                 Button({ type: ButtonType.Circle }) {
                   SymbolGlyph($r('sys.symbol.more')).fontSize(20).fontColor([Tokens.textSecondary])
                 }
-                .width(Tokens.touchMin).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
                 .accessibilityText('更多操作')
                 .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
               }
@@ -1191,7 +1295,6 @@ export struct FolderContent {
     .onDidScroll(() => { this.scrolled = this.bodyScroller.currentOffset().yOffset > 0; })
     .opacity(this.contentAlpha)
     .translate({ x: this.contentOffset })
-    .renderGroup(true)
     .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
@@ -1248,9 +1351,11 @@ export struct FolderContent {
       if (this.selectionMode) {
         Row({ space: Tokens.space1 }) {
           Button('完成').height(Tokens.touchMin).onClick(() => this.exitSelection())
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
           Text(this.fileActionBusy ? '处理中…' : `已选 ${this.selectedPaths.length} 项`)
             .layoutWeight(1).textAlign(TextAlign.Center).fontColor(Tokens.text)
           Button(this.selectedPaths.length === this.scopePaths.length ? '取消全选' : '全选')
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .height(Tokens.touchMin).onClick(() => {
               this.selectedPaths = this.selectedPaths.length === this.scopePaths.length ? [] : this.scopePaths.slice();
             })
@@ -1260,7 +1365,7 @@ export struct FolderContent {
           GlassSurface({ radius: HEADER_VP / 2, translucent: true, interactive: true }) {
             Row({ space: Tokens.space2 }) {
               TextInput({ placeholder: this.layoutNow() === 'poster' ? '搜索作品和剧集' : '搜索当前目录', text: this.query }).layoutWeight(1).defaultFocus(true)
-                .height(Tokens.touchMin).backgroundColor(Color.Transparent)
+                .height('100%').backgroundColor(Color.Transparent)
                 .id('folder-search')
                 .onFocus(() => { this.searchFocused = true; })
                 .onBlur(() => { this.searchFocused = false; })
@@ -1271,37 +1376,32 @@ export struct FolderContent {
                 })
                 .cancelButton({ style: CancelButtonStyle.INPUT })
                 .onChange((value: string) => { this.query = value; })
-              Button('取消').height(Tokens.touchMin).onClick(() => this.closeSearch())
-            }.width('100%').height(HEADER_VP).padding({ left: Tokens.space3, right: Tokens.space3 })
+              Button('取消').height(38).onClick(() => this.closeSearch())
+            }.width('100%').height('100%').alignItems(VerticalAlign.Center).padding({ left: Tokens.space3, right: Tokens.space2 })
           }
         }
         .width('100%')
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
           .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }).animation({ curve: Motion.springList })))
       } else {
-        if (this.showBack) {
-          Row() {
-            this.headerButton($r('sys.symbol.chevron_left'), '返回', () => this.onBack())
-          }
-          .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
-        }
-        if (this.showSidebarButton) {
-          Row() {
-            this.headerButton($r('sys.symbol.line_3_horizontal'), '显示侧栏', () => this.onShowSidebar())
-          }
-            .width(HEADER_VP).height(HEADER_VP).flexShrink(0)
-            .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
-              .combine(TransitionEffect.scale({ x: 0.85, y: 0.85 }).animation({ curve: Motion.springPanel })))
-        }
-        Row() { // takes the space left of the tools; the capsule inside hugs its content, left-aligned
-          GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, fitWidth: true, translucent: true, interactive: true }) { this.titleCapsule() }
-        }
-        .layoutWeight(1)
-        .height(HEADER_VP)
-        .justifyContent(FlexAlign.Start)
+        HeaderTitleBar({
+          title: this.title,
+          pathKey: `${this.rootId}:${this.path}`,
+          depth: breadcrumb(this.path).length,
+          subtitle: this.rootSubtitle(),
+          measureSubtitle: this.crumbMeasureText(),
+          showSecondLine: !this.navigationOnly(),
+          useCustomSecondLine: !this.navigationOnly() && breadcrumb(this.path).length > 0,
+          showBack: this.showBack,
+          showSidebarButton: this.showSidebarButton,
+          onBack: (): void => this.onBack(),
+          onShowSidebar: (): void => this.onShowSidebar(),
+          secondLine: (): void => { this.crumbs(); }
+        })
+          .layoutWeight(1)
         if (!this.navigationOnly()) {
           if (!this.isCompactTools()) {
-            Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true, lightGroup: 'folder-bar' }) { this.searchCapsule() } }
+            Column() { GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) { this.searchCapsule() } }
               .width(SEARCH_VP).flexShrink(0).height(HEADER_VP)
           }
           this.toolsCapsule()
@@ -1321,8 +1421,11 @@ export struct FolderContent {
       GlassSurface({ radius: Tokens.radiusL, fitWidth: true }) {
         Row({ space: Tokens.space2 }) {
           Button('标记已看').height(Tokens.touchMin).fontSize(Tokens.fontCaption).onClick(() => this.batch(true))
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
           Button('标记未看').height(Tokens.touchMin).fontSize(Tokens.fontCaption).onClick(() => this.batch(false))
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
           Button('删除').height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .fontColor(Tokens.danger).backgroundColor(Tokens.card).onClick(() => this.batch())
         }.padding({ left: Tokens.space2, right: Tokens.space2, top: Tokens.space1, bottom: Tokens.space1 })
       }
@@ -1351,7 +1454,7 @@ export struct FolderContent {
           }
         }.width('100%').height('100%').padding({ top: this.barHeight }).justifyContent(FlexAlign.Center)
       } else if (this.status === 'loading' || this.view.exists) {
-        if (this.status === 'loading') {
+        if (this.status === 'loading' || this.awaitingPoster()) {
           this.skeleton()
         } else {
           Refresh({ refreshing: $$this.pullRefreshing }) {
@@ -1360,7 +1463,7 @@ export struct FolderContent {
                 SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(48).fontColor([Tokens.textSecondary])
                 Text('此文件夹里没有视频').fontSize(Tokens.fontTitle).fontColor(Tokens.textSecondary)
               }.width('100%').height('100%').justifyContent(FlexAlign.Center)
-            } else if (this.layoutNow() === 'poster' || this.showingCachedPoster()) {
+            } else if (this.wantsPoster()) {
               PosterWallView({
                 data: this.posterRows, widthVp: this.widthVp,
                 topPadding: this.barHeight + Tokens.space3 + (this.offlinePoster ? Tokens.touchMin + Tokens.space2 : 0),
@@ -1395,6 +1498,7 @@ export struct FolderContent {
               Row({ space: Tokens.space2 }) {
                 Text('当前显示离线缓存').fontSize(Tokens.fontCaption).fontColor(Tokens.text)
                 Button('重试').height(Tokens.touchMin).onClick(() => { void this.onRefresh(); })
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
               }
               .padding({ left: Tokens.space3, right: Tokens.space2 })
             }
@@ -1429,6 +1533,9 @@ export struct FolderContent {
     .width('100%')
     .height('100%')
     .onKeyEvent((event: KeyEvent): boolean => this.folderShortcut(event))
-    .onAreaChange((_old: Area, area: Area) => { this.widthVp = Number(area.width); })
+    .onAreaChange((_old: Area, area: Area) => {
+      const w: number = Number(area.width);
+      if (w > 0) this.widthVp = w;
+    })
   }
 }

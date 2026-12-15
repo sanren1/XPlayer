@@ -44,8 +44,8 @@ assert.equal(btContinueMagnet(bad.magnet), undefined);
 
 const read = (path) => readFileSync(new URL(`../entry/src/main/ets/${path}`, import.meta.url), 'utf8');
 const entries = read('components/home/HomeEntries.ets');
-assert.match(entries, /history\.load\(\)[\s\S]*?network\.loadContinueEntries\(\)[\s\S]*?new BtProgressStore\(context\)\.loadAll\(\)[\s\S]*?mergeContinueWatching\(records, await remote, await bt\)/);
-assert.match(entries, /item\.sourceKind === 'local' \? '' : item\.sourceKind === 'webdav' \? 'WebDAV' : item\.sourceKind\.toUpperCase\(\)/);
+assert.match(entries, /history\.load\(\)[\s\S]*?network\.loadContinueEntries\(\)[\s\S]*?new BtProgressStore\(context\)\.loadAll\(\)[\s\S]*?mergeContinueWatching\(records,\s*(?:await remote|remoteEntries),\s*(?:await bt|btEntries)(?:,\s*[^)]*)?\)/);
+assert.match(entries, /item\.sourceKind === 'local' \? '' :[\s\S]*?item\.sourceKind === 'webdav' \? 'WebDAV' :[\s\S]*?item\.sourceKind\.toUpperCase\(\)/);
 assert.match(read('components/home/FloatingSidebar.ets'), /badge: item\.badge \?\? ''/);
 assert.match(read('components/home/NarrowHome.ets'), /badge: this\.current\(item\)\.badge \?\? ''/);
 const playback = read('components/home/HomePlayback.ets');

@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { promptAction } from '@kit.ArkUI';
 import pasteboard from '@ohos.pasteboard';
 import { Tokens } from '../../theme/Tokens';
@@ -85,6 +86,7 @@ export struct TmdbKeyDialog {
             Text('3. 粘贴到上方输入框保存，再点击「测试连接」验证；凭据仅加密保存在本机')
               .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
             Button('复制申请网址', { type: ButtonType.Capsule })
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .height(34)
               .fontSize(Tokens.fontCaption)
               .fontColor(Tokens.accent)
@@ -99,6 +101,7 @@ export struct TmdbKeyDialog {
         if (this.hasKey) {
           Text('清除').fontSize(Tokens.fontBody).fontColor(Tokens.danger)
             .height(Tokens.touchMin).padding({ left: Tokens.space4, right: Tokens.space4 })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .onClick(() => { this.confirmingClear = true; })
         }
       }.width('100%').alignItems(HorizontalAlign.Start)

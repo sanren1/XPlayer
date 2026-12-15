@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import { common } from '@kit.AbilityKit';
 import type { MediaItem } from '../../media/MediaItem';
 import torrentNapi from 'libxplayer_torrent.so';
@@ -22,7 +23,7 @@ import { Tokens } from '../../theme/Tokens';
 import { Motion } from '../../theme/Motion';
 import { EdgeFades } from '../EdgeFades';
 import { EmptyState } from '../EmptyState';
-import { GlassSurface, ImmersivePressSurface } from '../GlassSurface';
+import { GlassSurface, ImmersivePressSurface, TouchLightButton } from '../GlassSurface';
 import { SymbolButton } from '../SymbolButton';
 import { LocalTargetSheet } from '../home/LocalTargetSheet';
 import { BtAddLinkDialog, BtManualAction, BtManualSource } from './BtAddLinkDialog';
@@ -54,6 +55,7 @@ struct BtFilterChip {
 
   build() {
     Button(this.label, { type: ButtonType.Capsule }).height(Tokens.touchMin)
+      .attributeModifier(new TouchFeedback(this.getUIContext()))
       .fontSize(Tokens.fontCaption)
       .fontColor(this.active ? Tokens.accent : Tokens.text)
       .backgroundColor(this.active ? Tokens.accentSoft : Tokens.card)
@@ -446,7 +448,7 @@ export struct BtBrowseContent {
   }
 
   @Builder private filterPopup() {
-    GlassSurface({ radius: Tokens.radiusL, translucent: true, interactive: true }) {
+    GlassSurface({ radius: Tokens.radiusL, translucent: true }) {
       Scroll() {
         Column({ space: Tokens.space2 }) {
           this.filterLabel('数据源')
@@ -501,35 +503,41 @@ export struct BtBrowseContent {
     Row({ space: Tokens.space2 }) {
       if (this.showSidebarButton) {
         Row() {
-          GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) {
-            Row() {
-              SymbolGlyph($r('sys.symbol.list_bullet_square_fill')).fontSize(20).fontColor([Tokens.text])
-            }
-            .width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-            .accessibilityText('显示侧栏').onClick((): void => this.onShowSidebar())
+          TouchLightButton({
+            fixedWidth: HEADER_VP, fixedHeight: HEADER_VP,
+            a11yLabel: '显示侧栏',
+            onTap: (): void => this.onShowSidebar()
+          }) {
+            SymbolGlyph($r('sys.symbol.line_3_horizontal'))
+              .fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
           }
         }.width(HEADER_VP).height(HEADER_VP).flexShrink(0)
           .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
             .combine(TransitionEffect.scale({ x: 0.85, y: 0.85 }).animation({ curve: Motion.springPanel })))
       }
       if (!this.narrow) {
-        GlassSurface({ radius: HEADER_VP / 2, fitWidth: true, translucent: true, interactive: true }) {
-          Row() {
-            Text('BT 资源').fontSize(Tokens.fontTitle).fontColor(Tokens.text).fontWeight(FontWeight.Medium)
-          }.height(HEADER_VP).padding({ left: Tokens.space4, right: Tokens.space4 })
-        }
+        Row() {
+          GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, fitWidth: true, translucent: true, interactive: true }) {
+            Row() {
+              Text('BT 资源').fontSize(Tokens.fontTitle).fontColor(Tokens.text).fontWeight(FontWeight.Medium).maxLines(1)
+            }.constraintSize({ minWidth: 108 }).height('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+              .padding({ left: Tokens.space4, right: Tokens.space4 })
+          }
+        }.height(HEADER_VP)
       }
       Row() {
         GlassSurface({ radius: HEADER_VP / 2, fillHeight: true, translucent: true, interactive: true }) {
-          Row({ space: Tokens.space1 }) {
+          Row({ space: Tokens.space2 }) {
+            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(19).fontWeight(FontWeight.Medium).fontColor([Tokens.textSecondary])
             TextInput({ placeholder: '搜索番剧或关键词', text: this.keyword })
-              .layoutWeight(1).height(Tokens.touchMin).backgroundColor(Color.Transparent)
+              .layoutWeight(1).constraintSize({ minWidth: 0 }).height('100%').padding({ left: 0, right: 0 }).backgroundColor(Color.Transparent)
               .fontSize(Tokens.fontBody).fontColor(Tokens.text).placeholderColor(Tokens.textSecondary)
               .enterKeyType(EnterKeyType.Search).cancelButton({ style: CancelButtonStyle.INPUT })
               .maxLength(120).accessibilityText('搜索番剧或关键词')
               .onChange((value: string): void => { this.keyword = value; })
               .onSubmit((): void => { void this.query(); })
-            Button('筛选', { type: ButtonType.Capsule }).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+            Button('筛选', { type: ButtonType.Capsule }).height(38).fontSize(Tokens.fontCaption)
+              .padding({ left: this.narrow ? 10 : 14, right: this.narrow ? 10 : 14 }).flexShrink(0)
               .fontColor(this.hasFilters() ? Tokens.accent : Tokens.text)
               .backgroundColor(this.hasFilters() ? Tokens.accentSoft : Color.Transparent)
               .accessibilityText('高级筛选').onClick((): void => { this.filterOpen = !this.filterOpen; })
@@ -540,11 +548,35 @@ export struct BtBrowseContent {
                   .combine(TransitionEffect.translate({ y: -8 }).animation({ curve: Motion.springPanel })),
                 onStateChange: (event: PopupStateChangeParam): void => { if (!event.isVisible) this.filterOpen = false; }
               })
-            Button('搜索', { type: ButtonType.Capsule }).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+            Button('搜索', { type: ButtonType.Capsule }).height(38).fontSize(Tokens.fontCaption)
+              .padding({ left: this.narrow ? 10 : 14, right: this.narrow ? 10 : 14 }).flexShrink(0)
               .fontColor(Color.White).backgroundColor(Tokens.accentFill).onClick((): void => { void this.query(); })
-          }.width('100%').height(HEADER_VP).padding({ left: Tokens.space1, right: Tokens.space1 })
+          }.width('100%').height('100%').alignItems(VerticalAlign.Center).padding({ left: Tokens.space3, right: Tokens.space1 })
         }
-      }.layoutWeight(1).height(HEADER_VP)
+      }.layoutWeight(1).constraintSize({ minWidth: 0 }).height(HEADER_VP)
+      if (this.narrow) {
+        Stack({ alignContent: Alignment.TopEnd }) {
+          TouchLightButton({
+            fixedWidth: HEADER_VP, fixedHeight: HEADER_VP,
+            a11yLabel: '下载管理',
+            onTap: (): void => this.onDownloads()
+          }) {
+            SymbolGlyph($r('sys.symbol.arrow_down_to_line'))
+              .fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
+          }
+          if (transferActiveCount(this.activeDownloads, this.copyTransfer) > 0) {
+            Text(`${transferActiveCount(this.activeDownloads, this.copyTransfer)}`)
+              .fontSize(10).fontWeight(FontWeight.Medium).fontColor(Color.White)
+              .backgroundColor(Tokens.accentFill)
+              .borderRadius(8)
+              .constraintSize({ minWidth: 16, minHeight: 16 })
+              .padding({ left: 4, right: 4 })
+              .textAlign(TextAlign.Center)
+              .margin({ top: 4, right: 4 })
+              .hitTestBehavior(HitTestMode.None)
+          }
+        }.width(HEADER_VP).height(HEADER_VP).flexShrink(0).clip(false)
+      }
     }.width('100%')
     }
     .width('100%').padding({ left: Tokens.space3, right: Tokens.space3, top: this.topInset + Tokens.space3 })
@@ -680,6 +712,7 @@ export struct BtBrowseContent {
                     .fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                   if (!this.loading) {
                     Button('重试', { type: ButtonType.Capsule }).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
                       .fontColor(Tokens.accentFill).backgroundColor(Color.Transparent)
                       .onClick((): void => { void this.query(); })
                   }

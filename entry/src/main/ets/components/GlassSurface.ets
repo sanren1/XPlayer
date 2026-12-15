@@ -1,53 +1,27 @@
 import uiMaterial from '@ohos.arkui.uiMaterial';
+import { hdsMaterial, HdsTabs, HdsTabsFloatingStyle } from '@kit.UIDesignKit';
+import { TouchFeedback } from './TouchFeedback';
 import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
 import type { MaterialLevelOption } from '../data/PreferencesModel';
 
-const LIGHT_ACTIVE_KEY: string = 'xp_glass_light_active';
-const LIGHT_GROUP_KEY: string = 'xp_glass_light_group';
-const LIGHT_X_KEY: string = 'xp_glass_light_x';
-const LIGHT_Y_KEY: string = 'xp_glass_light_y';
-const LIGHT_REACH_VP: number = 180;
-const UNSET_COORD: number = -9999;
+const BAR_INSET: number = 16;
 
-function parseVp(value: Length | undefined): number {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
-  if (typeof value === 'string') {
-    const n: number = parseFloat(value);
-    return Number.isFinite(n) ? n : Number.NaN;
-  }
-  return Number.NaN;
-}
+const floatingStyleCache: Map<MaterialLevelOption, HdsTabsFloatingStyle> = new Map<MaterialLevelOption, HdsTabsFloatingStyle>();
 
-function publishGlassLight(active: boolean, group: string, gx: number, gy: number): void {
-  if (!active || group === '' || !Number.isFinite(gx) || !Number.isFinite(gy) ||
-    gx <= UNSET_COORD + 100 || gy <= UNSET_COORD + 100) {
-    AppStorage.setOrCreate(LIGHT_ACTIVE_KEY, false);
-    AppStorage.setOrCreate(LIGHT_GROUP_KEY, '');
-    return;
-  }
-  AppStorage.setOrCreate(LIGHT_GROUP_KEY, group);
-  AppStorage.setOrCreate(LIGHT_X_KEY, gx);
-  AppStorage.setOrCreate(LIGHT_Y_KEY, gy);
-  AppStorage.setOrCreate(LIGHT_ACTIVE_KEY, true);
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-function spillStrength(
-  active: boolean, activeGroup: string, myGroup: string,
-  lx: number, ly: number, gx: number, gy: number, w: number, h: number
-): number {
-  if (!active || myGroup === '' || activeGroup !== myGroup || w <= 0 || h <= 0) return 0;
-  if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(gx) || !Number.isFinite(gy)) return 0;
-  if (gx <= UNSET_COORD + 100 || gy <= UNSET_COORD + 100) return 0;
-  const nx: number = clamp(lx, gx, gx + w);
-  const ny: number = clamp(ly, gy, gy + h);
-  const dist: number = Math.hypot(lx - nx, ly - ny);
-  if (!(dist < LIGHT_REACH_VP)) return 0;
-  return Math.pow(1 - dist / LIGHT_REACH_VP, 2.2);
+function hdsFloatingStyle(materialLevel: MaterialLevelOption): HdsTabsFloatingStyle {
+  const cached: HdsTabsFloatingStyle | undefined = floatingStyleCache.get(materialLevel);
+  if (cached !== undefined) return cached;
+  const level: hdsMaterial.MaterialLevel = materialLevel === 'gentle' ? hdsMaterial.MaterialLevel.GENTLE :
+    materialLevel === 'exquisite' ? hdsMaterial.MaterialLevel.EXQUISITE : hdsMaterial.MaterialLevel.ADAPTIVE;
+  const created: HdsTabsFloatingStyle = {
+    barSideMargin: BAR_INSET,
+    barBottomMargin: BAR_INSET,
+    gradientMask: { maskColor: Color.Transparent },
+    systemMaterialEffect: { materialType: hdsMaterial.MaterialType.IMMERSIVE, materialLevel: level }
+  };
+  floatingStyleCache.set(materialLevel, created);
+  return created;
 }
 
 function mapGlassBlurStyle(level: MaterialLevelOption): BlurStyle {
@@ -123,25 +97,6 @@ export function immersiveMenuMaterial(
   return immersiveMaterial(mapImmersiveStyle(level, uiMaterial.ImmersiveStyle.THICK), undefined, level);
 }
 
-export function interactiveImmersiveMaterial(
-  style: uiMaterial.ImmersiveStyle = uiMaterial.ImmersiveStyle.THIN,
-  lightColor?: ResourceColor,
-  enabled: boolean = true,
-  materialColor?: ResourceColor,
-  level: MaterialLevelOption = currentLevel()
-): SystemUiMaterial | undefined {
-  if (!canUseMaterial(enabled, level)) return undefined;
-  const key: string = `inter:${style}:${colorKey(lightColor)}:${colorKey(materialColor)}`;
-  const options: uiMaterial.ImmersiveOptions = {
-    style: style,
-    interactive: true,
-    lightEffect: lightColor !== undefined ? { color: lightColor } : {},
-    applyShadow: true
-  };
-  if (materialColor !== undefined) options.materialColor = materialColor;
-  return cachedImmersiveMaterial(key, options);
-}
-
 @Component
 export struct ImmersivePressSurface {
   @Prop bgColor: ResourceColor = Color.Transparent;
@@ -161,10 +116,26 @@ export struct ImmersivePressSurface {
   }
 
   @BuilderParam content: () => void = this.emptyContent;
+  private touchFeedback: TouchFeedback | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  private ensureTouchFeedback(): TouchFeedback {
+    if (this.touchFeedback === undefined) {
+      this.touchFeedback = new TouchFeedback(this.getUIContext());
+    }
+    return this.touchFeedback;
+  }
 
   build() {
     Button({ type: ButtonType.Normal }) {
-      this.content()
+      Stack({ alignContent: Alignment.Center }) {
+        this.content()
+      }
+      .width(this.fillWidth ? '100%' : undefined)
+      .height(this.fixedHeight !== undefined ? '100%' : undefined)
     }
     .width(this.fixedWidth !== undefined ? this.fixedWidth : (this.fillWidth ? '100%' : undefined))
     .height(this.fixedHeight)
@@ -172,6 +143,7 @@ export struct ImmersivePressSurface {
     .borderRadius(this.radius)
     .padding(0)
     .backgroundColor(this.bgColor)
+    .attributeModifier(this.ensureTouchFeedback())
     .enabled(this.isEnabled)
     .accessibilitySelected(this.selected)
     .accessibilityText(this.a11yLabel)
@@ -181,147 +153,86 @@ export struct ImmersivePressSurface {
 
 export const DARK_GLASS_TINT: string = '#6E10141C';
 
-// Standalone glass controls use native HarmonyOS blur glass + elastic deformation + cross-glass inner white light reflection.
 @Component
 export struct TouchLightButton {
   @Prop fixedWidth: number | undefined = undefined;
   @Prop fixedHeight: number = 52;
   @Prop horizontalPadding: number = 0;
   @Prop darkGlass: boolean = false;
-  @Prop lightGroup: string = '';
   @Prop isEnabled: boolean = true;
   @Prop a11yLabel: string = '';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
-  @StorageProp(LIGHT_ACTIVE_KEY) private globalLightActive: boolean = false;
-  @StorageProp(LIGHT_GROUP_KEY) private globalLightGroup: string = '';
-  @StorageProp(LIGHT_X_KEY) private globalLightX: number = 0;
-  @StorageProp(LIGHT_Y_KEY) private globalLightY: number = 0;
-  @State private pressed: boolean = false;
-  @State private localX: number = 0;
-  @State private localY: number = 0;
-  @State private globalX: number = UNSET_COORD;
-  @State private globalY: number = UNSET_COORD;
-  private buttonWidth: number = 0;
+  @State private measuredWidth: number = 0;
   onTap: () => void = () => {};
 
   @Builder private emptyContent() {}
   @BuilderParam content: () => void = this.emptyContent;
 
-  private lightEnabled(): boolean {
-    return this.materialEnabled && this.materialLevel !== 'smooth';
+  private floatingStyle(): HdsTabsFloatingStyle {
+    return hdsFloatingStyle(this.materialLevel);
   }
 
-  private trackTouch(event: TouchEvent): void {
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      if (this.pressed) {
-        if (this.lightGroup !== '') publishGlassLight(false, '', 0, 0);
-        this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => { this.pressed = false; });
-      }
-      return;
+  @Builder private tabLabel() {
+    Stack({ alignContent: Alignment.Center }) {
+      this.content()
     }
-    if (event.type === TouchType.Down) this.pressed = this.isEnabled && this.lightEnabled();
-    if (!this.pressed || (event.type !== TouchType.Down && event.type !== TouchType.Move)) return;
-    const touch: TouchObject = event.touches[0];
-    const tx: number = clamp(touch.x, 0, Math.max(this.fixedHeight, this.buttonWidth));
-    const ty: number = clamp(touch.y, 0, this.fixedHeight);
-    this.localX = tx;
-    this.localY = ty;
-    if (this.lightGroup !== '') {
-      const wx: number = Number.isFinite(touch.windowX) ? touch.windowX : this.globalX + tx;
-      const wy: number = Number.isFinite(touch.windowY) ? touch.windowY : this.globalY + ty;
-      publishGlassLight(true, this.lightGroup, wx, wy);
+    .width('100%')
+    .height('100%')
+    .padding(0)
+    .accessibilityText(this.a11yLabel)
+  }
+
+  @Builder private nativeBar(widthVp: number) {
+    HdsTabs({ index: 0 }) {
+      TabContent().tabBar(this.tabLabel())
     }
-  }
-
-  private axis(value: number, length: number): number {
-    return this.pressed && length > 0 ? 2 * value / length - 1 : 0;
-  }
-
-  private litFactor(): number {
-    if (!this.lightEnabled()) return 0;
-    if (this.pressed) return 1;
-    return spillStrength(this.globalLightActive, this.globalLightGroup, this.lightGroup,
-      this.globalLightX, this.globalLightY, this.globalX, this.globalY, this.buttonWidth, this.fixedHeight);
-  }
-
-  private glowCenterX(): number {
-    return this.pressed ? this.localX : this.globalLightX - this.globalX;
-  }
-
-  private glowCenterY(): number {
-    return this.pressed ? this.localY : this.globalLightY - this.globalY;
-  }
-
-  private glowRadius(): number {
-    return this.pressed ? Math.max(this.fixedHeight * 0.94, this.buttonWidth * 0.68) : 112;
-  }
-
-  private whiteAlpha(alpha: number): string {
-    const a: number = Math.max(0, Math.min(255, Math.round(alpha * 255)));
-    return '#' + a.toString(16).padStart(2, '0').toUpperCase() + 'FFFFFF';
-  }
-
-  private borderRimColor(): ResourceColor {
-    return this.darkGlass ? '#38FFFFFF' : $r('app.color.xp_glass_edge');
-  }
-
-  private blurOptions(): BackgroundBlurStyleOptions | undefined {
-    return this.darkGlass ? { colorMode: ThemeColorMode.DARK } : undefined;
+    .vertical(false).barOverlap(true).barPosition(BarPosition.End)
+    .barWidth(widthVp).barHeight(this.fixedHeight)
+    .barFloatingStyle(this.floatingStyle())
+    .scrollable(false)
+    .width(widthVp + 2 * BAR_INSET).height(this.fixedHeight + 2 * BAR_INSET)
+    .position({ x: -BAR_INSET, y: -BAR_INSET })
+    .responseRegion({ x: BAR_INSET, y: BAR_INSET, width: widthVp, height: this.fixedHeight })
+    .clip(false)
+    .enabled(this.isEnabled)
+    .accessibilityText(this.a11yLabel)
+    .onTabBarClick((): void => { if (this.isEnabled) this.onTap(); })
   }
 
   build() {
-    Button({ type: ButtonType.Capsule }) {
-      Row() {
-        this.content()
-      }
-      .width(this.fixedWidth !== undefined ? '100%' : undefined)
-      .height('100%')
-      .padding({ left: this.horizontalPadding, right: this.horizontalPadding })
-      .justifyContent(FlexAlign.Center)
-      .alignItems(VerticalAlign.Center)
-      .radialGradient({
-        center: [this.glowCenterX(), this.glowCenterY()],
-        radius: this.glowRadius(),
-        colors: [
-          [this.litFactor() > 0.01 ? this.whiteAlpha((this.pressed ? 0.88 : 0.62) * this.litFactor()) : Color.Transparent, 0],
-          [this.litFactor() > 0.01 ? this.whiteAlpha((this.pressed ? 0.42 : 0.24) * this.litFactor()) : Color.Transparent, 0.32],
-          [this.litFactor() > 0.01 ? this.whiteAlpha((this.pressed ? 0.10 : 0.05) * this.litFactor()) : Color.Transparent, 0.66],
-          [Color.Transparent, 1]
-        ]
-      })
-    }
-    .width(this.fixedWidth).height(this.fixedHeight)
-    .padding(0)
-    .backgroundColor(this.lightEnabled()
-      ? (this.darkGlass ? DARK_GLASS_TINT : Color.Transparent)
-      : (this.darkGlass ? '#141A24' : Tokens.surface))
-    .backgroundBlurStyle(this.lightEnabled() ? mapGlassBlurStyle(this.materialLevel) : BlurStyle.NONE, this.blurOptions())
-    .border(this.lightEnabled() ? { width: 0.8, color: this.borderRimColor() } : undefined)
-    .borderRadius(this.fixedHeight / 2)
-    .clip(true)
-    .stateEffect(!this.lightEnabled())
-    .translate({ x: 1.5 * this.axis(this.localX, this.buttonWidth), y: 1.5 * this.axis(this.localY, this.fixedHeight) })
-    .scale({
-      x: this.pressed ? 0.94 + 0.05 * Math.abs(this.axis(this.localX, this.buttonWidth)) : 1,
-      y: this.pressed ? 0.94 + 0.05 * Math.abs(this.axis(this.localY, this.fixedHeight)) : 1
-    })
-    .enabled(this.isEnabled)
-    .accessibilityText(this.a11yLabel)
-    .onAreaChange((_old: Area, area: Area): void => {
-      if (!this.pressed) {
-        const w: number = parseVp(area.width);
-        if (Number.isFinite(w) && w > 0) this.buttonWidth = w;
-        const gx: number = parseVp(area.globalPosition.x);
-        const gy: number = parseVp(area.globalPosition.y);
-        if (Number.isFinite(gx) && Number.isFinite(gy)) {
-          this.globalX = gx;
-          this.globalY = gy;
+    if (canUseMaterial(this.materialEnabled, this.materialLevel)) {
+      // Only the bar owns layout and input. The inset lets the native press animation extend beyond it.
+      Stack({ alignContent: Alignment.TopStart }) {
+        if (this.fixedWidth === undefined) {
+          Row() {
+            this.content()
+          }
+          .padding({ left: this.horizontalPadding, right: this.horizontalPadding })
+          .constraintSize({ minWidth: this.fixedHeight })
+          .visibility(Visibility.Hidden)
+          .accessibilityLevel('no-hide-descendants')
+          .onAreaChange((_old: Area, area: Area): void => { this.measuredWidth = Number(area.width); })
+        }
+        if (this.fixedWidth !== undefined || this.measuredWidth > 0) {
+          WithTheme({ colorMode: this.darkGlass ? ThemeColorMode.DARK : ThemeColorMode.SYSTEM }) {
+            this.nativeBar(this.fixedWidth ?? this.measuredWidth)
+          }
         }
       }
-    })
-    .onTouch((event: TouchEvent): void => this.trackTouch(event))
-    .onClick((): void => this.onTap())
+      .width(this.fixedWidth).height(this.fixedHeight)
+      .clip(false)
+    } else {
+      Button({ type: ButtonType.Capsule }) {
+        this.content()
+      }
+      .width(this.fixedWidth).height(this.fixedHeight)
+      .padding(this.horizontalPadding > 0 ? { left: this.horizontalPadding, right: this.horizontalPadding } : 0)
+      .backgroundColor(this.darkGlass ? '#141A24' : Tokens.surface)
+      .enabled(this.isEnabled)
+      .accessibilityText(this.a11yLabel)
+      .onClick((): void => this.onTap())
+    }
   }
 }
 
@@ -346,37 +257,70 @@ export struct DialogCloseButton {
 
 @Component
 export struct GlassSurface {
-  radius: number = Tokens.radiusL;
+  @Prop radius: number = Tokens.radiusL;
   fillHeight: boolean = false;
-  fitWidth: boolean = false; // wrap the content instead of filling the parent
+  @Prop fitWidth: boolean = false; // wrap the content instead of filling the parent
   translucent: boolean = false; // header capsules: real blur, light tint, hairline edge
   darkGlass: boolean = false; // always-dark player floating menus: high-contrast frosted dark glass
   inPopup: boolean = false; // inside bindPopup: the popup window itself owns cross-window blur & fill
   opaquePanel: boolean = false; // modal panels (settings / server sheet): solid surface, no background bleed
   dialogPanel: boolean = false;
   interactive: boolean = false;
-  lightGroup: string = '';
   style: uiMaterial.ImmersiveStyle = uiMaterial.ImmersiveStyle.THICK;
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
-  @StorageProp(LIGHT_ACTIVE_KEY) private globalLightActive: boolean = false;
-  @StorageProp(LIGHT_GROUP_KEY) private globalLightGroup: string = '';
-  @StorageProp(LIGHT_X_KEY) private globalLightX: number = 0;
-  @StorageProp(LIGHT_Y_KEY) private globalLightY: number = 0;
-  @State private globalX: number = UNSET_COORD;
-  @State private globalY: number = UNSET_COORD;
-  private boxW: number = 0;
-  private boxH: number = 0;
+  @State private capsuleWidth: number = 0;
+  @State private capsuleHeight: number = 0;
+  private touchFeedback: TouchFeedback | undefined = undefined;
 
-  private glassSpill(): number {
-    if (!this.materialEnabled || this.materialLevel === 'smooth' || this.opaquePanel || this.inPopup || this.dialogPanel) return 0;
-    return spillStrength(this.globalLightActive, this.globalLightGroup, this.lightGroup,
-      this.globalLightX, this.globalLightY, this.globalX, this.globalY, this.boxW, this.boxH);
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext(), this.interactive);
   }
 
-  private spillWhite(alpha: number): string {
-    const a: number = Math.max(0, Math.min(255, Math.round(alpha * 255)));
-    return '#' + a.toString(16).padStart(2, '0').toUpperCase() + 'FFFFFF';
+  private ensureTouchFeedback(): TouchFeedback {
+    if (this.touchFeedback === undefined) {
+      this.touchFeedback = new TouchFeedback(this.getUIContext(), this.interactive);
+    }
+    return this.touchFeedback;
+  }
+
+  private updateCapsuleSize(area: Area): void {
+    const w: number = Math.ceil(Number(area.width));
+    const h: number = Math.ceil(Number(area.height));
+    if (!(w > 0 && h > 0)) return;
+    if (Math.abs(w - this.capsuleWidth) <= 1 && Math.abs(h - this.capsuleHeight) <= 1) return;
+    if (this.capsuleWidth > 0 && this.capsuleHeight > 0) {
+      this.getUIContext().animateTo({ duration: Motion.fadeFast, curve: Curve.EaseOut }, (): void => {
+        this.capsuleWidth = w;
+        this.capsuleHeight = h;
+      });
+    } else {
+      this.capsuleWidth = w;
+      this.capsuleHeight = h;
+    }
+  }
+
+  @Builder private capsuleLabel(widthVp: number) {
+    Column() {
+      this.content()
+    }
+    .width(widthVp)
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder private nativeCapsule(widthVp: number, heightVp: number) {
+    HdsTabs({ index: 0 }) {
+      TabContent().tabBar(this.capsuleLabel(widthVp))
+    }
+    .vertical(false).barOverlap(true).barPosition(BarPosition.End)
+    .barWidth(widthVp).barHeight(heightVp)
+    .barFloatingStyle(hdsFloatingStyle(this.materialLevel))
+    .scrollable(false)
+    .width(widthVp + 2 * BAR_INSET).height(heightVp + 2 * BAR_INSET)
+    .responseRegion({ x: BAR_INSET, y: BAR_INSET, width: widthVp, height: heightVp })
+    .clip(false)
   }
 
   private activeMaterial(): SystemUiMaterial | undefined {
@@ -392,9 +336,6 @@ export struct GlassSurface {
       ? uiMaterial.ImmersiveStyle.REGULAR
       : this.style;
     const style: uiMaterial.ImmersiveStyle = mapImmersiveStyle(this.materialLevel, baseStyle);
-    if (this.interactive) {
-      return interactiveImmersiveMaterial(style, undefined, true, undefined, this.materialLevel);
-    }
     return immersiveMaterial(style, undefined, this.materialLevel, true);
   }
 
@@ -424,22 +365,43 @@ export struct GlassSurface {
       .backdropBlur(this.dialogFrosted() ? 36 : 0)
       .border({ width: 1, color: $r('app.color.xp_glass_edge') })
       .borderRadius(this.radius)
+    } else if (this.activeMaterial() !== undefined && this.translucent && this.interactive) {
+      Stack({ alignContent: Alignment.TopStart }) {
+        if (this.fitWidth) {
+          Column() {
+            this.content()
+          }
+          .height(this.fillHeight ? '100%' : undefined)
+          .visibility(Visibility.Hidden)
+          .accessibilityLevel('no-hide-descendants')
+          .onAreaChange((_old: Area, area: Area): void => { this.updateCapsuleSize(area); })
+        }
+        if (this.capsuleWidth > 0 && this.capsuleHeight > 0) {
+          ForEach([`${this.capsuleWidth}x${this.capsuleHeight}:${this.materialLevel}:${this.darkGlass ? 1 : 0}`],
+            (_key: string): void => {
+              Column() {
+                WithTheme({ colorMode: this.darkGlass ? ThemeColorMode.DARK : ThemeColorMode.SYSTEM }) {
+                  this.nativeCapsule(this.capsuleWidth, this.capsuleHeight)
+                }
+              }
+              .width(this.capsuleWidth + 2 * BAR_INSET)
+              .height(this.capsuleHeight + 2 * BAR_INSET)
+              .position({ x: -BAR_INSET, y: -BAR_INSET })
+              .clip(false)
+              .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
+            }, (key: string): string => key)
+        }
+      }
+      .width(this.fitWidth ? undefined : '100%')
+      .height(this.fillHeight ? '100%' : (this.capsuleHeight > 0 ? this.capsuleHeight : undefined))
+      .constraintSize(this.fitWidth ? { maxWidth: '100%' } : (this.fillHeight ? undefined : { minHeight: this.radius * 2 }))
+      .clip(false)
+      .onAreaChange((_old: Area, area: Area): void => {
+        if (!this.fitWidth) this.updateCapsuleSize(area);
+      })
     } else if (this.activeMaterial() !== undefined) {
       Column() {
-        Column() {
-          this.content()
-        }
-        .width(this.fitWidth ? undefined : '100%')
-        .height(this.fillHeight ? '100%' : undefined)
-        .radialGradient({
-          center: [this.globalLightX - this.globalX, this.globalLightY - this.globalY],
-          radius: 118,
-          colors: [
-            [this.glassSpill() > 0.01 ? this.spillWhite(0.56 * this.glassSpill()) : Color.Transparent, 0],
-            [this.glassSpill() > 0.01 ? this.spillWhite(0.20 * this.glassSpill()) : Color.Transparent, 0.36],
-            [Color.Transparent, 1]
-          ]
-        })
+        this.content()
       }
       .width(this.fitWidth ? undefined : '100%')
       .height(this.fillHeight ? '100%' : undefined)
@@ -451,18 +413,7 @@ export struct GlassSurface {
       .borderRadius(this.radius)
       .clip(true)
       .systemMaterial(this.activeMaterial())
-      .onAreaChange((_old: Area, area: Area): void => {
-        const gx: number = parseVp(area.globalPosition.x);
-        const gy: number = parseVp(area.globalPosition.y);
-        if (Number.isFinite(gx) && Number.isFinite(gy)) {
-          this.globalX = gx;
-          this.globalY = gy;
-        }
-        const w: number = parseVp(area.width);
-        const h: number = parseVp(area.height);
-        if (Number.isFinite(w) && w > 0) this.boxW = w;
-        if (Number.isFinite(h) && h > 0) this.boxH = h;
-      })
+      .attributeModifier(this.ensureTouchFeedback())
     } else {
       Column() {
         this.content()

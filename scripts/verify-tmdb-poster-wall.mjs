@@ -95,7 +95,8 @@ const sourceMotion = wall.match(sharedImage);
 assert.ok(sourceMotion, 'the moving image must retain its own clip outside the grid');
 assert.equal(rd('pages/PosterDetailPage.ets').match(sharedImage)?.[1], sourceMotion[1], 'match the rounded image and motion on return');
 assert.match(folder, /endpointsChanged\(\): void \{[\s\S]*?this\.posterRows\.clearPosters\(\);[\s\S]*?this\.posterRows\.retryVisible\(/);
-assert.match(view, /clearPosters\(\)[\s\S]*?this\.posters\.clear\(\)/);
+assert.match(view, /clearPosters\(\): void \{\s*this\.resetArtwork\(\);\s*this\.reapplyGroups\(\)/);
+assert.match(view, /private resetArtwork\(\)[\s\S]*?this\.posters\.clear\(\);\s*this\.titles\.clear\(\)/);
 assert.match(home, /FolderContent\(\{[\s\S]*?tmdbApiBaseUrl:/);
 assert.match(home, /FolderContent\(\{[\s\S]*?tmdbImageBaseUrl:/);
 

@@ -1,8 +1,8 @@
 import { bundleManager } from '@kit.AbilityKit';
-import { promptAction } from '@kit.ArkUI';
+import { LengthMetrics, promptAction } from '@kit.ArkUI';
 import pasteboard from '@ohos.pasteboard';
 import { Tokens } from '../../../theme/Tokens';
-import { ListRow, settingsGroupHeader } from '../rows/NativeSettingsRows';
+import { ControlledSwitchRow, ListRow, settingsGroupHeader } from '../rows/NativeSettingsRows';
 
 @Component
 export struct StorageSettingsPage {
@@ -10,9 +10,16 @@ export struct StorageSettingsPage {
   @Prop btCacheText: string = '';
   @Prop correlationId: string = '';
   @Prop subsection: string = '';
+  @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
-  @State private versionName: string = '1.0.1';
+  @Prop autoCheckUpdate: boolean = true;
+  @Prop updateChecking: boolean = false;
+  @Prop updateStatusText: string = '';
+  @State private versionName: string = '1.1.0';
   onSection: (section: string) => void = () => {};
+  onCheckUpdate: () => void = () => {};
+  onAutoCheckUpdateChange: (enabled: boolean) => void = () => {};
+  onOpenHomepage: () => void = () => {};
   confirmClearHistory: () => void = () => {};
   confirmClearPosters: () => void = () => {};
   confirmClearBtCache: () => void = () => {};
@@ -31,7 +38,7 @@ export struct StorageSettingsPage {
         await bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       if (info.versionName !== '') this.versionName = info.versionName;
     } catch (_) {
-      this.versionName = '1.0.1';
+      this.versionName = '1.1.0';
     }
   }
 
@@ -78,11 +85,29 @@ export struct StorageSettingsPage {
         settingsGroupHeader('关于')
         ListItemGroup() {
           ListItem() { ListRow({ title: '版本', trailing: this.versionName, interactive: false }) }
+          ListItem() {
+            ListRow({
+              title: '检查更新',
+              trailing: this.updateChecking ? '检查中…' : this.updateStatusText,
+              action: true,
+              isEnabled: !this.updateChecking,
+              onTap: (): void => this.onCheckUpdate()
+            })
+          }
+          ListItem() {
+            ControlledSwitchRow({
+              title: '自动检查更新',
+              detail: '启动时自动检查 GitHub 新版本',
+              on: this.autoCheckUpdate,
+              onToggle: (value: boolean): void => this.onAutoCheckUpdateChange(value)
+            })
+          }
+          ListItem() { ListRow({ title: '开源主页', trailing: 'GitHub', chevron: true, onTap: (): void => this.onOpenHomepage() }) }
           ListItem() { ListRow({ title: '许可证', trailing: 'GPL-3.0', interactive: false }) }
           ListItem() { ListRow({ title: '开源组件', chevron: true, onTap: (): void => this.onSection('licenses') }) }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
-    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 }

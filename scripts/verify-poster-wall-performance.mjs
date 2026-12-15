@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { aggregatePosterWall } from '../entry/src/main/ets/media/PosterAggregateModel.ts';
 import { buildFolderView } from '../entry/src/main/ets/media/FolderBrowseModel.ts';
 import { RequestQueue } from '../entry/src/main/ets/media/PosterRequestQueue.ts';
@@ -21,7 +22,49 @@ const home = (file) => readFileSync(new URL('../entry/src/main/ets/components/ho
 const folder = home('FolderContent.ets');
 assert.doesNotMatch(folder, /private posterGrid\(/);
 const view = home('PosterWallView.ets');
-assert.match(view, /Grid\(this\.scroller\)[\s\S]*LazyForEach\([\s\S]*\.cachedCount\(2\)/);
+// Run the production data source with a controlled frame and count progress reads.
+{
+  const source = view.slice(view.indexOf('class PosterWallRow'), view.indexOf('@Component')).replace('export class', 'class');
+  let frame;
+  const rows = Function('POSTER_LAYOUT_CACHE_VERSION', 'PosterAggregator', 'recordPosterMetric', 'setTimeout', 'clearTimeout',
+    stripTypeScriptTypes(source) + '\nreturn new PosterWallDataSource()')(
+    1, class { cancel() {} }, () => {}, callback => { frame = callback; return 1; }, () => { frame = undefined; });
+  const groups = Array.from({ length: 300 }, (_, i) => ({
+    kind: 'tv', id: String(i), matchKey: i < 2 ? 'shared' : String(i),
+    seasons: [{ episodes: Array.from({ length: 10 }, (_, e) => ({ video: { relativePath: i + '/' + e } })) }]
+  }));
+  let reads = 0;
+  rows.setTiles({ get(path) { reads++; return path === '0/0' ? { completed: true } : undefined; } });
+  rows.hydrateFromSnapshot('sample|', { groups, posters: {}, titles: {} });
+  frame?.();
+  assert.equal(rows.getData(0).watchBadge, '已看 1/10');
+  reads = 0;
+  rows.setArtwork('shared', 'poster.jpg', 'Title');
+  frame?.();
+  assert.equal(reads, 0, 'artwork must not rescan episode progress');
+  assert.equal(rows.getData(0).posterFile, 'poster.jpg');
+  assert.equal(rows.getData(1).title, 'Title');
+  assert.equal(rows.getData(2).posterFile, undefined);
+  rows.setTiles(new Map());
+  frame();
+  assert.equal(rows.getData(0).watchBadge, undefined);
+  const pending = rows.exportSnapshot('server', 'sample', '');
+  rows.setArtwork('2', 'second.jpg', 'Second');
+  assert.equal(pending.titles['2'], undefined, 'unpersisted search changes do not mutate a pending snapshot');
+  assert.equal(rows.exportSnapshot('server', 'sample', ''), pending, 'reuse records for artwork updates');
+  assert.equal(pending.titles['2'], 'Second');
+  rows.setArtwork('2', undefined, 'Second');
+  const last = rows.exportSnapshot('server', 'sample', '');
+  assert.equal(last.posters['2'], undefined, 'removed artwork does not survive a rematch');
+  assert.equal(rows.exportSnapshot('server', 'sample', '/next'), undefined);
+  rows.hydrateFromSnapshot('sample|/next', { groups, posters: {}, titles: {} });
+  rows.setArtwork('shared', 'next.jpg', 'Next');
+  rows.exportSnapshot('server', 'sample', '/next');
+  assert.equal(last.posters.shared, 'poster.jpg', 'switching directories preserves the previous pending save');
+  rows.clearPosters();
+  assert.equal(rows.getData(1).title, undefined);
+}
+assert.match(view, /Grid\(this\.scroller\)[\s\S]*LazyForEach\([\s\S]*\.cachedCount\(2(?:,\s*true)?\)/);
 assert.match(view, /\(row: PosterWallRow\): string => row\.id/);
 assert.doesNotMatch(view.slice(view.indexOf('@Component')), /aggregatePosterWall\(|\.fileOf\(|accessSync/);
 assert.match(home('PosterWall.ets'), /Image\([^\n]*\.sourceSize\(/);

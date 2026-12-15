@@ -248,7 +248,7 @@ export function decodeLabel(hw: boolean | 'unknown'): string {
   if (hw === 'unknown') return '未知';
   return hw ? '硬解' : '软解';
 }
-export type PlayerMenuSubPage = 'none' | 'subtitle-external' | 'subtitle-style' | 'subtitle-secondary' | 'more-info' | 'more-enhance' | 'more-chapters' | 'more-intro-outro' | 'more-sound' | 'more-picture' | 'more-tools';
+export type PlayerMenuSubPage = 'none' | 'subtitle-external' | 'subtitle-style' | 'subtitle-secondary' | 'more-info' | 'more-enhance' | 'more-chapters' | 'more-intro-outro' | 'more-sound' | 'more-picture' | 'more-tools' | 'more-quality';
 
 export interface PlayerChapter {
   readonly index: number;

@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../components/TouchFeedback';
 import router from '@ohos.router';
 import { Motion } from '../theme/Motion';
 import { common } from '@kit.AbilityKit';
@@ -32,6 +33,9 @@ import { isPlayerAbilityBackground, PlayerAvSessionAdapter } from '../player/Pla
 import { PipControlHandlers, PlayerPipController } from '../player/PlayerPipController';
 import { createLocalPlayerController } from '../player/PlayerRuntime';
 import { WebDavPlaybackLeaseRegistry } from '../media/WebDavPlaybackLease';
+import { MediaServerPlaybackLeaseRegistry, MediaServerSyncContext } from '../media/MediaServerPlaybackLease';
+import { MediaServerProgressSync } from '../media/MediaServerProgressSync';
+import { MediaServerQuality, getMediaServerQualityPreset } from '../media/MediaServerCore';
 import {
   pickPreferredAudioTrack,
   pickPreferredSubtitleTrack,
@@ -164,6 +168,7 @@ struct PlayerPage {
   private enhancementsGeneration: number = -1;
   @State private decodeText: string = '';
   @State private decodeMode: DecodeMode = 'auto';
+  @State private mediaServerQuality: MediaServerQuality | undefined = undefined;
   @State private anime4kPreset: Anime4kPreset = 'off';
   @State private interpolationMode: InterpolationMode = 'off';
   @State private showStatsOverlay: boolean = false;
@@ -270,6 +275,9 @@ struct PlayerPage {
   private noticeAction: (() => void) | undefined = undefined;
   private networkProgressStore: NetworkProgressStore | undefined = undefined;
   private lastNetworkProgressAt: number = 0;
+  private readonly mediaServerSync: MediaServerProgressSync = new MediaServerProgressSync();
+  private lastMediaServerPhase: string = '';
+  private lastMediaServerGeneration: number = -1;
   private currentVideoHistory: PlaybackHistoryRecord | undefined = undefined;
   private currentVideoPrefs: VideoPlaybackPreferences | undefined = undefined;
   private appliedPrefsGeneration: number = -1;
@@ -315,11 +323,15 @@ struct PlayerPage {
     }
     this.routeError = '';
     this.routeMedia = route.media;
+    this.mediaServerQuality = MediaServerPlaybackLeaseRegistry.isLeaseUri(route.media.uri)
+      ? MediaServerPlaybackLeaseRegistry.qualityOf(route.media.uri)
+      : undefined;
     this.btStream = btPlayerPlayback(route.media.uri) !== undefined;
     const netId = WebDavPlaybackLeaseRegistry.progressIdentity(route.media.uri);
+    const msServerId: string | undefined = MediaServerPlaybackLeaseRegistry.serverIdOf(route.media.uri);
     this.routeFolderKey = route.folderKey ?? (netId !== undefined
       ? `net:${netId.serverId}:${netId.path.substring(0, Math.max(0, netId.path.lastIndexOf('/')))}`
-      : parentFolderKey(route.media.uri));
+      : (msServerId !== undefined ? `ms:${msServerId}` : parentFolderKey(route.media.uri)));
     this.routeEngineId = route.engineId;
     this.avSurfaceMounted = route.engineId === 'avplayer';
     this.routeResumePositionMs = route.resumePositionMs;
@@ -329,6 +341,7 @@ struct PlayerPage {
     this.historyOpenPending = route.historyEntry || this.routeHasResume;
     this.historyRouteError = false;
     this.rememberPlaybackPosition = route.rememberPlaybackPosition;
+    this.mediaServerSync.setEnabled(this.rememberPlaybackPosition);
     const hostContext = this.getUIContext().getHostContext();
     if (hostContext !== undefined) {
       const ctx: common.UIAbilityContext = hostContext as common.UIAbilityContext;
@@ -341,6 +354,7 @@ struct PlayerPage {
         onPlayPrevious: () => { void this.movePlaylist(-1, true); },
         onSeek: (positionMs: number) => {
           if (!this.canUseSystemPlayback() || !Number.isFinite(positionMs) || positionMs < 0) return;
+          this.notifyMediaServerSeek(positionMs);
           void this.presenter.commitSeek(positionMs).catch((): void => {});
         }
       });
@@ -348,7 +362,10 @@ struct PlayerPage {
       this.preferencesLoaded = new PreferencesStore(ctx).load().then((loaded: PreferencesLoadResult): void => {
         if (!this.pageActive) return;
         this.prefs = loaded.settings;
-        WebDavPlaybackLeaseRegistry.setDefaultBufferMb(loaded.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB);
+        const bufferMb: number = loaded.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB;
+        WebDavPlaybackLeaseRegistry.setDefaultBufferMb(bufferMb);
+        MediaServerPlaybackLeaseRegistry.setDefaultBufferMb(bufferMb);
+        this.mediaServerSync.setEnabled(this.rememberPlaybackPosition && loaded.settings.rememberPlaybackPosition !== false);
         this.introOutro = this.routeFolderKey === undefined ? undefined : introOutroOf(loaded.settings.introOutros, this.routeFolderKey);
         this.gesturesEnabled = loaded.settings.gesturesEnabled ?? true;
         this.decodeMode = loaded.settings.decodeMode ?? 'auto';
@@ -380,7 +397,11 @@ struct PlayerPage {
       if (this.pageActive) this.presenter.setControlsVisible(false);
     });
     this.unsubscribePresenter = this.presenter.subscribe((snapshot: PlayerControlsSnapshot): void => {
+      const previous: PlayerControlsSnapshot = this.presentation;
       this.presentation = snapshot;
+      if (this.showStatsOverlay && (previous.phase !== snapshot.phase || previous.engineId !== snapshot.engineId)) {
+        this.syncStatsPolling();
+      }
       this.syncSystemBars(snapshot.controlsVisible && !snapshot.locked);
       if (this.pageActive && shouldRevealControlsForError(snapshot.phase, snapshot.controlsVisible)) {
         this.presenter.setControlsVisible(true);
@@ -429,7 +450,10 @@ struct PlayerPage {
         this.abLoopA = -1;
         this.abLoopB = -1;
         this.trackCommandPort.clearAbLoop();
-        if (this.routeMedia !== undefined) WebDavPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+        if (this.routeMedia !== undefined) {
+          WebDavPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+          MediaServerPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+        }
       }
       if (state.media !== undefined) {
         this.avSessionAdapter.updateMetadata(state.media.id, state.media.title, state.durationMs);
@@ -456,6 +480,7 @@ struct PlayerPage {
         noteBtPlayerPosition(this.routeMedia.uri, state.positionMs, state.durationMs);
       }
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) void this.persistNetworkProgress(state).catch((): void => {});
+      this.syncMediaServerProgress(state);
       if (state.engineId === 'mpv' && state.generation !== this.chapterGeneration && this.canRestoreVideoPreferences(state)) {
         this.chapterGeneration = state.generation;
         this.chapters = this.trackCommandPort.readChapters();
@@ -471,7 +496,7 @@ struct PlayerPage {
         void this.loadAutoSiblingSubtitles(state);
       }
       if (state.engineId === 'mpv' && state.generation !== this.networkSubtitleGeneration &&
-        WebDavPlaybackLeaseRegistry.isLeaseUri(state.media?.uri ?? '') && this.canRestoreVideoPreferences(state)) {
+        this.isAnyNetworkLeaseUri(state.media?.uri) && this.canRestoreVideoPreferences(state)) {
         this.networkSubtitleGeneration = state.generation;
         void this.loadNetworkSubtitles(state);
       }
@@ -526,6 +551,7 @@ struct PlayerPage {
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
         void this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
       }
+      this.syncMediaServerProgressOnHide(this.controller.getState());
       this.pageActive = false;
     }
     recordDiagnostic({ level: 'debug', category: 'page', eventCode: 'PAGE_HIDE',
@@ -560,7 +586,9 @@ struct PlayerPage {
     if (action === 'seek-back' || action === 'seek-forward') {
       if (!canSeekByGesture(this.presentation.durationMs)) return;
       this.ended = false;
-      void this.presenter.skipBy(action === 'seek-back' ? -stepMs : stepMs);
+      const deltaMs: number = action === 'seek-back' ? -stepMs : stepMs;
+      this.notifyMediaServerSeek(clampSeekPosition(this.presentation.positionMs + deltaMs, this.presentation.durationMs));
+      void this.presenter.skipBy(deltaMs);
       this.showTransientOsd(action === 'seek-back' ? `后退 ${Math.round(stepMs / 1000)} 秒` : `前进 ${Math.round(stepMs / 1000)} 秒`);
       return;
     }
@@ -654,6 +682,7 @@ struct PlayerPage {
     if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
       void this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
     }
+    this.stopMediaServerSync(this.controller.getState());
     // Synchronously detach UI observers and pause playback immediately so no stale state leaks.
     void this.controller.pause().catch((): void => {});
     void this.presenter.restoreSystemControls();
@@ -821,6 +850,59 @@ struct PlayerPage {
     }
   }
 
+  private async switchMediaServerQuality(quality: MediaServerQuality): Promise<void> {
+    if (!this.pageActive || this.teardownCompleted || this.engineSwitchPending || this.leavingPlayback ||
+      this.playlistBusy || this.retryInFlight || this.routeMedia === undefined || this.routeEngineId === undefined) return;
+    if (!MediaServerPlaybackLeaseRegistry.isLeaseUri(this.routeMedia.uri)) return;
+    const current: MediaServerQuality = this.mediaServerQuality ?? MediaServerPlaybackLeaseRegistry.qualityOf(this.routeMedia.uri);
+    if (current === quality && !this.hasPlaybackError()) {
+      this.menuState = CLOSED_MENU;
+      this.refreshAutoHide(true);
+      return;
+    }
+    this.engineSwitchPending = true;
+    this.autoNext = false;
+    this.menuState = CLOSED_MENU;
+    this.routeError = '';
+    this.ended = false;
+    try {
+      if (!(await this.pipController.stop())) {
+        if (this.pageActive) this.showTransientOsd('画中画未关闭');
+        return;
+      }
+      this.pipRequested = false;
+      if (!this.pageActive || !this.pageShown || this.teardownCompleted || this.leavingPlayback) return;
+      this.handleLongPressEnd();
+      const state: PlayerState = this.controller.getState();
+      const resumePos: number | undefined = state.positionMs > 0 ? state.positionMs : this.routeResumePositionMs;
+      const wasPaused: boolean = state.phase === 'paused';
+      const sessionRate: number = this.presentation.playbackRate;
+      this.stopMediaServerSync(state);
+      this.mediaServerSync.reset();
+      this.lastMediaServerPhase = '';
+      this.lastMediaServerGeneration = -1;
+      MediaServerPlaybackLeaseRegistry.setQuality(this.routeMedia.uri, quality);
+      this.mediaServerQuality = quality;
+      await this.controller.open(this.routeMedia, this.routeEngineId, resumePos);
+      if (!this.pageActive || this.teardownCompleted || this.leavingPlayback) return;
+      if (Math.abs(sessionRate - 1) > 0.01) {
+        void this.presenter.setPlaybackRate(sessionRate);
+      }
+      const nextState: PlayerState = this.controller.getState();
+      if (!wasPaused && nextState.phase === 'ready') {
+        await this.controller.play().catch((): void => {});
+      }
+      if (this.pageActive && this.pageShown && this.controller.getState().phase !== 'error') {
+        this.showTopNotice(`已切至${getMediaServerQualityPreset(quality).shortLabel}`);
+      }
+    } catch (_) {
+      // Controller publishes error state.
+    } finally {
+      this.engineSwitchPending = false;
+      this.refreshAutoHide(true);
+    }
+  }
+
   private async leavePlayback(): Promise<void> {
     if (this.leavingPlayback || this.teardownCompleted) return;
     this.leavingPlayback = true;
@@ -832,7 +914,10 @@ struct PlayerPage {
       this.pipRequested = false;
       if (this.teardownCompleted) return;
       void this.persistCurrentPlaybackHistory(true);
-      await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      }
+      this.stopMediaServerSync(this.controller.getState());
       if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
       void router.back();
     } finally {
@@ -845,6 +930,8 @@ struct PlayerPage {
     if (media === undefined) return;
     const leaseId: string | undefined = WebDavPlaybackLeaseRegistry.leaseIdOf(media.uri);
     if (leaseId !== undefined) await WebDavPlaybackLeaseRegistry.close(leaseId);
+    const mediaServerLeaseId: string | undefined = MediaServerPlaybackLeaseRegistry.leaseIdOf(media.uri);
+    if (mediaServerLeaseId !== undefined) await MediaServerPlaybackLeaseRegistry.close(mediaServerLeaseId);
   }
 
   private applyIntroOutro(state: PlayerState): void {
@@ -870,6 +957,7 @@ struct PlayerPage {
       this.completedGeneration === state.generation) return;
     this.completedGeneration = state.generation;
     void this.persistCurrentPlaybackHistory(true, true, state);
+    this.stopMediaServerSync(state, state.durationMs ?? state.positionMs);
     if (this.btStream && state.media !== undefined) void stopBtPlayerPlayback(state.media.uri, 0).catch((): void => {});
     if (this.repeatOne && !this.btStream && this.pageActive && !this.teardownCompleted) {
       this.ended = false;
@@ -896,6 +984,7 @@ struct PlayerPage {
     this.currentVideoHistory = undefined;
     this.currentVideoPrefs = undefined;
     if (!this.rememberPlaybackPosition || WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
+    if (MediaServerPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
     const loaded = await this.historyStore?.load();
     this.currentVideoHistory = loaded?.records?.find((record: PlaybackHistoryRecord): boolean => record.mediaId === media.id);
     this.currentVideoPrefs = this.currentVideoHistory?.preferences;
@@ -907,7 +996,7 @@ struct PlayerPage {
     const store: PlaybackHistoryStore | undefined = this.historyStore;
     const state: PlayerState = stateOverride ?? this.controller.getState();
     if (store === undefined || state.media === undefined || state.engineId === undefined) return Promise.resolve();
-    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return Promise.resolve();
+    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return Promise.resolve();
     const canSavePosition: boolean = completed ||
       (this.completedGeneration !== state.generation && shouldSavePosition(state.positionMs, this.currentVideoHistory !== undefined));
     if (!canSavePosition && !preferencesChanged) return Promise.resolve();
@@ -942,7 +1031,7 @@ struct PlayerPage {
     const state: PlayerState = this.controller.getState();
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (!this.rememberPlaybackPosition || host === undefined || state.media === undefined || state.engineId === undefined) return;
-    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return;
+    if (this.isAnyNetworkLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return;
     if (this.ended || this.completedGeneration === state.generation || !worthRemembering(state.positionMs, false)) return;
     void new MediaInfoProbe((host as common.UIAbilityContext).cacheDir)
       .captureFrameAt(state.media.uri, state.positionMs, continueFrameKey(state.media.id)).catch((): void => {});
@@ -975,6 +1064,7 @@ struct PlayerPage {
     if (chapter === undefined) return;
     this.menuState = CLOSED_MENU;
     this.ended = false;
+    this.notifyMediaServerSeek(chapter.timeMs);
     void this.presenter.commitSeek(chapter.timeMs).then((): void => {
       if (this.pageActive && state.generation === this.controller.getState().generation && !this.playlistBusy) {
         this.showTransientOsd(chapter.title);
@@ -1028,7 +1118,7 @@ struct PlayerPage {
     if (this.trackPresenter.getSnapshot().commandStatus === 'applied' && this.controller.getState().generation === state.generation) this.rememberFolderChoice(patch);
     if (this.trackPresenter.getSnapshot().commandStatus !== 'applied' || this.controller.getState().generation !== state.generation ||
       !this.rememberPlaybackPosition || state.media === undefined || state.media.id !== this.routeMedia?.id ||
-      WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri)) return;
+      this.isAnyNetworkLeaseUri(state.media.uri)) return;
     this.currentVideoPrefs = {
       audioTrackId: patch.audioTrackId ?? this.currentVideoPrefs?.audioTrackId,
       subtitleTrackId: patch.subtitleTrackId !== undefined ? patch.subtitleTrackId : this.currentVideoPrefs?.subtitleTrackId,
@@ -1054,7 +1144,7 @@ struct PlayerPage {
   private async persistAudioDelayPreference(): Promise<void> {
     const state: PlayerState = this.controller.getState();
     if (!this.rememberPlaybackPosition || state.media === undefined || state.media.id !== this.routeMedia?.id ||
-      WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri)) return;
+      this.isAnyNetworkLeaseUri(state.media.uri)) return;
     this.currentVideoPrefs = {
       audioTrackId: this.currentVideoPrefs?.audioTrackId,
       subtitleTrackId: this.currentVideoPrefs?.subtitleTrackId,
@@ -1112,6 +1202,7 @@ struct PlayerPage {
     const normalizedMedia: MediaItem = { id, uri, title, durationMs: duration as number | undefined,
       displayTitle: displayTitle as string | undefined };
     const leaseId: string | undefined = WebDavPlaybackLeaseRegistry.leaseIdOf(uri);
+    const mediaServerLeaseId: string | undefined = MediaServerPlaybackLeaseRegistry.leaseIdOf(uri);
     const rawPlaylist: Object | undefined = route['playlist'];
     const rawPlaylistIndex: Object | undefined = route['playlistIndex'];
     let playlist: Array<MediaItem> | undefined = undefined;
@@ -1134,6 +1225,7 @@ struct PlayerPage {
           eUri.length === 0 || eUri.startsWith('preview://') || typeof eTitle !== 'string' || eTitle.length === 0 ||
           (eDur !== undefined && (typeof eDur !== 'number' || !Number.isFinite(eDur) || eDur < 0))) return undefined;
         if (WebDavPlaybackLeaseRegistry.leaseIdOf(eUri) !== leaseId) return undefined;
+        if (MediaServerPlaybackLeaseRegistry.leaseIdOf(eUri) !== mediaServerLeaseId) return undefined;
         if (eDisplayTitle !== undefined && (typeof eDisplayTitle !== 'string' || eDisplayTitle.trim().length === 0)) return undefined;
         ids.add(eId);
         playlist.push({ id: eId, uri: eUri, title: eTitle, durationMs: eDur as number | undefined,
@@ -1234,7 +1326,16 @@ struct PlayerPage {
       if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
       this.captureContinueFrame();
       await this.persistCurrentPlaybackHistory(true);
-      await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      }
+      this.stopMediaServerSync(this.controller.getState());
+      this.mediaServerSync.reset();
+      this.lastMediaServerPhase = '';
+      this.lastMediaServerGeneration = -1;
+      if (this.routeMedia !== undefined) {
+        MediaServerPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+      }
       if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
       this.routePlaylistIndex = index;
       this.routeMedia = media;
@@ -1249,7 +1350,7 @@ struct PlayerPage {
       await this.loadCurrentVideoHistory(media);
       if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
       const networkTarget: number | undefined = await this.networkResume(media);
-      const localTarget: number | undefined = !WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri) && this.rememberPlaybackPosition &&
+      const localTarget: number | undefined = !this.isAnyNetworkLeaseUri(media.uri) && this.rememberPlaybackPosition &&
         this.currentVideoHistory?.completed !== true
         ? resumePositionOf(this.currentVideoHistory?.positionMs) : undefined;
       const target: number | undefined = networkTarget ?? localTarget;
@@ -1321,8 +1422,60 @@ struct PlayerPage {
     return this.routeError.length > 0 || this.historyRouteError || this.presentation.phase === 'error';
   }
 
+  private isAnyNetworkLeaseUri(uri: string | undefined): boolean {
+    if (uri === undefined) return false;
+    return WebDavPlaybackLeaseRegistry.isLeaseUri(uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(uri);
+  }
+
   private isNetworkMedia(): boolean {
-    return this.btStream || (this.routeMedia !== undefined && WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia.uri));
+    return this.btStream || this.isAnyNetworkLeaseUri(this.routeMedia?.uri);
+  }
+
+  private syncMediaServerProgress(state: PlayerState): void {
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !MediaServerPlaybackLeaseRegistry.isLeaseUri(uri)) return;
+    if (state.media === undefined || state.media.id !== this.routeMedia?.id) return;
+    const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
+    if (ctx === undefined) return;
+    const phaseChanged: boolean = state.phase !== this.lastMediaServerPhase || state.generation !== this.lastMediaServerGeneration;
+    const prevPhase: string = this.lastMediaServerPhase;
+    this.lastMediaServerPhase = state.phase;
+    this.lastMediaServerGeneration = state.generation;
+    if (state.phase === 'playing') {
+      this.mediaServerSync.onPlaying(ctx, state.positionMs);
+      if (phaseChanged && prevPhase === 'paused') {
+        this.mediaServerSync.onProgress(ctx, state.positionMs, false, true);
+      } else {
+        this.mediaServerSync.onProgress(ctx, state.positionMs, false, false);
+      }
+    } else if (state.phase === 'paused' && phaseChanged) {
+      this.mediaServerSync.onProgress(ctx, state.positionMs, true, true);
+    }
+  }
+
+  private syncMediaServerProgressOnHide(state: PlayerState): void {
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !MediaServerPlaybackLeaseRegistry.isLeaseUri(uri)) return;
+    if (state.phase !== 'playing' && state.phase !== 'paused') return;
+    const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
+    if (ctx === undefined) return;
+    this.mediaServerSync.onProgress(ctx, state.positionMs, state.phase !== 'playing', true);
+  }
+
+  private notifyMediaServerSeek(targetMs: number): void {
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !MediaServerPlaybackLeaseRegistry.isLeaseUri(uri)) return;
+    const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
+    if (ctx === undefined) return;
+    this.mediaServerSync.onProgress(ctx, targetMs, this.controller.getState().phase === 'paused', true);
+  }
+
+  private stopMediaServerSync(state: PlayerState, positionOverrideMs?: number): void {
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !MediaServerPlaybackLeaseRegistry.isLeaseUri(uri)) return;
+    const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
+    const posMs: number = positionOverrideMs !== undefined ? positionOverrideMs : state.positionMs;
+    this.mediaServerSync.onStopped(ctx, posMs);
   }
 
   private errorKind(): PlayerErrorKind {
@@ -1330,6 +1483,15 @@ struct PlayerPage {
     if (this.presentation.canRetryWithMpv) return 'use-mpv';
     if (this.isNetworkMedia()) return 'network';
     return 'other';
+  }
+
+  private playbackErrorSummary(): string {
+    if (this.routeError.length > 0) return this.routeError;
+    if (this.routeMedia !== undefined &&
+      MediaServerPlaybackLeaseRegistry.lastErrorOf(this.routeMedia.uri) === 'MEDIA_SERVER_TRANSCODE_UNAVAILABLE') {
+      return '服务端转码不可用，可切回原画播放';
+    }
+    return errorSummary(this.errorKind());
   }
 
   private async reselectHistoryMedia(): Promise<void> {
@@ -1518,6 +1680,7 @@ struct PlayerPage {
     const delta: number = zone === 'left' ? -stepMs : stepMs;
     this.ended = false;
     void this.presenter.skipBy(delta);
+    this.notifyMediaServerSeek(clampSeekPosition(this.presentation.positionMs + delta, this.presentation.durationMs));
     this.showTransientOsd(zone === 'left' ? `后退 ${this.doubleTapAccumSec} 秒` : `前进 ${this.doubleTapAccumSec} 秒`);
   }
 
@@ -1690,7 +1853,7 @@ struct PlayerPage {
     this.secondarySubtitleTrackId = null;
     if (this.prefs.autoLoadSubtitles === false) return;
     const media: MediaItem | undefined = state.media;
-    if (media === undefined || WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
+    if (media === undefined || this.isAnyNetworkLeaseUri(media.uri)) return;
     const playback: BtStreamPlayback | undefined = btPlayerPlayback(media.uri);
     if (playback !== undefined) {
       this.trackCommandPort.loadAutoSubtitles(playback.subtitleFiles.map((path: string): SiblingAudioFile => {
@@ -1707,12 +1870,20 @@ struct PlayerPage {
   private async loadNetworkSubtitles(state: PlayerState): Promise<void> {
     if (state.media === undefined || this.routeMedia === undefined) return;
     this.trackCommandPort.loadAutoSubtitles([]);
-    WebDavPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
+    const uri: string = this.routeMedia.uri;
+    const isMediaServer: boolean = MediaServerPlaybackLeaseRegistry.isLeaseUri(uri);
+    if (isMediaServer) {
+      MediaServerPlaybackLeaseRegistry.clearCachedSubtitles(uri);
+    } else {
+      WebDavPlaybackLeaseRegistry.clearCachedSubtitles(uri);
+    }
     if (this.prefs.autoLoadSubtitles === false) return;
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (host === undefined) return;
-    const files: ReadonlyArray<SiblingAudioFile> = await WebDavPlaybackLeaseRegistry.cacheSubtitles(this.routeMedia.uri,
-      (host as common.UIAbilityContext).cacheDir).catch((): ReadonlyArray<SiblingAudioFile> => []);
+    const cacheDir: string = (host as common.UIAbilityContext).cacheDir;
+    const files: ReadonlyArray<SiblingAudioFile> = isMediaServer
+      ? await MediaServerPlaybackLeaseRegistry.cacheSubtitles(uri, cacheDir).catch((): ReadonlyArray<SiblingAudioFile> => [])
+      : await WebDavPlaybackLeaseRegistry.cacheSubtitles(uri, cacheDir).catch((): ReadonlyArray<SiblingAudioFile> => []);
     if (!this.pageActive || this.controller.getState().generation !== state.generation) {
       return;
     }
@@ -1730,7 +1901,7 @@ struct PlayerPage {
       const shaderPaths: Array<string> = await files.resolveShaderPaths(preset);
       if (!this.pageActive || this.anime4kPreset !== preset) return;
       this.trackCommandPort.setGlslShaders(shaderPaths);
-      if (this.showStatsOverlay) this.renderStats = this.trackCommandPort.readRenderStats();
+      if (this.showStatsOverlay && this.pageShown) this.renderStats = this.trackCommandPort.readRenderStats();
     } catch (_) {
       // Ignore extraction failure; playback continues unaffected.
     }
@@ -1784,7 +1955,13 @@ struct PlayerPage {
   private syncStatsPolling(): void {
     this.stopStatsPolling();
     if (!this.showStatsOverlay || !this.pageActive || !this.pageShown) return;
+    const phase = this.presentation.phase;
+    if (this.presentation.engineId !== 'mpv' || (phase !== 'playing' && phase !== 'paused' && phase !== 'buffering')) {
+      this.renderStats = undefined;
+      return;
+    }
     this.renderStats = this.trackCommandPort.readRenderStats();
+    if (phase === 'paused') return;
     this.statsTimerId = setInterval((): void => {
       if (!this.pageActive || !this.showStatsOverlay) {
         this.stopStatsPolling();
@@ -1838,6 +2015,7 @@ struct PlayerPage {
       this.osdText = '';
       const target: number | undefined = this.seekCoordinator.complete(snapped.timeMs, duration, current);
       if (target !== undefined) {
+        this.notifyMediaServerSeek(target);
         void this.presenter.commitSeek(target);
         if (mode === SliderChangeMode.Click && snapped.snappedChapter !== undefined) {
           this.showTransientOsd(snapped.snappedChapter.title);
@@ -1940,8 +2118,8 @@ struct PlayerPage {
   }
 
   pageTransition(): void {
-    PageTransitionEnter({ duration: Motion.fadeNormal, curve: Curve.EaseOut }).scale({ x: 0.97, y: 0.97 }).opacity(0)
-    PageTransitionExit({ duration: Motion.fadeFast, curve: Curve.EaseIn }).scale({ x: 0.98, y: 0.98 }).opacity(0)
+    PageTransitionEnter({ duration: Motion.fadeNormal, curve: Curve.EaseOut }).opacity(0)
+    PageTransitionExit({ duration: Motion.fadeFast, curve: Curve.EaseIn }).opacity(0)
   }
 
   @Builder
@@ -2029,6 +2207,7 @@ struct PlayerPage {
           this.ended = false;
           const resumePlay: boolean = this.wasPlayingBeforeSeek;
           this.wasPlayingBeforeSeek = false;
+          this.notifyMediaServerSeek(targetMs);
           void this.presenter.commitSeek(targetMs).finally((): void => {
             if (resumePlay && this.pageActive) void this.controller.play().catch((): void => {});
           });
@@ -2103,6 +2282,7 @@ struct PlayerPage {
         },
         decodeText: this.decodeText,
         decodeMode: this.decodeMode,
+        mediaServerQuality: this.mediaServerQuality,
         anime4kPreset: this.anime4kPreset,
         interpolationMode: this.interpolationMode,
         showStatsOverlay: this.showStatsOverlay,
@@ -2173,6 +2353,7 @@ struct PlayerPage {
         },
         onSelectEngine: (id: 'avplayer' | 'mpv') => { void this.switchPlaybackEngine(id); },
         onSelectDecodeMode: (mode: DecodeMode) => { this.selectDecodeMode(mode); },
+        onSelectMediaServerQuality: (quality: MediaServerQuality) => { void this.switchMediaServerQuality(quality); },
         onSelectAnime4k: (preset: Anime4kPreset) => { this.selectAnime4k(preset); },
         onSelectInterpolation: (mode: InterpolationMode) => { this.selectInterpolation(mode); },
         onToggleStatsOverlay: (enabled: boolean) => { this.toggleStatsOverlay(enabled); },
@@ -2303,6 +2484,8 @@ struct PlayerPage {
             .padding({ left: 24, right: 24 })
             .backgroundColor('#2F7BF5')
             .fontColor(Color.White)
+            .stateEffect(false)
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
             .onClick(() => { void this.pipController.stop(); })
         }
         .width('100%')
@@ -2315,10 +2498,13 @@ struct PlayerPage {
 
       if (!this.presentation.locked && this.hasPlaybackError()) {
         PlayerErrorCard({
-          summary: this.routeError.length > 0 ? this.routeError : errorSummary(this.errorKind()),
+          summary: this.playbackErrorSummary(),
           canRetry: !this.historyRouteError && this.routeMedia !== undefined,
           canRetryWithMpv: this.presentation.canRetryWithMpv,
           canRetryWithAvPlayer: !this.historyRouteError && this.routeMedia !== undefined && this.presentation.engineId === 'mpv',
+          canTryTranscode: !this.historyRouteError && this.routeMedia !== undefined && this.mediaServerQuality === 'original',
+          canFallbackOriginal: !this.historyRouteError && this.routeMedia !== undefined &&
+            this.mediaServerQuality !== undefined && this.mediaServerQuality !== 'original',
           technicalDetail: `引擎：${this.presentation.engineId} · 关联码：${currentDiagnosticCorrelationId()}`,
           historyRouteError: this.historyRouteError,
           historyReselecting: this.historyReselecting,
@@ -2326,6 +2512,8 @@ struct PlayerPage {
           onRetry: () => { void this.retryCurrentPlayback(); },
           onRetryMpv: () => { void this.switchPlaybackEngine('mpv', true); },
           onRetryAvPlayer: () => { void this.switchPlaybackEngine('avplayer', false); },
+          onTryTranscode: () => { void this.switchMediaServerQuality('720p'); },
+          onFallbackOriginal: () => { void this.switchMediaServerQuality('original'); },
           onReselectHistory: () => { void this.reselectHistoryMedia(); },
           onBack: () => { void this.leavePlayback(); }
         })

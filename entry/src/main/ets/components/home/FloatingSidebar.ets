@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import type { MaterialLevelOption } from '../../data/PreferencesModel';
 import { Tokens } from '../../theme/Tokens';
 import { BtHomeSection } from '../../data/HomePageModel';
@@ -14,6 +15,7 @@ export interface SidebarEntry {
   thumbPath?: string;
   progress?: number;
   needsReauth?: boolean;
+  removable?: boolean;
 }
 
 @Component
@@ -74,6 +76,17 @@ export struct FloatingSidebar {
   }
 
   @Builder
+  private continueRow(item: SidebarEntry) {
+    ListRow({
+      symbol: $r('sys.symbol.clock_fill'),
+      title: item.title,
+      detail: this.openingContinueId === item.id ? '准备中 · 再点取消' : item.detail, badge: item.badge ?? '', thumbPath: item.thumbPath, progress: item.progress ?? 0, thumbWidth: 48,
+      selected: false,
+      onTap: () => this.onOpenContinue(item.id)
+    })
+  }
+
+  @Builder
   private removeMenu(id: string) {
     Menu() {
       MenuItem({ content: '移除文件夹' }).onClick(() => this.onRemoveFolder(id))
@@ -91,6 +104,7 @@ export struct FloatingSidebar {
   @Builder
   private folderSwipeActions(id: string) {
     Button('移除', { role: ButtonRole.ERROR })
+      .attributeModifier(new TouchFeedback(this.getUIContext()))
       .constraintSize({ minHeight: Tokens.touchMin }).borderRadius(Tokens.radiusM)
       .onClick(() => this.onRemoveFolder(id))
   }
@@ -98,6 +112,7 @@ export struct FloatingSidebar {
   @Builder
   private serverSwipeActions(id: string) {
     Button('编辑')
+      .attributeModifier(new TouchFeedback(this.getUIContext()))
       .constraintSize({ minHeight: Tokens.touchMin }).borderRadius(Tokens.radiusM)
       .onClick(() => this.onEditServer(id))
   }
@@ -130,6 +145,7 @@ export struct FloatingSidebar {
                     .fontSize(Tokens.fontCaption)
                     .fontColor(Tokens.accent)
                     .padding({ left: Tokens.space2, right: Tokens.space1, top: 4, bottom: 4 })
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => { this.showAllContinue = !this.showAllContinue; })
                 }
               }
@@ -138,20 +154,21 @@ export struct FloatingSidebar {
               .padding({ left: Tokens.space3, right: Tokens.space3, top: Tokens.space3, bottom: Tokens.space1 })
             }
             ForEach(this.showAllContinue ? this.continueItems : this.continueItems.slice(0, 3), (item: SidebarEntry) => {
-              ListItem() {
-                ListRow({
-                  symbol: $r('sys.symbol.clock_fill'),
-                  title: item.title,
-                  detail: this.openingContinueId === item.id ? '准备中 · 再点取消' : item.detail, badge: item.badge ?? '', thumbPath: item.thumbPath, progress: item.progress ?? 0, thumbWidth: 48,
-                  selected: false,
-                  onTap: () => this.onOpenContinue(item.id)
-                })
+              if (item.removable !== false) {
+                ListItem() {
+                  this.continueRow(item)
+                }
+                .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+              } else {
+                ListItem() {
+                  this.continueRow(item)
+                }
               }
-              .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-              .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
             }, (item: SidebarEntry) =>
-              `${item.id}|${item.title}|${item.detail ?? ''}|${item.badge ?? ''}|${item.thumbPath ?? ''}|${Math.round((item.progress ?? 0) * 100)}`)
-            if (this.showAllContinue || this.continueItems.length <= 3) {
+              `${item.id}|${item.title}|${item.detail ?? ''}|${item.badge ?? ''}|${item.thumbPath ?? ''}|${Math.round((item.progress ?? 0) * 100)}|${item.removable !== false}`)
+            if ((this.showAllContinue || this.continueItems.length <= 3) &&
+              this.continueItems.some((item: SidebarEntry): boolean => item.removable !== false)) {
               ListItem() {
                 Row() {
                   Text('清除全部播放记录')
@@ -163,6 +180,7 @@ export struct FloatingSidebar {
                 .justifyContent(FlexAlign.Center)
                 .alignItems(VerticalAlign.Center)
                 .borderRadius(Tokens.radiusM)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick((): void => this.confirmClearContinue())
               }
             }
@@ -252,10 +270,13 @@ export struct FloatingSidebar {
       }
       .width('100%')
       .height('100%')
+      .backgroundColor(Tokens.glassTint)
     }
     }
     .width(Tokens.sidebarWidth)
     .height('100%')
+    .borderRadius(Tokens.radiusXL)
+    .shadow({ radius: 34, color: Tokens.sidebarShadow, offsetX: 0, offsetY: 12 })
     .transition(TransitionEffect.move(TransitionEdge.START).animation({ duration: 220, curve: Curve.EaseOut })
       .combine(TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut })))
   }

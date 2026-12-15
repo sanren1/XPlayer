@@ -1,8 +1,11 @@
+import { TouchFeedback } from '../TouchFeedback';
+import { dialogTransition } from '../SheetDialog';
+import { LengthMetrics } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
-import { AppPreferences, PreferencesPatch } from '../../data/PreferencesModel';
+import { AppPreferences, MaterialLevelOption, PreferencesPatch } from '../../data/PreferencesModel';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
-import { DialogCloseButton, GlassSurface } from '../GlassSurface';
+import { canUseMaterial, DialogCloseButton, GlassSurface } from '../GlassSurface';
 import { EdgeFades } from '../EdgeFades';
 import { SettingsContent } from './SettingsContent';
 import { GeneralSettingsPage } from './pages/GeneralSettingsPage';
@@ -39,9 +42,28 @@ export struct SettingsPanel {
   @Link split: boolean;
   @State private category: number = 0;
   @State private subpageOpen: boolean = false;
+  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
+  private categoryFeedbacks: Map<number, TouchFeedback> = new Map<number, TouchFeedback>();
+
+  private useProgressiveBlur(): boolean {
+    return canUseMaterial(this.materialEnabled, this.materialLevel);
+  }
+
+  private categoryFeedback(index: number): TouchFeedback {
+    const existing: TouchFeedback | undefined = this.categoryFeedbacks.get(index);
+    if (existing !== undefined) return existing;
+    const created: TouchFeedback = new TouchFeedback(this.getUIContext());
+    this.categoryFeedbacks.set(index, created);
+    return created;
+  }
 
   private syncDepth(): void {
     this.subpageOpen = this.stack.size() > 0;
+  }
+
+  private embeddedTop(): number {
+    return this.embedded ? this.topInset : 0;
   }
 
   private subpageBottomClearance(): number {
@@ -98,7 +120,23 @@ export struct SettingsPanel {
   @Builder
   private panelTitle(title: string) {
     Text(title).fontSize(24).fontWeight(FontWeight.Medium).fontColor(Tokens.text)
-      .padding({ left: 16, right: this.embedded ? 0 : 56 }).height(TITLE_HEIGHT).width('100%').maxLines(1)
+      .padding({ left: 16, right: this.embedded ? 0 : 56 }).height(TITLE_HEIGHT).margin({ top: this.embeddedTop() }).width('100%').maxLines(1)
+  }
+
+  @Builder
+  private topFade() {
+    Column()
+      .width('100%')
+      .height(this.embeddedTop() + TITLE_HEIGHT)
+      .linearGradient({
+        direction: GradientDirection.Bottom,
+        colors: [
+          [this.embedded ? Tokens.bg : Tokens.panel, 0.0],
+          [this.embedded ? Tokens.bgClear : Tokens.panelClear, 1.0]
+        ]
+      })
+      .opacity(this.useProgressiveBlur() ? 0.45 : 0.92)
+      .hitTestBehavior(HitTestMode.Transparent)
   }
 
   @Builder
@@ -111,8 +149,13 @@ export struct SettingsPanel {
         Text(title).fontSize(Tokens.fontBody).fontColor(Tokens.text).layoutWeight(1)
       }.width('100%').height(56).padding({ left: 16, right: 16 }).borderRadius(12)
         .backgroundColor(this.split && this.category === index ? Tokens.accentSoft : Color.Transparent)
+        .attributeModifier(this.categoryFeedback(index))
         .onClick((): void => this.select(index))
     }
+    .stateStyles({
+      normal: { .backgroundColor(Color.Transparent) },
+      pressed: { .backgroundColor(Color.Transparent) }
+    })
   }
 
   @Builder
@@ -128,40 +171,54 @@ export struct SettingsPanel {
               }
             }.width('100%').height(56).padding({ left: 16, right: 16 })
               .accessibilitySelected(index === choice.selected)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .onClick((): void => { choice.onSelect(index); this.stack.pop(); this.syncDepth(); })
           }
+          .stateStyles({
+            normal: { .backgroundColor(Color.Transparent) },
+            pressed: { .backgroundColor(Color.Transparent) }
+          })
         }, (title: string): string => title)
       }
       .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
       .borderRadius(20).backgroundColor(Tokens.card).clip(true)
-    }.padding({ left: 16, right: 16, top: 8 }).contentEndOffset(this.subpageBottomClearance()).width('100%').height('100%').scrollBar(BarState.Off)
+    }.padding({ left: 16, right: 16 }).contentStartOffset(this.embeddedTop() + TITLE_HEIGHT).contentEndOffset(this.subpageBottomClearance()).width('100%').height('100%').scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }
 
   @Builder
   private destination(name: string, route: SettingsRoute) {
     NavDestination() {
-      Stack({ alignContent: Alignment.Bottom }) {
-        if (name === 'choice' && route.choice !== undefined) {
-          this.choices(route.choice)
-        } else if (route.category === 0) {
-          GeneralSettingsPage({ settings: this.settings, bottomClearance: this.subpageBottomClearance(), onChange: this.onChange })
-        } else {
-          SettingsContent({
-            visible: this.visible, settings: this.settings, category: route.category, subsection: route.subsection, narrow: this.embedded,
-            bottomClearance: this.subpageBottomClearance(),
-            onBtChange: this.onBtChange,
-            onChange: this.onChange, onHistoryCleared: this.onHistoryCleared, onThumbsCleared: this.onThumbsCleared,
-            onChoice: (choice: SettingsChoice): void => this.openChoice(route.category, choice),
-            onSection: (section: string): void => this.openSubsection(route.category, section)
-          })
+      Stack({ alignContent: Alignment.Top }) {
+        Column() {
+          if (name === 'choice' && route.choice !== undefined) {
+            this.choices(route.choice)
+          } else if (route.category === 0) {
+            GeneralSettingsPage({ settings: this.settings, topClearance: this.embeddedTop() + TITLE_HEIGHT, bottomClearance: this.subpageBottomClearance(), onChange: this.onChange })
+          } else {
+            SettingsContent({
+              visible: this.visible, settings: this.settings, category: route.category, subsection: route.subsection, narrow: this.embedded,
+              topClearance: this.embeddedTop() + TITLE_HEIGHT,
+              bottomClearance: this.subpageBottomClearance(),
+              onBtChange: this.onBtChange,
+              onChange: this.onChange, onHistoryCleared: this.onHistoryCleared, onThumbsCleared: this.onThumbsCleared,
+              onChoice: (choice: SettingsChoice): void => this.openChoice(route.category, choice),
+              onSection: (section: string): void => this.openSubsection(route.category, section)
+            })
+          }
         }
+        .width('100%').height('100%')
+        .linearGradientBlur(this.useProgressiveBlur() ? 28 : 0, {
+          fractionStops: [[1, 0], [0.55, 0.055], [0, 0.11]],
+          direction: GradientDirection.Bottom
+        })
+        this.topFade()
         if (this.embedded) {
           EdgeFades({ topInset: 0, bottomInset: this.safeBottomInset, showTop: false, showBottom: true })
         }
       }.width('100%').height('100%')
     }
     .backgroundColor(this.embedded ? Tokens.bg : Tokens.panel)
-    .title({ builder: this.panelTitle.bind(this, route.title), height: TITLE_HEIGHT })
+    .title({ builder: this.panelTitle.bind(this, route.title), height: TITLE_HEIGHT + this.embeddedTop() }, { barStyle: BarStyle.STACK, backgroundColor: Color.Transparent })
     .onShown((): void => { this.syncDepth(); })
     .onDisAppear((): void => { this.syncDepth(); })
     .onBackPressed((): boolean => this.onBack())
@@ -174,6 +231,7 @@ export struct SettingsPanel {
       Stack() {
         if (!this.embedded) {
           Column().width('100%').height('100%').backgroundColor(Tokens.scrimModal).onClick((): void => this.close())
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast }))
         }
         Column() {
@@ -181,18 +239,25 @@ export struct SettingsPanel {
           GlassSurface({ radius: this.embedded ? 0 : Tokens.radiusXL, fillHeight: true, opaquePanel: true }) {
             Stack({ alignContent: Alignment.TopEnd }) {
               Navigation(this.stack) {
-                List({ space: 2 }) {
-                  this.categoryItem(0, '外观与通用', $r('sys.symbol.gearshape_fill'))
-                  this.categoryItem(1, '播放与控制', $r('sys.symbol.play_circle_fill'))
-                  this.categoryItem(2, '画质与声音', $r('sys.symbol.wand_and_stars_fill'))
-                  this.categoryItem(3, '字幕', $r('sys.symbol.text_dot_rectangle_fill'))
-                  this.categoryItem(4, '海报墙', $r('sys.symbol.picture_fill'))
-                  this.categoryItem(5, 'BT 与下载', $r('sys.symbol.arrow_down_to_line_circle_fill'))
-                  this.categoryItem(6, '存储与关于', $r('sys.symbol.externaldrive_fill'))
-                }.width('100%').height('100%').padding({ left: 8, right: 8, top: 8 })
+                Stack({ alignContent: Alignment.Top }) {
+                  List({ space: 2 }) {
+                    this.categoryItem(0, '外观与通用', $r('sys.symbol.gearshape_fill'))
+                    this.categoryItem(1, '播放与控制', $r('sys.symbol.play_circle_fill'))
+                    this.categoryItem(2, '画质与声音', $r('sys.symbol.wand_and_stars_fill'))
+                    this.categoryItem(3, '字幕', $r('sys.symbol.text_dot_rectangle_fill'))
+                    this.categoryItem(4, '海报墙', $r('sys.symbol.picture_fill'))
+                    this.categoryItem(5, 'BT 与下载', $r('sys.symbol.arrow_down_to_line_circle_fill'))
+                    this.categoryItem(6, '存储与关于', $r('sys.symbol.externaldrive_fill'))
+                  }.width('100%').height('100%').padding({ left: 8, right: 8 }).contentStartOffset(this.embeddedTop() + TITLE_HEIGHT).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
+                    .linearGradientBlur(this.useProgressiveBlur() ? 28 : 0, {
+                      fractionStops: [[1, 0], [0.55, 0.055], [0, 0.11]],
+                      direction: GradientDirection.Bottom
+                    })
+                  this.topFade()
+                }.width('100%').height('100%')
               }
               .backgroundColor(Color.Transparent)
-              .title({ builder: this.panelTitle.bind(this, '设置'), height: TITLE_HEIGHT })
+              .title({ builder: this.panelTitle.bind(this, '设置'), height: TITLE_HEIGHT + this.embeddedTop() }, { barStyle: BarStyle.STACK, backgroundColor: Color.Transparent })
               .navBarWidth(216)
               .mode(this.split ? NavigationMode.Split : NavigationMode.Stack)
               .navDestination(this.destination)
@@ -213,8 +278,7 @@ export struct SettingsPanel {
         .width(this.embedded ? '100%' : '82%').height(this.embedded ? '100%' : '82%')
         .borderRadius(this.embedded ? 0 : Tokens.radiusXL)
         .shadow(this.embedded ? undefined : { radius: 56, color: '#66000000', offsetY: 18 })
-        .transition(this.embedded ? TransitionEffect.IDENTITY : TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
-          .animation({ curve: Motion.springPanel }))
+        .transition(this.embedded ? TransitionEffect.IDENTITY : dialogTransition(true))
         .onAreaChange((_old: Area, area: Area): void => this.resize(Number(area.width), Number(area.height)))
         .focusable(true).defaultFocus(true)
         .onKeyEvent((event: KeyEvent): void => {
@@ -222,8 +286,8 @@ export struct SettingsPanel {
           if (this.onBack()) event.stopPropagation();
         })
       }
-      .width('100%').height(this.embedded ? `calc(100% - ${this.topInset + (this.subpageOpen ? 0 : this.bottomInset)}vp)` : '100%')
-      .position({ x: 0, y: this.embedded ? this.topInset : 0 })
+      .width('100%').height(this.embedded && !this.subpageOpen ? `calc(100% - ${this.bottomInset}vp)` : '100%')
+      .position({ x: 0, y: 0 })
     }
   }
 }

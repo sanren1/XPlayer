@@ -272,6 +272,83 @@ assert.equal(formatFileSize(Math.round(4.2 * 1024 * 1024 * 1024)), '4.2 GB');
     resume: false,
     label: '播放 S01E01'
   });
+
+  // 跳过/未看完前一集后看完了后一集 -> 智能推荐下一集
+  const longSeasons = [
+    { season: 1, episodes: Array.from({ length: 13 }, (_, i) => makeEpisode(1, i + 1)) }
+  ];
+  const epPath = (n) => `/Show/S01E${String(n).padStart(2, '0')}.mkv`;
+
+  // Ep 10 partial (t=100) + Ep 11 completed (t=200) -> Ep 12
+  const partial10Completed11 = new Map([
+    [epPath(10), { positionMs: 300000, durationMs: 1200000, completed: false, updatedAtMs: 100 }],
+    [epPath(11), { positionMs: 1200000, durationMs: 1200000, completed: true, updatedAtMs: 200 }]
+  ]);
+  assert.deepEqual(pickPrimaryEpisode(longSeasons, (p) => partial10Completed11.get(p)), {
+    seasonIndex: 0,
+    episodeIndex: 11,
+    season: 1,
+    episode: 12,
+    resume: false,
+    label: '播放 S01E12'
+  });
+
+  // Ep 10 partial (t=100) + Ep 11 completed without timestamp -> Ep 12
+  const partial10Completed11NoTs = new Map([
+    [epPath(10), { positionMs: 300000, durationMs: 1200000, completed: false, updatedAtMs: 100 }],
+    [epPath(11), { positionMs: 0, completed: true }]
+  ]);
+  assert.deepEqual(pickPrimaryEpisode(longSeasons, (p) => partial10Completed11NoTs.get(p)), {
+    seasonIndex: 0,
+    episodeIndex: 11,
+    season: 1,
+    episode: 12,
+    resume: false,
+    label: '播放 S01E12'
+  });
+
+  // Ep 1–11 completed (t=100) + Ep 3 re-watched partially (t=200) -> resume Ep 3
+  const rewatchEp3 = new Map();
+  for (let n = 1; n <= 11; n++) {
+    rewatchEp3.set(epPath(n), { positionMs: 1200000, durationMs: 1200000, completed: true, updatedAtMs: 100 });
+  }
+  rewatchEp3.set(epPath(3), { positionMs: 420000, durationMs: 1200000, completed: false, updatedAtMs: 200 });
+  assert.deepEqual(pickPrimaryEpisode(longSeasons, (p) => rewatchEp3.get(p)), {
+    seasonIndex: 0,
+    episodeIndex: 2,
+    season: 1,
+    episode: 3,
+    resume: true,
+    label: '继续播放 S01E03'
+  });
+
+  // Ep 10 partial (t=100) + Ep 11 completed (t=200) + Ep 12 completed (t=150) + Ep 13 unplayed -> Ep 13
+  const skipCompleted12 = new Map([
+    [epPath(10), { positionMs: 300000, durationMs: 1200000, completed: false, updatedAtMs: 100 }],
+    [epPath(11), { positionMs: 1200000, durationMs: 1200000, completed: true, updatedAtMs: 200 }],
+    [epPath(12), { positionMs: 1200000, durationMs: 1200000, completed: true, updatedAtMs: 150 }]
+  ]);
+  assert.deepEqual(pickPrimaryEpisode(longSeasons, (p) => skipCompleted12.get(p)), {
+    seasonIndex: 0,
+    episodeIndex: 12,
+    season: 1,
+    episode: 13,
+    resume: false,
+    label: '播放 S01E13'
+  });
+
+  // Ep 10 partial (t=100) + Ep 11 (finale) completed (t=200) -> fallback resume Ep 10
+  const elevenEpSeasons = [
+    { season: 1, episodes: Array.from({ length: 11 }, (_, i) => makeEpisode(1, i + 1)) }
+  ];
+  assert.deepEqual(pickPrimaryEpisode(elevenEpSeasons, (p) => partial10Completed11.get(p)), {
+    seasonIndex: 0,
+    episodeIndex: 9,
+    season: 1,
+    episode: 10,
+    resume: true,
+    label: '继续播放 S01E10'
+  });
 }
 
 // 7. episodeStillFor & pickSeasonArt (activeStillPath priority)

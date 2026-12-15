@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
 import { formatSize } from '../../data/MediaInfoModel';
 import { formatBtErrorMessage, sanitizeTorrentFileName } from '../../media/BtStreamModel';
@@ -129,6 +130,7 @@ export struct BtFilePickerDialog {
       top: Tokens.space2, bottom: Tokens.space2 })
     .accessibilityGroup(true)
     .accessibilityText((this.selection.has(file.index) ? '已选，' : '未选，') + displayTorrentPath(file.path) + '，' + formatSize(file.size))
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick((): void => this.select(file))
   }
 
@@ -157,6 +159,7 @@ export struct BtFilePickerDialog {
             .layoutWeight(1).fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary)
           if (this.files.length > 1) {
             Button(this.selection.size === this.files.length ? '取消全选' : '全选')
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
               .height(Tokens.touchMin).backgroundColor(Color.Transparent).fontColor(Tokens.accent)
               .onClick((): void => this.updateSelection(this.selection.size === this.files.length
                 ? [] : this.files.map((file: TorrentFileInfo): number => file.index)))
@@ -195,6 +198,7 @@ export struct BtFilePickerDialog {
               .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
           }
         }.width('100%').height(Tokens.touchMin).padding({ left: Tokens.space2 })
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
         .onClick((): void => { this.previewOpen = !this.previewOpen; if (this.previewOpen) this.savePreview.sort(compareBtFilePaths); })
         if (this.previewOpen) {
           ForEach(this.savePreview, (path: string) => {

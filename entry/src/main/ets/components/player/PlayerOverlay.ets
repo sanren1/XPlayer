@@ -1,3 +1,4 @@
+import { TouchFeedback } from '../TouchFeedback';
 import uiMaterial from '@ohos.arkui.uiMaterial';
 import { LengthMetrics } from '@kit.ArkUI';
 import { Motion } from '../../theme/Motion';
@@ -9,6 +10,7 @@ import {
   canUseMaterial
 } from '../GlassSurface';
 import { MediaItem } from '../../media/MediaItem';
+import type { MediaServerQuality } from '../../media/MediaServerCore';
 import type { Anime4kPreset, DecodeMode, InterpolationMode, MaterialLevelOption } from '../../data/PreferencesModel';
 import { anime4kLabel } from '../../player/Anime4kShaderManager';
 import { AUTO_NEXT_SECONDS, formatPlaybackTime } from '../../player/PlayerControlsModel';
@@ -62,7 +64,6 @@ struct OverlayIconButton {
   a11yLabel: string = '';
   @Prop active: boolean = false;
   @Prop isEnabled: boolean = true;
-  @State private pressed: boolean = false;
   @State private hovered: boolean = false;
   action: () => void = () => {};
 
@@ -80,14 +81,9 @@ struct OverlayIconButton {
     .backgroundColor(this.hovered && this.isEnabled ? '#26FFFFFF' : Color.Transparent)
     .focusable(this.isEnabled)
     .enabled(this.isEnabled)
-    .scale({ x: this.pressed ? 0.90 : 1, y: this.pressed ? 0.90 : 1 })
-    .animation({ curve: Motion.springQuick })
     .onHover((isHover: boolean): void => { this.hovered = isHover; })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) this.pressed = true;
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressed = false;
-    })
     .accessibilityText(this.a11yLabel)
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick(() => this.action())
   }
 }
@@ -205,6 +201,7 @@ export struct PlayerOverlay {
   @Prop bufferSpeedText: string = '';
   @Prop decodeText: string = '';
   @Prop decodeMode: DecodeMode = 'auto';
+  @Prop mediaServerQuality: MediaServerQuality | undefined = undefined;
   @Prop anime4kPreset: Anime4kPreset = 'off';
   @Prop interpolationMode: InterpolationMode = 'off';
   @Prop showStatsOverlay: boolean = false;
@@ -219,7 +216,6 @@ export struct PlayerOverlay {
   @State private autoNextLeft: number = 0;
   private autoNextTimer: number = -1;
   @State private boostOpacity: number = 1;
-  @State private transportPressed: boolean = false;
   @State private widthVp: number = initialWidthVp();
   @State private heightVp: number = 0;
   @State private sliderWidthVp: number = 0;
@@ -239,6 +235,7 @@ export struct PlayerOverlay {
   onCloseMenu: () => void = () => {};
   onSelectEngine: (id: 'avplayer' | 'mpv') => void = () => {};
   onSelectDecodeMode: (mode: DecodeMode) => void = () => {};
+  onSelectMediaServerQuality: (quality: MediaServerQuality) => void = () => {};
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
   onSelectInterpolation: (mode: InterpolationMode) => void = () => {};
   onToggleStatsOverlay: (enabled: boolean) => void = () => {};
@@ -339,13 +336,8 @@ export struct PlayerOverlay {
     .focusable(true)
     .hoverEffect(HoverEffect.Highlight)
     .backgroundColor(Color.Transparent)
-    .scale({ x: this.transportPressed ? 0.90 : 1, y: this.transportPressed ? 0.90 : 1 })
-    .animation({ curve: Motion.springQuick })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) this.transportPressed = true;
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.transportPressed = false;
-    })
     .accessibilityText(this.isPlaying() ? '暂停' : '播放')
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
     .onClick(() => this.onTogglePlay())
   }
 
@@ -491,6 +483,8 @@ export struct PlayerOverlay {
       showEnhanceAction: !showsEnhanceButton(this.widthVp, this.pipSupported),
       showPipAction: this.pipSupported && compactBottomBar(this.widthVp),
       engineLabel: this.snapshot?.engineId === 'mpv' ? 'MPV' : (this.snapshot?.engineId === 'avplayer' ? 'AVPlayer' : ''),
+      mediaServerQuality: this.mediaServerQuality,
+      onSelectMediaServerQuality: (q: MediaServerQuality) => this.onSelectMediaServerQuality(q),
       onOpenAudio: () => this.onToggleMenu('audio'),
       onOpenEngine: () => this.onToggleMenu('engine'),
       mpvToolsEnabled: this.mpvToolsEnabled,
@@ -637,6 +631,7 @@ export struct PlayerOverlay {
                 .padding({ left: Tokens.space2, right: Tokens.space2, top: 4, bottom: 4 })
                 .borderRadius(Tokens.radiusS)
                 .backgroundColor('#28FFFFFF')
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onNoticeAction())
             }
           }
@@ -676,6 +671,7 @@ export struct PlayerOverlay {
                   .padding({ left: Tokens.space2, right: Tokens.space2, top: 4, bottom: 4 })
                   .borderRadius(Tokens.radiusS)
                   .backgroundColor('#28FFFFFF')
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onSetAbB())
               }
               OverlayIconButton({ symbol: $r('sys.symbol.xmark_circle_fill'), a11yLabel: '清除 A-B', action: () => this.onClearAb() })
@@ -1265,6 +1261,7 @@ export struct PlayerOverlay {
                 .focusable(true)
                 .hoverEffect(HoverEffect.Highlight)
                 .accessibilityText('倍速')
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .onClick(() => this.onToggleMenu('speed'))
                 .bindPopup(!compactBottomBar(this.widthVp) && this.activeMenuRoot === 'speed', {
                   builder: this.speedPopupBuilder,

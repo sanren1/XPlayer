@@ -61,10 +61,10 @@ console.log('verify-home-ui OK');
   assert.match(browser, /private async connect\([\s\S]*?deniedCredentials\(error\) \? 'needs-password' : notWebDav\(error\) \? 'not-webdav' : 'unreachable'/);
   for (const t of ['Scroll()', 'showAlertDialog', '账号或密码不对', '无法连接，请检查地址或网络', '删除此服务器配置？'])
     assert.ok(sheet.includes(t), `ServerSheet must contain ${t}`);
-  assert.match(sheet, /SelectRow\(\{ title: '协议', options: \['WebDAV', 'FTP', 'SMB'\]/);
+  assert.match(sheet, /SelectRow\(\{ title: '协议', options: \['WebDAV', 'FTP', 'SMB', 'Jellyfin', 'Emby'\]/);
   assert.match(sheet, /this\.protocolIndex === 0\) \{\s*SegmentRow\(\{ title: '认证方式'/);
   assert.match(sheet, /this\.protocolIndex === 2\) \{\s*if \(this\.moreOpen\) \{\s*FormField\(\{ label: '域'/);
-  assert.match(sheet, /if \(this\.protocolIndex === 1 \|\| \(this\.mode !== 'password' && this\.protocolIndex === 0 && this\.schemeIndex === 0\)\)/);
+  assert.match(sheet, /if \(this\.protocolIndex === 1 \|\| \(this\.mode !== 'password' && \(this\.protocolIndex === 0 \|\| this\.isMediaServer\(\)\) && this\.schemeIndex === 0\)\)/);
   assert.ok(sheet.includes('FTP 会以明文传输数据与密码，仅在可信的局域网中使用'));
   assert.match(sheet, /if \(\(server\.scheme === 'ftp' \|\| \(this\.mode !== 'password' && server\.scheme === 'http'\)\) && !this\.plainConfirmed\) \{[\s\S]*?return undefined;/);
   for (const action of ['test', 'save']) {
@@ -202,11 +202,24 @@ console.log('verify-home-ui OK');
   const dir = '../entry/src/main/ets/components/';
   const rd = (f) => readFileSync(new URL(dir + f, import.meta.url), 'utf8');
   const fc = rd('home/FolderContent.ets');
-  const left = fc.match(/private titleCapsule\(\) \{([\s\S]*?)\n  \}/)[1];
-  assert.ok(left.includes('this.crumbs()') && !left.includes('TITLE_ROW_VP') && !left.includes('chevron_left'),
-    'left capsule holds the title and the path line; the back chevron is its own button');
-  assert.ok(/breadcrumb\(this\.path\)\.length === 0[\s\S]*?\} else \{\s*this\.crumbs\(\)/.test(left), 'root shows no path row and no 根目录 placeholder');
-  assert.ok(/private crumbs\(\)[\s\S]*?\.height\(LINE_VP\)/.test(fc) && fc.slice(fc.indexOf('private crumbs()')).split('\n  }')[0].includes('scrollEdge(Edge.End)'), 'crumbs: path row stays compact at LINE_VP and scrolls to the current folder');
+  const htb = rd('home/HeaderTitleBar.ets');
+  const msb = rd('home/MediaServerBrowseContent.ets');
+  assert.ok(!htb.includes('.border('), 'HeaderTitleBar must not use .border(');
+  assert.ok(htb.includes('TouchLightButton') && htb.includes("a11yLabel: '返回'") && htb.includes("a11yLabel: '显示侧栏'")
+    && htb.includes('this.showBack ? HEADER_BAR_HEIGHT_VP : 0') && htb.includes('this.showSidebarButton ? HEADER_BAR_HEIGHT_VP : 0')
+    && htb.includes('HitTestMode.None'),
+    'HeaderTitleBar animates back and sidebar buttons in permanent slots');
+  assert.ok(htb.includes('targetCapsuleWidth') && htb.includes('availableWidth') && htb.includes('measuredWidth')
+    && htb.includes('textOpacity') && htb.includes('textOffsetX') && htb.includes('Motion.springQuick'),
+    'HeaderTitleBar measures and spring-animates capsule width and directional text transition');
+  assert.ok(msb.includes('HeaderTitleBar('), 'MediaServerBrowseContent shares HeaderTitleBar');
+  assert.ok(/useCustomSecondLine: !this\.navigationOnly\(\) && breadcrumb\(this\.path\)\.length > 0/.test(fc)
+    && /secondLine: \(\): void => \{ this\.crumbs\(\); \}/.test(fc),
+    'FolderContent delegates title capsule to HeaderTitleBar and shows crumbs only below root');
+  assert.ok(/private crumbs\(\)[\s\S]*?\.height\(LINE_VP\)/.test(fc) &&
+    fc.slice(fc.indexOf('private crumbs()')).split('\n  }')[0].includes("Text('根目录')") &&
+    fc.slice(fc.indexOf('private crumbs()')).split('\n  }')[0].includes('scrollEdge(Edge.Start)'),
+    'crumbs: path row stays compact at LINE_VP with 根目录 pinned on the left');
   assert.ok(fc.includes('fadingEdge(true') && !fc.includes('measureText') && !fc.includes('textPx'), 'crumbs fade softly at the clipped edge; capsule width is native, not measured');
   const tools = fc.match(/private toolsCapsule\(\) \{([\s\S]*?)\n  }/)[1];
   const search = fc.match(/private searchCapsule\(\) \{([\s\S]*?)\n  }/)[1];
@@ -225,20 +238,19 @@ console.log('verify-home-ui OK');
     assert.equal(presses.length, (source.match(/ResponseType\.RightClick/g) ?? []).length);
   }
   assert.ok(/const HEADER_VP: number = Tokens\.space2 \+ TITLE_VP \+ LINE_VP/.test(fc) && /TITLE_VP: number = 20/.test(fc) && /LINE_VP: number = 24/.test(fc), 'capsule is 52vp');
-  assert.equal((fc.match(/translucent: true/g) ?? []).length, 3, 'title, search and expanded search capsules use translucent glass');
+  assert.equal(((fc + htb).match(/translucent: true/g) ?? []).length, 3, 'title, search and expanded search capsules use translucent glass');
   const gs = rd('GlassSurface.ets');
   assert.ok(gs.includes('translucent') && gs.includes('uiMaterial.ImmersiveStyle.THICK') && gs.includes('canUseMaterial') && gs.includes('app.color.xp_surface') && gs.includes('xp_glass_edge') && gs.includes('systemMaterial'), 'translucent glass: native material with solid fallback and edge');
-  assert.equal((fc.match(/GlassSurface\(/g) ?? []).length, 5, 'three header surfaces, offline retry, and multi-select batchBar');
+  assert.equal(((fc + htb).match(/GlassSurface\(/g) ?? []).length, 5, 'three header surfaces, offline retry, and multi-select batchBar');
   const navigation = fc.match(/private headerButton\(.*\) \{([\s\S]*?)\n  \}/)[1];
   assert.match(navigation, /TouchLightButton\(\{ fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: label, onTap: action/);
   assert.doesNotMatch(navigation, /systemMaterial|GlassSurface/);
   const bar = fc.match(/private topBar\(\) \{([\s\S]*?)\n  \}/)[1];
-  assert.match(bar, /if \(this\.showBack\) \{\s*Row\(\) \{\s*this\.headerButton\(.*chevron_left.*'返回'.*this\.onBack\(\)/);
-  assert.match(bar, /if \(this\.showSidebarButton\) \{\s*Row\(\) \{\s*this\.headerButton\(.*'显示侧栏'.*this\.onShowSidebar\(\)/);
+  assert.match(bar, /HeaderTitleBar\(\{[\s\S]*?showBack: this\.showBack,[\s\S]*?showSidebarButton: this\.showSidebarButton,[\s\S]*?onBack: \(\): void => this\.onBack\(\),[\s\S]*?onShowSidebar: \(\): void => this\.onShowSidebar\(\)/);
   const bld = fc.slice(fc.indexOf('  build() {'));
   assert.ok(/status === 'loading' \|\| this\.view\.exists/.test(bld) && bld.includes('this.skeleton()') && !bld.includes('LoadingProgress'), 'loading keeps the header and shows placeholder cards');
   assert.ok(/private skeleton\(\)[\s\S]*?GridRow\([\s\S]*?aspectRatio\(16 \/ 9\)[\s\S]*?\.animation\(\{ duration: Motion\.fadeNormal/.test(fc), 'placeholder cards breathe at the fadeNormal pace');
-  assert.ok(/titleCapsule\(\)[\s\S]*?\.animation\(\{ curve: Motion\.springPanel \}\)/.test(fc), 'title capsule width springs');
+  assert.ok(/GlassSurface\([\s\S]*?\.width\(this\.targetCapsuleWidth > 0 \? this\.targetCapsuleWidth : undefined\)[\s\S]*?\.animation\(\{ curve: Motion\.springQuick \}\)/.test(htb), 'title capsule width springs');
   assert.ok(/@Watch\('rootChanged'\) rootId/.test(fc) && /rootChanged\(\): void[\s\S]*?Motion\.fadeNormal/.test(fc), 'switching root cross-fades');
   assert.ok(/@State private widthVp: number = initialWidthVp\(\)/.test(fc), 'widthVp starts from the display, not a wide guess');
   assert.ok(fc.includes('toolsCapsule') && /zIndex\(1\)[\s\S]*?linearGradient[\s\S]*?this\.topBar\(\)/.test(fc) && /\.zIndex\(2\)/.test(fc), 'the top fade (zIndex 1) sits above the list and under the capsules (zIndex 2)');

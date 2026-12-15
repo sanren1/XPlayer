@@ -1,5 +1,3 @@
-import { stripTypeScriptTypes } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -11,13 +9,17 @@ for (const s of ['isImmersiveMaterialSupported()', 'MaterialLevel.SMOOTH', '.sys
 assert.match(glass, /enabled && level !== 'smooth' && uiMaterial\.isImmersiveMaterialSupported\(\) &&\s*uiMaterial\.getGlobalMaterialLevel\(\) !== uiMaterial\.MaterialLevel\.SMOOTH/);
 assert.match(glass, /function immersiveMenuMaterial\([\s\S]*?if \(!enabled\) return undefined;\s*return immersiveMaterial\([^\n]+, undefined, level\)/);
 assert.match(glass, /function immersiveMaterial\([\s\S]*?if \(!canUseMaterial\(true, level\)\) return undefined;/);
-assert.match(glass, /function interactiveImmersiveMaterial\([\s\S]*?if \(!canUseMaterial\(enabled, level\)\) return undefined;/);
-assert.doesNotMatch(glass, /pointLight|\.shadow\(/);
-const touch = glass.slice(glass.indexOf('export struct TouchLightButton'), glass.indexOf('export struct GlassSurface'));
-assert.match(touch, /\.stateEffect\(!this\.lightEnabled\(\)\)/);
-assert.match(touch, /\.backgroundBlurStyle\(/);
-assert.match(touch, /\.radialGradient\(/);
-assert.doesNotMatch(touch, /\.gesture\(|\.overlay\(/);
+assert.doesNotMatch(glass, /pointLight|\.shadow\(|radialGradient|xp_glass_light_|\.onTouch\(/);
+const touch = glass.slice(glass.indexOf('export struct TouchLightButton'), glass.indexOf('export struct DialogCloseButton'));
+assert.match(touch, /HdsTabs\([\s\S]*?TabContent\(\)\.tabBar\(this\.tabLabel\(\)\)/);
+assert.match(glass, /materialType: hdsMaterial\.MaterialType\.IMMERSIVE/);
+assert.match(touch, /hdsFloatingStyle\(this\.materialLevel\)/);
+assert.match(touch, /\.barOverlap\(true\)\.barPosition\(BarPosition\.End\)/);
+assert.match(touch, /\.responseRegion\(\{ x: BAR_INSET, y: BAR_INSET, width: widthVp, height: this\.fixedHeight \}\)/);
+assert.match(touch, /\.onTabBarClick\([\s\S]*?if \(this\.isEnabled\) this\.onTap\(\)/);
+assert.match(touch, /canUseMaterial\(this\.materialEnabled, this\.materialLevel\)[\s\S]*?else \{\s*Button\([\s\S]*?Tokens.surface/);
+assert.equal((glass.match(/\.attributeModifier\(this\.ensureTouchFeedback\(\)\)/g) ?? []).length, 2);
+assert.doesNotMatch(glass, /\.attributeModifier\(new TouchFeedback\(/);
 assert.match(glass, /return this.darkGlass \? '#141A24' : \$r\('app.color.xp_surface'\)/);
 assert.match(tokens, /glass.*xp_glass/, 'Tokens.glass');
 const keys = ['xp_bg', 'xp_surface', 'xp_glass', 'xp_text', 'xp_text_secondary', 'xp_accent', 'xp_accent_soft', 'xp_scrim', 'xp_separator'];

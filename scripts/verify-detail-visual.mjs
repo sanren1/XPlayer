@@ -40,3 +40,6 @@ assert.match(page, /ForEach\(\[this\.backdropFile as string\]/, 'background keye
 assert.match(page, /TouchLightButton\(\{\s*fixedWidth: Tokens.touchMin, fixedHeight: Tokens.touchMin, darkGlass: true,\s*a11yLabel: '返回'[\s\S]*?SymbolGlyph\(\$r\('sys\.symbol\.chevron_left'\)\)/);
 assert.match(page, /TouchLightButton\(\{\s*fixedHeight: Tokens.touchMin, horizontalPadding: Tokens.space3, darkGlass: true,\s*a11yLabel: '重新匹配'.*this\.openRematch\(\)/);
 assert.match(page, /expandSafeArea\(\[SafeAreaType\.SYSTEM\], \[SafeAreaEdge\.TOP, SafeAreaEdge\.BOTTOM\]\)/);
+const transition = page.slice(page.indexOf('  pageTransition()'));
+assert.equal((transition.match(/PageTransition(?:Enter|Exit)\(.*\)\.opacity\(0\);/g) ?? []).length, 2);
+assert.doesNotMatch(transition, /\.scale\(/, 'only the shared poster should resize');
