@@ -2,6 +2,7 @@ import { fileUri } from '@kit.CoreFileKit';
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { MaterialLevelOption } from '../../data/PreferencesModel';
 import { SavedServer } from '../../data/ServerModel';
+import { MediaLibraryIndex, MediaServerViewStackItem, MediaServerViewState } from '../../data/MediaLibraryIndex';
 import { MediaServerItem, MediaServerLibrary } from '../../media/MediaServerCore';
 import {
   MediaServerBrowser,
@@ -51,6 +52,295 @@ const SORT_CHOICES: ReadonlyArray<SortChoice> = [
   { key: 'rating', label: '评分' }
 ];
 
+function mediaServerItemBadge(item: MediaServerItem): string | undefined {
+  if (item.type === 'BoxSet') return '合集';
+  if (item.type === 'Folder') return '文件夹';
+  if (item.type === 'Series') {
+    if (item.userData.played) return '已看完';
+    const unplayed: number | undefined = item.userData.unplayedItemCount;
+    if (unplayed !== undefined && unplayed > 0) return `未看 ${unplayed} 集`;
+    return undefined;
+  }
+  if (item.userData.played) return '已看完';
+  return undefined;
+}
+
+function mediaServerItemProgressRatio(item: MediaServerItem): number {
+  if (item.type === 'Series' || item.type === 'BoxSet' || item.type === 'Folder') return 0;
+  if (item.userData.played || item.userData.playbackPositionMs <= 0) return 0;
+  if (item.runTimeMs > 0) {
+    return Math.min(1, Math.max(0.04, item.userData.playbackPositionMs / item.runTimeMs));
+  }
+  return 0.05;
+}
+
+function mediaServerItemKey(item: MediaServerItem): string {
+  return `${item.id}|${item.userData.played ? 1 : 0}|${item.userData.playbackPositionMs}|${item.userData.unplayedItemCount ?? -1}`;
+}
+
+export class MediaServerItemsDataSource implements IDataSource {
+  private items: Array<MediaServerItem> = [];
+  private listeners: Array<DataChangeListener> = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): MediaServerItem {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const pos: number = this.listeners.indexOf(listener);
+    if (pos >= 0) {
+      this.listeners.splice(pos, 1);
+    }
+  }
+
+  reset(items: ReadonlyArray<MediaServerItem>): void {
+    this.items = items.slice();
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+
+  append(more: ReadonlyArray<MediaServerItem>): void {
+    if (more.length === 0) return;
+    const start: number = this.items.length;
+    for (const entry of more) {
+      this.items.push(entry);
+    }
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      for (let i: number = 0; i < more.length; i++) {
+        listener.onDataAdd(start + i);
+      }
+    });
+  }
+
+  keyOf(item: MediaServerItem): string {
+    return mediaServerItemKey(item);
+  }
+}
+
+@Component
+struct MediaServerPosterCard {
+  item: MediaServerItem = {
+    id: '', name: '', type: 'Other', runTimeMs: 0, genres: [], mediaSources: [],
+    userData: { played: false, playbackPositionMs: 0 }
+  };
+  browser: MediaServerBrowser = new MediaServerBrowser();
+  serverId: string = '';
+  onTap: (item: MediaServerItem, posterFile?: string) => void = () => {};
+  @State private imagePath: string = '';
+  @State private pressed: boolean = false;
+  private requested: boolean = false;
+  private alive: boolean = true;
+
+  aboutToAppear(): void {
+    this.alive = true;
+    const hit: string | undefined = this.browser.peekImagePath(this.item.id, 'Primary', 500, this.item.primaryImageTag, this.serverId);
+    if (hit !== undefined) this.imagePath = hit;
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
+
+  private requestImage(): void {
+    const tag: string | undefined = this.item.primaryImageTag;
+    if (this.requested || this.imagePath.length > 0 || tag === undefined || tag.length === 0) return;
+    if (!this.browser.ownsServer(this.serverId)) return;
+    this.requested = true;
+    const serverId: string = this.serverId;
+    void this.browser.resolveImage(this.item.id, 'Primary', 500, tag).then((path: string | undefined): void => {
+      if (!this.alive || this.serverId !== serverId || path === undefined) return;
+      this.imagePath = path;
+    });
+  }
+
+  build() {
+    Column({ space: Tokens.space2 }) {
+      Stack({ alignContent: Alignment.BottomStart }) {
+        if (this.imagePath.length > 0) {
+          Image(fileUri.getUriFromPath(this.imagePath))
+            .sourceSize({ width: 500, height: 750 })
+            .draggable(false)
+            .interpolation(ImageInterpolation.High)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Cover)
+            .borderRadius(Tokens.radiusM)
+            .clip(true)
+            .sharedTransition(`poster-ms-${this.serverId}-${this.item.id}`, { duration: 360, curve: Curve.Friction })
+        } else {
+          Column() {
+            SymbolGlyph(this.item.type === 'Folder' || this.item.type === 'BoxSet'
+              ? $r('sys.symbol.folder_fill')
+              : $r('sys.symbol.video_fill'))
+              .fontSize(this.item.type === 'Folder' || this.item.type === 'BoxSet' ? 42 : 32)
+              .fontColor([this.item.type === 'Folder' || this.item.type === 'BoxSet' ? Tokens.accent : Tokens.textSecondary])
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+        }
+
+        if (this.item.userData.played) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+              .fontSize(20)
+              .fontColor([Tokens.accentOnDark])
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.End)
+          .alignItems(VerticalAlign.Top)
+          .padding(Tokens.space2)
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        if (mediaServerItemBadge(this.item) !== undefined && !this.item.userData.played) {
+          Text(mediaServerItemBadge(this.item) as string)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Color.White)
+            .padding({ left: Tokens.space2, right: Tokens.space2, top: Tokens.space1, bottom: Tokens.space1 })
+            .backgroundColor(Tokens.scrim)
+            .borderRadius(Tokens.radiusS)
+            .margin(Tokens.space2)
+            .hitTestBehavior(HitTestMode.None)
+        }
+
+        if (mediaServerItemProgressRatio(this.item) > 0) {
+          Stack({ alignContent: Alignment.Start }) {
+            Row().width('100%').height(3).backgroundColor('#4DFFFFFF')
+            Row()
+              .width(`${Math.round(mediaServerItemProgressRatio(this.item) * 100)}%`)
+              .height(3)
+              .backgroundColor(Tokens.accentOnDark)
+          }
+          .width('100%')
+          .height(3)
+          .hitTestBehavior(HitTestMode.None)
+        }
+      }
+      .width('100%')
+      .aspectRatio(2 / 3)
+      .backgroundColor(Tokens.surface)
+      .borderRadius(Tokens.radiusM)
+      .clip(true)
+
+      Text(this.item.name)
+        .fontSize(Tokens.fontBody)
+        .fontColor(Tokens.text)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .scale({ x: this.pressed ? 0.97 : 1, y: this.pressed ? 0.97 : 1 })
+    .animation({ curve: Motion.springQuick })
+    .onTouch((event: TouchEvent): void => {
+      if (event.type === TouchType.Down) this.pressed = true;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressed = false;
+    })
+    .onVisibleAreaChange([0.01], (visible: boolean): void => {
+      if (visible) this.requestImage();
+    })
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.onTap(this.item, this.imagePath.length > 0 ? this.imagePath : undefined))
+  }
+}
+
+@Component
+struct MediaServerLibraryCard {
+  lib: MediaServerLibrary = { id: '', name: '', collectionType: '' };
+  browser: MediaServerBrowser = new MediaServerBrowser();
+  serverId: string = '';
+  onTap: (lib: MediaServerLibrary) => void = () => {};
+  @State private imagePath: string = '';
+  @State private pressed: boolean = false;
+  private requested: boolean = false;
+  private alive: boolean = true;
+
+  aboutToAppear(): void {
+    this.alive = true;
+    const hit: string | undefined = this.browser.peekImagePath(this.lib.id, 'Primary', 600, this.lib.primaryImageTag, this.serverId);
+    if (hit !== undefined) this.imagePath = hit;
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
+
+  private requestImage(): void {
+    const tag: string | undefined = this.lib.primaryImageTag;
+    if (this.requested || this.imagePath.length > 0 || tag === undefined || tag.length === 0) return;
+    if (!this.browser.ownsServer(this.serverId)) return;
+    this.requested = true;
+    const serverId: string = this.serverId;
+    void this.browser.resolveImage(this.lib.id, 'Primary', 600, tag).then((path: string | undefined): void => {
+      if (!this.alive || this.serverId !== serverId || path === undefined) return;
+      this.imagePath = path;
+    });
+  }
+
+  build() {
+    Column({ space: Tokens.space2 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.imagePath.length > 0) {
+          Image(fileUri.getUriFromPath(this.imagePath))
+            .sourceSize({ width: 600, height: 338 })
+            .draggable(false)
+            .interpolation(ImageInterpolation.High)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Cover)
+        } else {
+          SymbolGlyph(this.lib.collectionType === 'folders' ? $r('sys.symbol.folder_fill') : $r('sys.symbol.video_fill'))
+            .fontSize(36)
+            .fontColor([Tokens.accent])
+        }
+      }
+      .width('100%')
+      .aspectRatio(16 / 9)
+      .backgroundColor(Tokens.surface)
+      .borderRadius(Tokens.radiusM)
+      .clip(true)
+
+      Text(this.lib.name)
+        .fontSize(Tokens.fontBody)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Tokens.text)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .scale({ x: this.pressed ? 0.97 : 1, y: this.pressed ? 0.97 : 1 })
+    .animation({ curve: Motion.springQuick })
+    .onTouch((event: TouchEvent): void => {
+      if (event.type === TouchType.Down) this.pressed = true;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressed = false;
+    })
+    .onVisibleAreaChange([0.01], (visible: boolean): void => {
+      if (visible) this.requestImage();
+    })
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.onTap(this.lib))
+  }
+}
+
 @Component
 export struct MediaServerBrowseContent {
   @Prop @Watch('onServerPropChanged') server: SavedServer = DEFAULT_SERVER;
@@ -89,17 +379,17 @@ export struct MediaServerBrowseContent {
   @State private moreMenuShown: boolean = false;
   @State private widthVp: number = initialWidthVp();
   @State private barHeight: number = 0;
-  @State private imageVersion: number = 0;
   @State private pressedId: string = '';
   @State private pulse: number = 1;
 
-  private readonly imagePaths: Map<string, string> = new Map<string, string>();
-  private readonly requestedImages: Set<string> = new Set<string>();
+  private readonly itemsSource: MediaServerItemsDataSource = new MediaServerItemsDataSource();
   private readonly gridScroller: Scroller = new Scroller();
   private alive: boolean = true;
   private lastServerId: string = '';
   private sessionSeq: number = 0;
   private listSeq: number = 0;
+  private restored: boolean = false;
+  private pendingScrollOffset: number = 0;
 
   private readonly handleBack: () => boolean = (): boolean => {
     if (this.isCompactTools() && this.searchExpanded) {
@@ -118,10 +408,12 @@ export struct MediaServerBrowseContent {
     this.barHeight = this.topInset + Tokens.space3 + HEADER_VP;
     this.onBackHandlerChanged(this.handleBack, true);
     this.lastServerId = this.server.id;
+    this.restored = this.restoreViewState(this.server.id);
     void this.openServerSession(false);
   }
 
   aboutToDisappear(): void {
+    this.saveViewState(this.lastServerId);
     this.alive = false;
     this.clearSearchTimer();
     this.onBackHandlerChanged(this.handleBack, false);
@@ -129,9 +421,56 @@ export struct MediaServerBrowseContent {
 
   private onServerPropChanged(): void {
     if (this.server.id === this.lastServerId) return;
+    this.saveViewState(this.lastServerId);
     this.lastServerId = this.server.id;
     this.resetBrowseState();
+    this.restored = this.restoreViewState(this.server.id);
     void this.openServerSession(false);
+  }
+
+  private saveViewState(serverId: string): void {
+    if (serverId.length === 0 || this.status !== 'ready') return;
+    let scroll: number = this.pendingScrollOffset;
+    if (this.stack.length > 0) {
+      try {
+        scroll = this.gridScroller.currentOffset().yOffset;
+      } catch (_) {
+        // Scroller not attached yet.
+      }
+    } else {
+      scroll = 0;
+    }
+    const state: MediaServerViewState = {
+      stack: this.stack.map((level: MediaServerStackLevel): MediaServerViewStackItem => ({
+        kind: level.kind, id: level.id, title: level.title, collectionType: level.collectionType
+      })),
+      sortOption: this.sortOption,
+      ascending: this.sortAscending,
+      query: this.query,
+      libraries: this.libraries.slice(),
+      items: this.items.slice(),
+      totalCount: this.totalCount,
+      scrollOffset: scroll
+    };
+    MediaLibraryIndex.shared().saveMediaServerViewState(serverId, state);
+  }
+
+  private restoreViewState(serverId: string): boolean {
+    if (serverId.length === 0) return false;
+    const state: MediaServerViewState | undefined = MediaLibraryIndex.shared().getMediaServerViewState(serverId);
+    if (state === undefined || (state.libraries.length === 0 && state.stack.length === 0)) return false;
+    this.stack = state.stack.map((level: MediaServerViewStackItem): MediaServerStackLevel => ({
+      kind: level.kind, id: level.id, title: level.title, collectionType: level.collectionType
+    }));
+    this.sortOption = state.sortOption;
+    this.sortAscending = state.ascending;
+    this.query = state.query;
+    this.libraries = state.libraries.slice();
+    this.setItems(state.items);
+    this.totalCount = state.totalCount;
+    this.status = 'ready';
+    this.pendingScrollOffset = state.scrollOffset > 0 && state.stack.length > 0 ? state.scrollOffset : 0;
+    return true;
   }
 
   private onReloadRevisionChanged(): void {
@@ -143,15 +482,18 @@ export struct MediaServerBrowseContent {
     this.clearSearchTimer();
     this.stack = [];
     this.libraries = [];
-    this.items = [];
+    this.setItems([]);
     this.totalCount = 0;
     this.query = '';
     this.searchExpanded = false;
     this.loadingItems = false;
     this.loadingMore = false;
-    this.imagePaths.clear();
-    this.requestedImages.clear();
-    this.imageVersion += 1;
+    this.pendingScrollOffset = 0;
+  }
+
+  private setItems(next: ReadonlyArray<MediaServerItem>): void {
+    this.items = next.slice();
+    this.itemsSource.reset(next);
   }
 
   private clearSearchTimer(): void {
@@ -162,15 +504,20 @@ export struct MediaServerBrowseContent {
     if (this.server.id.length === 0) return;
     const seq: number = ++this.sessionSeq;
     const serverId: string = this.server.id;
+    const silent: boolean = this.restored && !forceReopen;
+    this.restored = false;
+    if (forceReopen) {
+      this.browser.invalidateServer(serverId);
+    }
     if (!forceReopen && this.browser.ownsServer(serverId)) {
-      this.status = 'loading';
+      if (!silent) this.status = 'loading';
       try {
         const libs: ReadonlyArray<MediaServerLibrary> = await this.browser.listLibraries(false);
         if (!this.alive || seq !== this.sessionSeq) return;
         this.libraries = libs.slice();
         this.status = 'ready';
         if (this.stack.length > 0) {
-          void this.loadCurrentLevel(true);
+          void this.loadCurrentLevel(!silent, false, silent);
         }
         return;
       } catch (error) {
@@ -182,7 +529,7 @@ export struct MediaServerBrowseContent {
       }
     }
 
-    this.status = 'loading';
+    if (!silent) this.status = 'loading';
     this.errorMessage = '';
     const result: MediaServerOpenResult = await this.browser.open(this.server);
     if (!this.alive || seq !== this.sessionSeq) return;
@@ -201,7 +548,7 @@ export struct MediaServerBrowseContent {
       this.libraries = libs.slice();
       this.status = 'ready';
       if (this.stack.length > 0) {
-        void this.loadCurrentLevel(true);
+        void this.loadCurrentLevel(!silent, false, silent);
       }
     } catch (error) {
       if (!this.alive || seq !== this.sessionSeq) return;
@@ -257,10 +604,11 @@ export struct MediaServerBrowseContent {
     this.searchExpanded = false;
     if (this.stack.length <= 1) {
       this.stack = [];
-      this.items = [];
+      this.setItems([]);
       this.totalCount = 0;
       this.loadingItems = false;
       this.loadingMore = false;
+      this.saveViewState(this.server.id);
       return;
     }
     this.stack = this.stack.slice(0, this.stack.length - 1);
@@ -273,23 +621,27 @@ export struct MediaServerBrowseContent {
     this.query = '';
     this.searchExpanded = false;
     this.stack = [];
-    this.items = [];
+    this.setItems([]);
     this.totalCount = 0;
     this.loadingItems = false;
     this.loadingMore = false;
+    this.saveViewState(this.server.id);
   }
 
-  private async loadCurrentLevel(reset: boolean): Promise<void> {
+  private async loadCurrentLevel(reset: boolean, force: boolean = false, keepVisible: boolean = false): Promise<void> {
     const level: MediaServerStackLevel | undefined = this.currentLevel();
     if (level === undefined) return;
     const seq: number = ++this.listSeq;
-    if (reset) {
+    const replaceAll: boolean = reset || keepVisible;
+    if (keepVisible) {
+      this.loadingMore = false;
+    } else if (reset) {
       this.loadingItems = true;
       this.loadingMore = false;
-      this.items = [];
+      this.setItems([]);
       this.totalCount = 0;
     }
-    const startIndex: number = reset ? 0 : this.items.length;
+    const startIndex: number = replaceAll ? 0 : this.items.length;
     const trimmedQuery: string = this.query.trim();
     const isTypedLibrary: boolean =
       level.kind === 'library' && (level.collectionType === 'movies' || level.collectionType === 'tvshows');
@@ -300,24 +652,32 @@ export struct MediaServerBrowseContent {
         searchTerm: trimmedQuery.length > 0 ? trimmedQuery : undefined,
         sort: this.sortOption,
         ascending: this.sortAscending,
-        recursive: trimmedQuery.length > 0 ? true : (isTypedLibrary ? false : undefined)
-      });
+        recursive: trimmedQuery.length > 0 ? true : (isTypedLibrary ? false : undefined),
+        onRevalidated: (fresh: MediaServerListItemsResult): void => {
+          if (!this.alive || seq !== this.listSeq || !replaceAll) return;
+          this.setItems(fresh.items);
+          this.totalCount = fresh.totalCount;
+        }
+      }, force);
       if (!this.alive || seq !== this.listSeq) return;
-      if (reset) {
-        this.items = page.items.slice();
+      if (replaceAll) {
+        this.setItems(page.items);
         this.totalCount = page.totalCount;
       } else if (page.items.length === 0) {
         this.totalCount = this.items.length;
       } else {
         const merged: Array<MediaServerItem> = this.items.slice();
+        const fresh: Array<MediaServerItem> = [];
         const existingIds: Set<string> = new Set<string>(merged.map((it: MediaServerItem): string => it.id));
         for (const entry of page.items) {
           if (!existingIds.has(entry.id)) {
             merged.push(entry);
+            fresh.push(entry);
             existingIds.add(entry.id);
           }
         }
         this.items = merged;
+        this.itemsSource.append(fresh);
         this.totalCount = page.totalCount;
       }
       this.status = 'ready';
@@ -333,6 +693,7 @@ export struct MediaServerBrowseContent {
       if (this.alive && seq === this.listSeq) {
         this.loadingItems = false;
         this.loadingMore = false;
+        this.saveViewState(this.server.id);
       }
     }
   }
@@ -357,9 +718,10 @@ export struct MediaServerBrowseContent {
         if (this.alive) {
           this.libraries = libs.slice();
           this.status = 'ready';
+          this.saveViewState(this.server.id);
         }
       } else {
-        await this.loadCurrentLevel(true);
+        await this.loadCurrentLevel(true, true);
       }
     } catch (error) {
       if (this.alive) {
@@ -417,23 +779,6 @@ export struct MediaServerBrowseContent {
     }
   }
 
-  private requestImage(itemId: string, maxWidth: number, tag?: string): void {
-    if (tag === undefined || tag.length === 0) return;
-    const key: string = `${itemId}|${maxWidth}|${tag}`;
-    if (this.requestedImages.has(key)) return;
-    this.requestedImages.add(key);
-    const serverId: string = this.server.id;
-    void this.browser.resolveImage(itemId, 'Primary', maxWidth, tag).then((path: string | undefined): void => {
-      if (!this.alive || this.server.id !== serverId || path === undefined) return;
-      this.imagePaths.set(itemId, path);
-      this.imageVersion += 1;
-    });
-  }
-
-  private imagePathOf(itemId: string): string | undefined {
-    return this.imageVersion >= 0 ? this.imagePaths.get(itemId) : undefined;
-  }
-
   private isCompactTools(): boolean {
     const leading: number = (this.showBack || this.stack.length > 0 ? HEADER_VP + Tokens.space3 : 0) +
       (this.showSidebarButton ? HEADER_VP + Tokens.space3 : 0);
@@ -463,28 +808,6 @@ export struct MediaServerBrowseContent {
     return parts.join(' ');
   }
 
-  private itemBadge(item: MediaServerItem): string | undefined {
-    if (item.type === 'BoxSet') return '合集';
-    if (item.type === 'Folder') return '文件夹';
-    if (item.type === 'Series') {
-      if (item.userData.played) return '已看完';
-      const unplayed: number | undefined = item.userData.unplayedItemCount;
-      if (unplayed !== undefined && unplayed > 0) return `未看 ${unplayed} 集`;
-      return undefined;
-    }
-    if (item.userData.played) return '已看完';
-    return undefined;
-  }
-
-  private itemProgressRatio(item: MediaServerItem): number {
-    if (item.type === 'Series' || item.type === 'BoxSet' || item.type === 'Folder') return 0;
-    if (item.userData.played || item.userData.playbackPositionMs <= 0) return 0;
-    if (item.runTimeMs > 0) {
-      return Math.min(1, Math.max(0.04, item.userData.playbackPositionMs / item.runTimeMs));
-    }
-    return 0.05;
-  }
-
   private headerTitle(): string {
     const level: MediaServerStackLevel | undefined = this.currentLevel();
     return level !== undefined ? level.title : this.server.name;
@@ -505,12 +828,12 @@ export struct MediaServerBrowseContent {
     return `${this.server.id}/${this.stack.map((level: MediaServerStackLevel): string => level.id).join('/')}`;
   }
 
-  private handleItemTap(item: MediaServerItem): void {
+  private handleItemTap(item: MediaServerItem, posterFile?: string): void {
     if (item.type === 'BoxSet' || item.type === 'Folder') {
       this.enterContainer(item);
       return;
     }
-    this.onOpenDetail(item, this.imagePaths.get(item.id));
+    this.onOpenDetail(item, posterFile);
   }
 
   private handleTopBack(): void {
@@ -714,150 +1037,6 @@ export struct MediaServerBrowseContent {
     })
   }
 
-  @Builder
-  private libraryCard(lib: MediaServerLibrary) {
-    Column({ space: Tokens.space2 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        if (this.imagePathOf(lib.id) !== undefined) {
-          Image(fileUri.getUriFromPath(this.imagePathOf(lib.id) as string))
-            .sourceSize({ width: 600, height: 338 })
-            .draggable(false)
-            .interpolation(ImageInterpolation.High)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Cover)
-        } else {
-          SymbolGlyph(lib.collectionType === 'folders' ? $r('sys.symbol.folder_fill') : $r('sys.symbol.video_fill'))
-            .fontSize(36)
-            .fontColor([Tokens.accent])
-        }
-      }
-      .width('100%')
-      .aspectRatio(16 / 9)
-      .backgroundColor(Tokens.surface)
-      .borderRadius(Tokens.radiusM)
-      .clip(true)
-
-      Text(lib.name)
-        .fontSize(Tokens.fontBody)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Tokens.text)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .scale({ x: this.pressedId === lib.id ? 0.97 : 1, y: this.pressedId === lib.id ? 0.97 : 1 })
-    .animation({ curve: Motion.springQuick })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) this.pressedId = lib.id;
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressedId = '';
-    })
-    .onVisibleAreaChange([0.01], (visible: boolean): void => {
-      if (visible) this.requestImage(lib.id, 600, lib.primaryImageTag);
-    })
-    .focusable(true)
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick((): void => this.enterLibrary(lib))
-  }
-
-  @Builder
-  private posterCard(item: MediaServerItem) {
-    Column({ space: Tokens.space2 }) {
-      Stack({ alignContent: Alignment.BottomStart }) {
-        if (this.imagePathOf(item.id) !== undefined) {
-          Image(fileUri.getUriFromPath(this.imagePathOf(item.id) as string))
-            .sourceSize({ width: 500, height: 750 })
-            .draggable(false)
-            .interpolation(ImageInterpolation.High)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Cover)
-            .borderRadius(Tokens.radiusM)
-            .clip(true)
-            .sharedTransition(`poster-ms-${this.server.id}-${item.id}`, { duration: 360, curve: Curve.Friction })
-        } else {
-          Column() {
-            SymbolGlyph(item.type === 'Folder' || item.type === 'BoxSet'
-              ? $r('sys.symbol.folder_fill')
-              : $r('sys.symbol.video_fill'))
-              .fontSize(item.type === 'Folder' || item.type === 'BoxSet' ? 42 : 32)
-              .fontColor([item.type === 'Folder' || item.type === 'BoxSet' ? Tokens.accent : Tokens.textSecondary])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
-        }
-
-        if (item.userData.played) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-              .fontSize(20)
-              .fontColor([Tokens.accentOnDark])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.End)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-          .hitTestBehavior(HitTestMode.None)
-        }
-
-        if (this.itemBadge(item) !== undefined && !item.userData.played) {
-          Text(this.itemBadge(item) as string)
-            .fontSize(Tokens.fontCaption)
-            .fontColor(Color.White)
-            .padding({ left: Tokens.space2, right: Tokens.space2, top: Tokens.space1, bottom: Tokens.space1 })
-            .backgroundColor(Tokens.scrim)
-            .borderRadius(Tokens.radiusS)
-            .margin(Tokens.space2)
-            .hitTestBehavior(HitTestMode.None)
-        }
-
-        if (this.itemProgressRatio(item) > 0) {
-          Stack({ alignContent: Alignment.Start }) {
-            Row().width('100%').height(3).backgroundColor('#4DFFFFFF')
-            Row()
-              .width(`${Math.round(this.itemProgressRatio(item) * 100)}%`)
-              .height(3)
-              .backgroundColor(Tokens.accentOnDark)
-          }
-          .width('100%')
-          .height(3)
-          .hitTestBehavior(HitTestMode.None)
-        }
-      }
-      .width('100%')
-      .aspectRatio(2 / 3)
-      .backgroundColor(Tokens.surface)
-      .borderRadius(Tokens.radiusM)
-      .clip(true)
-
-      Text(item.name)
-        .fontSize(Tokens.fontBody)
-        .fontColor(Tokens.text)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .scale({ x: this.pressedId === item.id ? 0.97 : 1, y: this.pressedId === item.id ? 0.97 : 1 })
-    .animation({ curve: Motion.springQuick })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) this.pressedId = item.id;
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressedId = '';
-    })
-    .onVisibleAreaChange([0.01], (visible: boolean): void => {
-      if (visible) this.requestImage(item.id, 500, item.primaryImageTag);
-    })
-    .focusable(true)
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick((): void => this.handleItemTap(item))
-  }
-
   private skeletonIndices(): Array<number> {
     const out: Array<number> = [];
     for (let i: number = 0; i < SKELETON_COUNT; i++) out.push(i);
@@ -921,7 +1100,12 @@ export struct MediaServerBrowseContent {
       Grid() {
         ForEach(this.libraries.slice(), (lib: MediaServerLibrary) => {
           GridItem() {
-            this.libraryCard(lib)
+            MediaServerLibraryCard({
+              lib: lib,
+              browser: this.browser,
+              serverId: this.server.id,
+              onTap: (l: MediaServerLibrary): void => this.enterLibrary(l)
+            })
           }
         }, (lib: MediaServerLibrary): string => lib.id)
       }
@@ -965,11 +1149,16 @@ export struct MediaServerBrowseContent {
       .justifyContent(FlexAlign.Center)
     } else {
       Grid(this.gridScroller) {
-        ForEach(this.items.slice(), (item: MediaServerItem) => {
+        LazyForEach(this.itemsSource, (item: MediaServerItem) => {
           GridItem() {
-            this.posterCard(item)
+            MediaServerPosterCard({
+              item: item,
+              browser: this.browser,
+              serverId: this.server.id,
+              onTap: (it: MediaServerItem, posterFile?: string): void => this.handleItemTap(it, posterFile)
+            })
           }
-        }, (item: MediaServerItem): string => `${item.id}|${item.userData.played ? 1 : 0}|${item.userData.playbackPositionMs}|${item.userData.unplayedItemCount ?? -1}`)
+        }, (item: MediaServerItem): string => `${this.server.id}|${this.itemsSource.keyOf(item)}`)
 
         if (this.loadingMore) {
           GridItem() {
@@ -996,6 +1185,13 @@ export struct MediaServerBrowseContent {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Off)
+      .onAppear((): void => {
+        if (this.pendingScrollOffset > 0) {
+          const offset: number = this.pendingScrollOffset;
+          this.pendingScrollOffset = 0;
+          this.gridScroller.scrollTo({ xOffset: 0, yOffset: offset });
+        }
+      })
       .onReachEnd((): void => {
         this.loadMoreIfNeeded();
       })

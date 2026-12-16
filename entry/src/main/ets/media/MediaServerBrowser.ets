@@ -13,6 +13,42 @@ import { MediaServerClient, MediaServerItemsQuery } from './MediaServerClient';
 import { copyMediaServerItemsToLocal } from './MediaServerCopy';
 import { MediaServerImageCache } from './MediaServerImageCache';
 import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from './MediaServerPlaybackLease';
+import { MediaLibraryIndex } from '../data/MediaLibraryIndex';
+import {
+  CachedMediaServerList,
+  MEDIA_SERVER_LIST_FRESH_TTL_MS,
+  isFreshTimestamp,
+  mediaServerListCacheKey
+} from '../data/MediaLibraryIndexModel';
+
+const MAX_RETAINED_SERVER_SESSIONS: number = 6;
+
+interface MediaServerSessionCache {
+  server: SavedServer;
+  token: string;
+  libraries: ReadonlyArray<MediaServerLibrary> | undefined;
+  detail: Map<string, MediaServerItem>;
+  seasons: Map<string, ReadonlyArray<MediaServerItem>>;
+  episodes: Map<string, ReadonlyArray<MediaServerItem>>;
+}
+
+function parseCachedItems(json: string): Array<MediaServerItem> | undefined {
+  try {
+    const parsed: Object = JSON.parse(json) as Object;
+    return Array.isArray(parsed) ? parsed as Array<MediaServerItem> : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function parseCachedLibraries(json: string): Array<MediaServerLibrary> | undefined {
+  try {
+    const parsed: Object = JSON.parse(json) as Object;
+    return Array.isArray(parsed) ? parsed as Array<MediaServerLibrary> : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
 
 export type MediaServerSortOption = 'name' | 'dateAdded' | 'premiereDate' | 'rating';
 
@@ -32,6 +68,8 @@ export interface MediaServerListItemsOptions {
   readonly sort?: MediaServerSortOption;
   readonly ascending?: boolean;
   readonly recursive?: boolean;
+  /** Called with fresh data when a stale cached first page was returned and background revalidation succeeded. */
+  readonly onRevalidated?: (result: MediaServerListItemsResult) => void;
 }
 
 export interface MediaServerListItemsResult {
@@ -67,11 +105,12 @@ export class MediaServerBrowser {
   private currentToken: string = '';
   private generation: number = 0;
   private librariesCache: ReadonlyArray<MediaServerLibrary> | undefined;
-  private readonly detailCache: Map<string, MediaServerItem> = new Map<string, MediaServerItem>();
-  private readonly seasonsCache: Map<string, ReadonlyArray<MediaServerItem>> =
+  private detailCache: Map<string, MediaServerItem> = new Map<string, MediaServerItem>();
+  private seasonsCache: Map<string, ReadonlyArray<MediaServerItem>> =
     new Map<string, ReadonlyArray<MediaServerItem>>();
-  private readonly episodesCache: Map<string, ReadonlyArray<MediaServerItem>> =
+  private episodesCache: Map<string, ReadonlyArray<MediaServerItem>> =
     new Map<string, ReadonlyArray<MediaServerItem>>();
+  private readonly sessions: Map<string, MediaServerSessionCache> = new Map<string, MediaServerSessionCache>();
   private searchTimer: number = -1;
 
   constructor(cacheDir?: string, client?: MediaServerClient, vault?: CredentialVault) {
@@ -98,7 +137,20 @@ export class MediaServerBrowser {
 
   async open(server: SavedServer): Promise<MediaServerOpenResult> {
     const gen: number = ++this.generation;
-    this.clearSessionState();
+    this.stashCurrentSession();
+    const retained: MediaServerSessionCache | undefined = this.sessions.get(server.id);
+    if (retained !== undefined) {
+      this.sessions.delete(server.id);
+      if (JSON.stringify(retained.server) === JSON.stringify(server) && retained.token.length > 0) {
+        this.currentServer = retained.server;
+        this.currentToken = retained.token;
+        this.librariesCache = retained.libraries;
+        this.detailCache = retained.detail;
+        this.seasonsCache = retained.seasons;
+        this.episodesCache = retained.episodes;
+        return 'ok';
+      }
+    }
     const userId: string | undefined = server.serverUserId;
     if (userId === undefined || userId.trim().length === 0) {
       return 'needs-password';
@@ -118,6 +170,7 @@ export class MediaServerBrowser {
       this.currentServer = server;
       this.currentToken = token;
       this.librariesCache = libraries;
+      void this.saveCachedList(server.id, 'libraries', '', '', '', JSON.stringify(libraries), libraries.length);
       return 'ok';
     } catch (error) {
       if (gen !== this.generation) {
@@ -136,19 +189,75 @@ export class MediaServerBrowser {
     if (!forceRefresh && this.librariesCache !== undefined) {
       return this.librariesCache;
     }
+    if (!forceRefresh) {
+      const cached: CachedMediaServerList | undefined = await this.loadCachedList(server.id, 'libraries', '', '', '');
+      const libs: Array<MediaServerLibrary> | undefined =
+        cached !== undefined ? parseCachedLibraries(cached.itemsJson) : undefined;
+      if (cached !== undefined && libs !== undefined && this.currentServer?.id === server.id) {
+        this.librariesCache = libs;
+        if (!isFreshTimestamp(cached.updatedAt, MEDIA_SERVER_LIST_FRESH_TTL_MS)) {
+          void this.fetchLibraries(server, token, false).catch((): void => {});
+        }
+        return libs;
+      }
+    }
+    return this.fetchLibraries(server, token, true);
+  }
+
+  private async fetchLibraries(server: SavedServer, token: string, rethrow: boolean): Promise<ReadonlyArray<MediaServerLibrary>> {
     try {
       const libs: ReadonlyArray<MediaServerLibrary> = await this.client.listLibraries(server, token);
       if (this.currentServer?.id === server.id) {
         this.librariesCache = libs;
       }
+      void this.saveCachedList(server.id, 'libraries', '', '', '', JSON.stringify(libs), libs.length);
       return libs;
     } catch (error) {
       this.handleAuthFailure(error as Object);
-      throw error instanceof Error ? error : new Error('MEDIA_SERVER_ERROR');
+      if (rethrow) {
+        throw error instanceof Error ? error : new Error('MEDIA_SERVER_ERROR');
+      }
+      return [];
     }
   }
 
-  async listItems(parentId: string, options: MediaServerListItemsOptions): Promise<MediaServerListItemsResult> {
+  private async loadCachedList(
+    serverId: string, kind: string, parentId: string, sortKey: string, queryKey: string
+  ): Promise<CachedMediaServerList | undefined> {
+    try {
+      return await MediaLibraryIndex.shared().loadMediaServerList(
+        mediaServerListCacheKey(serverId, kind, parentId, sortKey, queryKey));
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private async saveCachedList(
+    serverId: string, kind: string, parentId: string, sortKey: string, queryKey: string,
+    itemsJson: string, totalCount: number
+  ): Promise<void> {
+    try {
+      await MediaLibraryIndex.shared().saveMediaServerList({
+        cacheKey: mediaServerListCacheKey(serverId, kind, parentId, sortKey, queryKey),
+        serverId: serverId,
+        kind: kind,
+        parentId: parentId,
+        sortKey: sortKey,
+        queryKey: queryKey,
+        itemsJson: itemsJson,
+        totalCount: totalCount,
+        updatedAt: Date.now()
+      });
+    } catch (_) {
+      // Cache is best-effort.
+    }
+  }
+
+  async listItems(
+    parentId: string,
+    options: MediaServerListItemsOptions,
+    forceRefresh: boolean = false
+  ): Promise<MediaServerListItemsResult> {
     const server: SavedServer = this.requireServer('listItems');
     const token: string = this.currentToken;
     const sort: MediaServerSortOption = options.sort ?? 'name';
@@ -164,11 +273,50 @@ export class MediaServerBrowser {
       sortOrder: ascending ? 'Ascending' : 'Descending',
       recursive: options.recursive ?? (trimmedSearch !== undefined ? true : undefined)
     };
+    const cacheable: boolean = options.startIndex === 0 && trimmedSearch === undefined;
+    const sortKey: string = `${sort}|${ascending ? 1 : 0}|${options.recursive === undefined ? '' : (options.recursive ? 1 : 0)}|${options.limit}`;
+    if (cacheable && !forceRefresh) {
+      const cached: CachedMediaServerList | undefined = await this.loadCachedList(server.id, 'items', parentId, sortKey, '');
+      const cachedItems: Array<MediaServerItem> | undefined =
+        cached !== undefined ? parseCachedItems(cached.itemsJson) : undefined;
+      if (cached !== undefined && cachedItems !== undefined && this.currentServer?.id === server.id) {
+        if (!isFreshTimestamp(cached.updatedAt, MEDIA_SERVER_LIST_FRESH_TTL_MS)) {
+          const onRevalidated: ((result: MediaServerListItemsResult) => void) | undefined = options.onRevalidated;
+          void this.fetchItemsPage(server, token, query, parentId, sortKey, true).then(
+            (fresh: MediaServerListItemsResult | undefined): void => {
+              if (fresh !== undefined && onRevalidated !== undefined) {
+                onRevalidated(fresh);
+              }
+            });
+        }
+        return { items: cachedItems, totalCount: cached.totalCount };
+      }
+    }
+    const page: MediaServerListItemsResult | undefined =
+      await this.fetchItemsPage(server, token, query, parentId, sortKey, !cacheable ? undefined : false);
+    return page as MediaServerListItemsResult;
+  }
+
+  /** save: true/false = persist first page, undefined = no caching. Throws unless swallow is true (background). */
+  private async fetchItemsPage(
+    server: SavedServer,
+    token: string,
+    query: MediaServerItemsQuery,
+    parentId: string,
+    sortKey: string,
+    background: boolean | undefined
+  ): Promise<MediaServerListItemsResult | undefined> {
     try {
       const page: MediaServerItemsPage = await this.client.listItems(server, token, query);
+      if (background !== undefined) {
+        void this.saveCachedList(server.id, 'items', parentId, sortKey, '', JSON.stringify(page.items), page.totalCount);
+      }
       return { items: page.items, totalCount: page.totalCount };
     } catch (error) {
       this.handleAuthFailure(error as Object);
+      if (background === true) {
+        return undefined;
+      }
       throw error instanceof Error ? error : new Error('MEDIA_SERVER_ERROR');
     }
   }
@@ -255,6 +403,23 @@ export class MediaServerBrowser {
     }
   }
 
+  peekImagePath(
+    itemId: string,
+    kind: 'Primary' | 'Backdrop' | 'Thumb',
+    maxWidth: number,
+    tag?: string,
+    serverId?: string
+  ): string | undefined {
+    const targetServerId: string | undefined = serverId !== undefined && serverId.length > 0
+      ? serverId
+      : this.currentServer?.id;
+    const cache: MediaServerImageCache | undefined = this.imageCache;
+    if (targetServerId === undefined || cache === undefined) {
+      return undefined;
+    }
+    return cache.peek(targetServerId, itemId, kind, maxWidth, tag);
+  }
+
   async resolveImage(
     itemId: string,
     kind: 'Primary' | 'Backdrop' | 'Thumb',
@@ -304,10 +469,52 @@ export class MediaServerBrowser {
     }
   }
 
+  /** Releases the active session but retains its caches (LRU, max 6 servers) for fast re-entry. */
   close(): void {
     this.cancelSearch();
     this.generation += 1;
-    this.clearSessionState();
+    this.stashCurrentSession();
+  }
+
+  /** Drops all retained state for a server (call on server edit/delete or forced re-login). */
+  invalidateServer(serverId: string): void {
+    this.sessions.delete(serverId);
+    if (this.currentServer?.id === serverId) {
+      this.generation += 1;
+      this.clearSessionState();
+    }
+    this.imageCache?.clear();
+    try {
+      MediaLibraryIndex.shared().clearMediaServerViewState(serverId);
+    } catch (_) {
+      // Best-effort.
+    }
+  }
+
+  private stashCurrentSession(): void {
+    const server: SavedServer | undefined = this.currentServer;
+    if (server !== undefined && this.currentToken.length > 0) {
+      this.sessions.delete(server.id);
+      this.sessions.set(server.id, {
+        server: server,
+        token: this.currentToken,
+        libraries: this.librariesCache,
+        detail: this.detailCache,
+        seasons: this.seasonsCache,
+        episodes: this.episodesCache
+      });
+      while (this.sessions.size > MAX_RETAINED_SERVER_SESSIONS) {
+        const keys: Array<string> = Array.from(this.sessions.keys());
+        if (keys.length === 0) break;
+        this.sessions.delete(keys[0]);
+      }
+    }
+    this.currentServer = undefined;
+    this.currentToken = '';
+    this.librariesCache = undefined;
+    this.detailCache = new Map<string, MediaServerItem>();
+    this.seasonsCache = new Map<string, ReadonlyArray<MediaServerItem>>();
+    this.episodesCache = new Map<string, ReadonlyArray<MediaServerItem>>();
   }
 
   private clearSessionState(): void {
@@ -328,6 +535,9 @@ export class MediaServerBrowser {
 
   private handleAuthFailure(error: Object | undefined): void {
     if (isMediaServerAuthError(error)) {
+      if (this.currentServer !== undefined) {
+        this.sessions.delete(this.currentServer.id);
+      }
       this.currentToken = '';
     }
   }

@@ -1,10 +1,9 @@
 import { TouchFeedback } from '../TouchFeedback';
 import { BtSubscriptionService } from '../../media/BtSubscriptionService';
-import { BtSubscriptionRecord, DEFAULT_ANIMEKO_SUBSCRIPTION_URL } from '../../media/BtSubscriptionModel';
+import { BtSubscriptionRecord } from '../../media/BtSubscriptionModel';
 import { sanitizeBtTrackerUrl } from '../../media/TrackerListModel';
 import { Tokens } from '../../theme/Tokens';
 import { GroupCard, RowDivider } from '../GroupCard';
-import { ListRow } from '../ListRow';
 import { SheetDialog } from '../SheetDialog';
 
 @CustomDialog
@@ -72,15 +71,27 @@ export struct BtSubscriptionDialog {
               .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.width('100%').alignItems(HorizontalAlign.Start)
             .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
-        } else {
-          ListRow({ title: '填入 Animeko 社区源', onTap: (): void => { this.input = DEFAULT_ANIMEKO_SUBSCRIPTION_URL; } })
+          RowDivider()
         }
-        RowDivider()
         TextInput({ placeholder: 'https://', text: this.input })
           .type(InputType.URL).maxLength(500).height(Tokens.touchMin)
-          .fontColor(Tokens.text).backgroundColor(Color.Transparent)
+          .fontColor(Tokens.text).fontSize(Tokens.fontBody).backgroundColor(Color.Transparent)
           .accessibilityText('订阅 HTTPS 地址')
           .enabled(!this.saving).onChange((value: string): void => { this.input = value; this.message = ''; })
+      }
+      if (this.editing === undefined) {
+        Column({ space: 6 }) {
+          Text('订阅源是托管 BT RSS 检索规则的 HTTPS JSON 链接，支持 XPlayer Sources v1 规范（兼容 Animeko RSS JSON）。')
+            .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).width('100%')
+          Text('最小格式：顶层包含 schemaVersion: 1 与 sources 数组，每项含 name 和带 {keyword} 占位符的 HTTPS searchUrl。')
+            .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).width('100%')
+        }
+        .width('100%')
+        .padding({ left: Tokens.space3, right: Tokens.space3, top: Tokens.space3, bottom: Tokens.space3 })
+        .margin({ top: Tokens.space2 })
+        .borderRadius(Tokens.radiusM)
+        .backgroundColor(Tokens.card)
+        .alignItems(HorizontalAlign.Start)
       }
       if (this.saving || this.message.length > 0) {
         Text(this.saving ? (this.editing !== undefined ? '正在刷新订阅…' : '正在读取订阅…') : this.message)
@@ -88,7 +99,7 @@ export struct BtSubscriptionDialog {
           .fontSize(Tokens.fontCaption).fontColor(this.saving ? Tokens.textSecondary : Tokens.danger)
       }
       if (this.editing !== undefined) {
-        Button('删除订阅源', { type: ButtonType.Capsule })
+        Button('删除订阅源', { type: ButtonType.Capsule, stateEffect: false })
           .attributeModifier(new TouchFeedback(this.getUIContext()))
           .width('100%').height(Tokens.touchMin).margin({ top: Tokens.space2 })
           .backgroundColor(Tokens.card).fontColor(Tokens.danger)

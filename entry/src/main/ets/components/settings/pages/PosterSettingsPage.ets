@@ -15,7 +15,6 @@ export struct PosterSettingsPage {
   @Prop tmdbImageBaseUrl: string = DEFAULT_TMDB_IMAGE_BASE;
   @Prop tmdbKeySet: boolean = false;
   @Prop tmdbTestStatus: string = '';
-  @Prop posterCacheText: string = '';
   @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   onChoice: (choice: SettingsChoice) => void = () => {};
@@ -24,8 +23,6 @@ export struct PosterSettingsPage {
   openApiUrlDialog: () => void = () => {};
   openImageUrlDialog: () => void = () => {};
   testTmdbConnection: () => void = () => {};
-  confirmClearPosters: () => void = () => {};
-  confirmClearPosterMatches: () => void = () => {};
 
   build() {
     List({ space: 0 }) {
@@ -38,6 +35,13 @@ export struct PosterSettingsPage {
         }
       }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
       .borderRadius(20).backgroundColor(Tokens.card).clip(true)
+      ListItem() {
+        Text('本地目录与 WebDAV / SMB / FTP 开启海报墙后需配置 TMDB 凭据；Jellyfin / Emby 媒体服务器直接复用服务器自带海报，无需额外配置。')
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.textSecondary)
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 10 })
+      }
       if (this.posterWall) {
         settingsGroupHeader('TMDB 连接')
         ListItemGroup() {
@@ -62,12 +66,6 @@ export struct PosterSettingsPage {
           .alignItems(HorizontalAlign.Start)
           .padding({ left: 16, right: 16, top: 10 })
         }
-        settingsGroupHeader('维护')
-        ListItemGroup() {
-          ListItem() { ListRow({ title: '清除海报缓存', trailing: this.posterCacheText, action: true, onTap: () => this.confirmClearPosters() }) }
-          ListItem() { ListRow({ title: '清除手动海报匹配', action: true, danger: true, onTap: () => this.confirmClearPosterMatches() }) }
-        }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
-        .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }
     }.width('100%').height('100%').padding({ left: 16, right: 16 }).contentStartOffset(this.topClearance).contentEndOffset(this.bottomClearance).scrollBar(BarState.Off).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
   }

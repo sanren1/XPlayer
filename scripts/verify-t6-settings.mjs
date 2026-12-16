@@ -60,8 +60,8 @@ assert.match(panel, /this\.audioLang0 = levelIndex\(audioPriority, 0, AUDIO_LANG
 assert.match(panel, /this\.subLang2 = levelIndex\(subtitlePriority, 2, SUBTITLE_LANGUAGES\)/);
 assert.match(panel, /withPreferences\(this\.settings, \{[\s\S]*?\baudioLanguagePriority,\s*subtitleLanguagePriority\b/);
 assert.match(panel, /GPL-3\.0/);
-// Seven categories, grouped per the settings design.
-assert.match(panel, /CATEGORY_TITLES: string\[\] = \['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与关于'\]/);
+// Eight categories, grouped per the settings design.
+assert.match(panel, /CATEGORY_TITLES: string\[\] = \['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与数据', '关于'\]/);
 for (const t of ["SelectRow({ title: '长按倍速'", "SwitchRow({ title: '自动加载外挂字幕'", '清除文件夹记忆', '清除缩略图缓存', '清除播放记录']) assert.ok(panel.includes(t), t);
 assert.match(panel, /const longPressSpeed: number = LONG_PRESS_SPEEDS\[this\.longPressIndex\] \?\? 2;/);
 assert.match(panel, /longPressSpeed === \(this\.settings\.longPressSpeed \?\? 2\)[\s\S]*?this\.onChange\(withPreferences\(this\.settings, \{[\s\S]*?\blongPressSpeed,/);

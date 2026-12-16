@@ -14,6 +14,9 @@ export class PosterCache {
   private readonly dir: string;
   private readonly times: Map<string, number> = new Map<string, number>();
   private loaded: Promise<void> | undefined = undefined;
+  private cachedFiles: Set<string> | undefined = undefined;
+  private cachedFilesLoading: Promise<Set<string>> | undefined = undefined;
+  private fileSetGeneration: number = 0;
   private flushTimer: number = -1;
   private evictTimer: number = -1;
 
@@ -38,11 +41,62 @@ export class PosterCache {
 
   /** Evicts a few seconds after the last download, so a burst of downloads scans the folder once. */
   scheduleEvict(): void {
+    this.invalidateCachedFiles();
     if (this.evictTimer >= 0) return;
     this.evictTimer = setTimeout((): void => {
       this.evictTimer = -1;
       void this.evict();
     }, EVICT_MS);
+  }
+
+  /** Lazily caches the directory filename set so layout loads avoid repeated fs.listFile scans. */
+  async getCachedFileSet(): Promise<Set<string>> {
+    if (this.cachedFiles !== undefined) {
+      return this.cachedFiles;
+    }
+    if (this.cachedFilesLoading !== undefined) {
+      return await this.cachedFilesLoading;
+    }
+    const gen: number = this.fileSetGeneration;
+    const loader: Promise<Set<string>> = this.readDirectoryFileSet(gen);
+    this.cachedFilesLoading = loader;
+    return await loader;
+  }
+
+  async hasCachedFile(fileName: string): Promise<boolean> {
+    const files: Set<string> = await this.getCachedFileSet();
+    return files.has(fileName);
+  }
+
+  markCachedFile(fileName: string): void {
+    if (this.cachedFiles !== undefined) {
+      this.cachedFiles.add(fileName);
+    }
+  }
+
+  invalidateCachedFiles(): void {
+    this.fileSetGeneration += 1;
+    this.cachedFiles = undefined;
+    this.cachedFilesLoading = undefined;
+  }
+
+  private async readDirectoryFileSet(gen: number): Promise<Set<string>> {
+    const files: Set<string> = new Set<string>();
+    try {
+      if (await fs.access(this.dir)) {
+        const names: Array<string> = await fs.listFile(this.dir);
+        for (const name of names) {
+          files.add(name);
+        }
+      }
+    } catch (_) {
+      // directory absent or unreadable
+    }
+    if (this.fileSetGeneration === gen) {
+      this.cachedFiles = files;
+      this.cachedFilesLoading = undefined;
+    }
+    return files;
   }
 
   /** Bytes used by cached images, or undefined when a complete total cannot be read. */
@@ -67,6 +121,7 @@ export class PosterCache {
     this.evictTimer = -1;
     this.times.clear();
     this.loaded = undefined;
+    this.invalidateCachedFiles();
     try {
       if (await fs.access(this.dir)) await fs.rmdir(this.dir);
     } catch (_) {
@@ -149,6 +204,9 @@ export class PosterCache {
         // already gone
       }
       this.times.delete(name);
+      if (this.cachedFiles !== undefined) {
+        this.cachedFiles.delete(name);
+      }
     }
     if (doomed.length > 0) this.scheduleFlush();
   }

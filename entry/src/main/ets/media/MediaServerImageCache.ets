@@ -31,9 +31,31 @@ export class MediaServerImageCache {
   private readonly limiter: AsyncLimiter = new AsyncLimiter(MAX_CONCURRENT_DOWNLOADS);
   private readonly inFlight: Map<string, Promise<string | undefined>> = new Map<string, Promise<string | undefined>>();
 
+  private readonly peekPaths: Map<string, string> = new Map<string, string>();
+
   constructor(cacheDir: string, client?: MediaServerClient) {
     this.dir = `${cacheDir}/${MEDIA_SERVER_IMAGE_DIR}`;
     this.client = client ?? new MediaServerClient();
+  }
+
+  private static peekKey(serverId: string, itemId: string, kind: string, maxWidth: number, tag?: string): string {
+    const safeWidth: number = Number.isFinite(maxWidth) && maxWidth > 0 ? Math.round(maxWidth) : 400;
+    return `${serverId}|${itemId}|${kind}|${tag ?? ''}|${safeWidth}`;
+  }
+
+  /** Synchronous in-memory lookup of a previously resolved image path. */
+  peek(
+    serverId: string,
+    itemId: string,
+    kind: 'Primary' | 'Backdrop' | 'Thumb',
+    maxWidth: number,
+    tag?: string
+  ): string | undefined {
+    return this.peekPaths.get(MediaServerImageCache.peekKey(serverId, itemId, kind, maxWidth, tag));
+  }
+
+  clear(): void {
+    this.peekPaths.clear();
   }
 
   async resolve(
@@ -54,8 +76,10 @@ export class MediaServerImageCache {
     }
 
     const target: string = `${this.dir}/${fileName}`;
+    const peekKey: string = MediaServerImageCache.peekKey(server.id, itemId, kind, safeWidth, tag);
     try {
       if (await fs.access(target)) {
+        this.peekPaths.set(peekKey, target);
         return target;
       }
     } catch (_) {
@@ -70,6 +94,7 @@ export class MediaServerImageCache {
     const task: Promise<string | undefined> = this.limiter.run(async (): Promise<string | undefined> => {
       try {
         if (await fs.access(target)) {
+          this.peekPaths.set(peekKey, target);
           return target;
         }
       } catch (_) {
@@ -102,6 +127,7 @@ export class MediaServerImageCache {
           await fs.close(file);
         }
         await fs.rename(tmpPath, target);
+        this.peekPaths.set(peekKey, target);
         return target;
       } catch (_) {
         try {

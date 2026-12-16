@@ -5,9 +5,11 @@ import { PictureSettingsPage } from './pages/PictureSettingsPage';
 import { SubtitlesSettingsPage } from './pages/SubtitlesSettingsPage';
 import { PosterSettingsPage } from './pages/PosterSettingsPage';
 import { StorageSettingsPage } from './pages/StorageSettingsPage';
+import { AboutSettingsPage } from './pages/AboutSettingsPage';
 import { BtSettingsPage } from './pages/BtSettingsPage';
-import { DEFAULT_DMHY_BASE_URL, DEFAULT_MIKAN_BASE_URL, DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
+import { DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
 import { common } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
 import { PlaybackHistoryStore } from '../../data/PlaybackHistory';
 import { BtProgressStore } from '../../data/BtProgressStore';
@@ -21,6 +23,7 @@ import { PosterCache } from '../../data/PosterCache';
 import { MediaServerImageCache } from '../../media/MediaServerImageCache';
 import { clearRatingsCache } from '../../data/RatingCache';
 import { PosterLayoutCache } from '../../data/PosterLayoutCache';
+import { MediaLibraryIndex } from '../../data/MediaLibraryIndex';
 import { PosterMatchStore } from '../../data/PosterMatchStore';
 import { TmdbDetailCache } from '../../data/TmdbDetailCache';
 import { clearTmdbKey, loadTmdbKey, saveTmdbKey } from '../../data/TmdbKey';
@@ -149,7 +152,9 @@ export struct SettingsContent {
   @State tmdbTesting: boolean = false;
   private tmdbTestSeq: number = 0;
   private tmdbKeySeq: number = 0;
+  private thumbCacheSeq: number = 0;
   private posterCacheSeq: number = 0;
+  @State private thumbCacheText: string = '';
   @State private posterCacheText: string = '';
   @State private btCacheText: string = '';
   @State private updateChecking: boolean = false;
@@ -177,8 +182,11 @@ export struct SettingsContent {
   openCategory(): void {
     if (!this.visible) return;
     this.syncFromSettings();
-    if (this.category === 4 || this.category === 6) void this.refreshPosterCacheSize();
-    if (this.category === 6) void this.refreshBtCacheSize();
+    if (this.category === 6) {
+      void this.refreshThumbCacheSize();
+      void this.refreshPosterCacheSize();
+      void this.refreshBtCacheSize();
+    }
     if (this.category === 4) void this.refreshKey();
   }
 
@@ -292,6 +300,7 @@ export struct SettingsContent {
     const context: common.UIAbilityContext = host as common.UIAbilityContext;
     await new TmdbDetailCache(context.cacheDir).clear();
     await clearRatingsCache(context.cacheDir);
+    await MediaLibraryIndex.shared().clearPosterLayouts();
     await PosterLayoutCache.of(context.cacheDir).clear();
     await this.posterCache()?.clear();
     await MediaServerImageCache.clearAll(context.cacheDir);
@@ -377,7 +386,58 @@ export struct SettingsContent {
     if (host === undefined) return;
     await clearThumbnailCache((host as common.UIAbilityContext).cacheDir);
     this.onThumbsCleared();
+    void this.refreshThumbCacheSize();
     promptAction.showToast({ message: '已清除' });
+  }
+
+  private async refreshThumbCacheSize(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const seq: number = ++this.thumbCacheSeq;
+    const dir: string = `${(host as common.UIAbilityContext).cacheDir}/thumbs`;
+    let total: number = 0;
+    try {
+      if (await fs.access(dir)) {
+        const entries: Array<string> = await fs.listFile(dir);
+        for (let i: number = 0; i < entries.length; i++) {
+          try {
+            const st: fs.Stat = await fs.stat(`${dir}/${entries[i]}`);
+            if (st.isFile()) total += st.size;
+          } catch (_) {
+            // Entry vanished while scanning.
+          }
+        }
+      }
+      if (seq === this.thumbCacheSeq) this.thumbCacheText = formatCacheSize(total);
+    } catch (_) {
+      if (seq === this.thumbCacheSeq) this.thumbCacheText = '';
+    }
+  }
+
+  private confirmClearAllCaches(): void {
+    this.openConfirmation('清理全部缓存？', (): void => { void this.clearAllCaches(); }, '清理',
+      '清理缩略图、海报索引与 BT 缓冲，保留播放记录与个人匹配。');
+  }
+
+  private async clearAllCaches(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const context: common.UIAbilityContext = host as common.UIAbilityContext;
+    await clearThumbnailCache(context.cacheDir);
+    this.onThumbsCleared();
+    await new TmdbDetailCache(context.cacheDir).clear();
+    await clearRatingsCache(context.cacheDir);
+    await MediaLibraryIndex.shared().clearPosterLayouts();
+    await PosterLayoutCache.of(context.cacheDir).clear();
+    await this.posterCache()?.clear();
+    await MediaServerImageCache.clearAll(context.cacheDir);
+    await trimBtStreamCache(context.cacheDir, 0);
+    await Promise.all([
+      this.refreshThumbCacheSize(),
+      this.refreshPosterCacheSize(),
+      this.refreshBtCacheSize()
+    ]);
+    promptAction.showToast({ message: '已清理全部缓存' });
   }
 
   syncFromSettings(): void {
@@ -701,11 +761,8 @@ export struct SettingsContent {
         tmdbImageBaseUrl: this.tmdbImageBaseUrl,
         tmdbKeySet: this.tmdbKeySet,
         tmdbTestStatus: this.tmdbTestStatus,
-        posterCacheText: this.posterCacheText,
         topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
-        confirmClearPosters: (): void => { this.confirmClearPosters(); },
-        confirmClearPosterMatches: (): void => { this.confirmClearPosterMatches(); },
         onChoice: this.onChoice,
         displayHost: (url: string): string => this.displayHost(url),
         openKeyDialog: (): void => { this.keyDialog.open(); },
@@ -715,8 +772,6 @@ export struct SettingsContent {
       })
     } else if (this.category === 5) {
       BtSettingsPage({
-        mikan: this.settings.mikanBaseUrl ?? DEFAULT_MIKAN_BASE_URL,
-        dmhy: this.settings.dmhyBaseUrl ?? DEFAULT_DMHY_BASE_URL,
         tracker: this.settings.btTrackerListUrl ?? DEFAULT_TRACKER_LIST_URL,
         defaultDownloadDirUri: this.settings.btDefaultDownloadDirUri ?? '',
         cacheLimitMb: this.settings.btStreamCacheLimitMb ?? 2048,
@@ -725,14 +780,37 @@ export struct SettingsContent {
         downloadLimit: this.settings.btDownloadLimitKbps ?? 0,
         enableDht: this.settings.btEnableDht ?? true, enableLsd: this.settings.btEnableLsd ?? true,
         useSystemProxy: this.settings.btUseSystemProxy ?? false,
-        prebufferMb: this.settings.btPrebufferMb ?? 2, narrow: this.narrow, topClearance: this.topClearance, bottomClearance: this.bottomClearance,
-        onPatch: this.onBtChange, onChoice: this.onChoice
+        prebufferMb: this.settings.btPrebufferMb ?? 2,
+        subsection: this.subsection,
+        narrow: this.narrow, topClearance: this.topClearance, bottomClearance: this.bottomClearance,
+        onPatch: this.onBtChange, onChoice: this.onChoice, onSection: this.onSection
       })
     } else if (this.category === 6) {
       StorageSettingsPage({
+        thumbCacheText: this.thumbCacheText,
         posterCacheText: this.posterCacheText,
         btCacheText: this.btCacheText,
         correlationId: this.correlationId,
+        topClearance: this.topClearance,
+        bottomClearance: this.bottomClearance,
+        confirmClearThumbnails: (): void => {
+          this.openConfirmation('清除缩略图缓存？', (): void => { void this.clearThumbnails(); });
+        },
+        confirmClearPosters: (): void => { this.confirmClearPosters(); },
+        confirmClearBtCache: (): void => {
+          this.openConfirmation('清除 BT 在线缓冲？', (): void => { void this.clearBtCache(); });
+        },
+        confirmClearAllCaches: (): void => { this.confirmClearAllCaches(); },
+        confirmClearHistory: (): void => { this.confirmClearHistory(); },
+        confirmClearFolderMemory: (): void => { this.confirmClearFolderMemory(); },
+        confirmClearPosterMatches: (): void => { this.confirmClearPosterMatches(); },
+        confirmClearDiagnostics: (): void => {
+          this.openConfirmation('清空诊断？', (): void => { this.clearDiagnostics(); }, '清空');
+        },
+        confirmResetDefaults: (): void => { this.confirmResetDefaults(); }
+      })
+    } else if (this.category === 7) {
+      AboutSettingsPage({
         subsection: this.subsection,
         topClearance: this.topClearance,
         bottomClearance: this.bottomClearance,
@@ -742,20 +820,7 @@ export struct SettingsContent {
         onSection: this.onSection,
         onCheckUpdate: (): void => { void this.checkUpdateManually(); },
         onAutoCheckUpdateChange: (enabled: boolean): void => { this.setAutoCheckUpdate(enabled); },
-        onOpenHomepage: (): void => { this.openHomepage(); },
-        confirmClearHistory: (): void => { this.confirmClearHistory(); },
-        confirmClearPosters: (): void => { this.confirmClearPosters(); },
-        confirmClearBtCache: (): void => {
-          this.openConfirmation('清除 BT 在线缓冲？', (): void => { void this.clearBtCache(); });
-        },
-        confirmClearFolderMemory: (): void => { this.confirmClearFolderMemory(); },
-        confirmClearThumbnails: (): void => {
-          this.openConfirmation('清除缩略图缓存？', (): void => { void this.clearThumbnails(); });
-        },
-        confirmClearDiagnostics: (): void => {
-          this.openConfirmation('清空诊断？', (): void => { this.clearDiagnostics(); }, '清空');
-        },
-        confirmResetDefaults: (): void => { this.confirmResetDefaults(); }
+        onOpenHomepage: (): void => { this.openHomepage(); }
       })
     }
   }

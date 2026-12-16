@@ -1,9 +1,18 @@
 import { sanitizeBtTrackerUrl } from './TrackerListModel.ts';
 
-export const DEFAULT_ANIMEKO_SUBSCRIPTION_URL: string =
-  'https://raw.githubusercontent.com/MajoSissi/animeko-source/main/dist/all.json';
+export const DEFAULT_XPLAYER_SUBSCRIPTION_URL: string =
+  'https://raw.githubusercontent.com/sanren1/XPlayer-Sources/main/dist/sources.json';
+export const XPLAYER_SUBSCRIPTION_MIRRORS: ReadonlyArray<string> = [
+  'https://fastly.jsdelivr.net/gh/sanren1/XPlayer-Sources@main/dist/sources.json'
+];
+export const DEFAULT_XPLAYER_SUBSCRIPTION_NAME: string = 'XPlayer 官方订阅源';
 export const CUSTOM_SITE_SUBSCRIPTION_ID: string = '__custom_sites__';
 export const MAX_BT_SUBSCRIPTION_BYTES: number = 1024 * 1024;
+
+export interface ParsedBtSubscription {
+  readonly name?: string;
+  readonly rules: Array<BtSourceRule>;
+}
 
 export interface CustomRssSiteUrls {
   readonly searchUrl: string;
@@ -37,15 +46,19 @@ export interface BtSubscriptionState {
   subscriptions: Array<BtSubscriptionRecord>;
   rules: Array<BtSourceRule>;
   builtInEnabled: Record<string, boolean>;
+  defaultSeeded?: boolean;
 }
 
 export function decodeBtSubscriptionState(text: string): BtSubscriptionState {
-  const state: BtSubscriptionState = { subscriptions: [], rules: [], builtInEnabled: {} };
+  const state: BtSubscriptionState = { subscriptions: [], rules: [], builtInEnabled: {}, defaultSeeded: false };
   let stored: BtSubscriptionState | null;
   try {
     stored = JSON.parse(text) as BtSubscriptionState | null;
   } catch (_) {
     return state;
+  }
+  if (typeof stored?.defaultSeeded === 'boolean') {
+    state.defaultSeeded = stored.defaultSeeded;
   }
   if (Array.isArray(stored?.subscriptions)) {
     state.subscriptions = stored.subscriptions.filter((record: BtSubscriptionRecord): boolean =>
@@ -96,6 +109,26 @@ interface AnimekoExport extends AnimekoList {
   readonly exportedMediaSourceDataList?: AnimekoList;
 }
 
+interface XPlayerSourceItem {
+  readonly id?: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly type?: string;
+  readonly searchUrl?: string;
+  readonly latestUrl?: string;
+  readonly tier?: number;
+  readonly nsfw?: boolean;
+  readonly enabledByDefault?: boolean;
+}
+
+interface XPlayerSourcesManifest {
+  readonly schemaVersion?: number;
+  readonly name?: string;
+  readonly description?: string;
+  readonly updatedAt?: string;
+  readonly sources?: Array<XPlayerSourceItem>;
+}
+
 export function buildRssSearchUrl(template: string, keyword: string): string | undefined {
   const authority: string | undefined = /^https:\/\/[^/?#]+/i.exec(template)?.[0];
   if (authority === undefined || /[{}]/.test(authority)) return undefined;
@@ -132,34 +165,76 @@ export function normalizeCustomRssSiteUrl(rawUrl: string): CustomRssSiteUrls | u
   return { searchUrl: clean, latestUrl: clean };
 }
 
-export function parseAnimekoSubscription(rawJson: string, subscriptionId: string): Array<BtSourceRule> {
-  if (rawJson.length > MAX_BT_SUBSCRIPTION_BYTES) return [];
-  try {
-    const raw: AnimekoExport | Array<AnimekoSource> | null = JSON.parse(rawJson) as AnimekoExport | Array<AnimekoSource> | null;
-    const list: Array<AnimekoSource> | undefined = Array.isArray(raw) ? raw :
-      raw?.exportedMediaSourceDataList?.mediaSources ?? raw?.mediaSources;
-    if (!Array.isArray(list)) return [];
-    const rules: Map<string, BtSourceRule> = new Map();
-    for (const source of list) {
-      const kind: string | undefined = source?.factoryId;
-      const args: AnimekoArguments | undefined = source?.arguments;
-      if ((kind !== 'rss' && kind !== 'web-selector') || typeof args?.name !== 'string' || !args.name.trim()) continue;
-      const name: string = args.name.trim();
-      const description: string = typeof args.description === 'string' ? args.description : '';
-      const searchUrl: string = typeof args.searchConfig?.searchUrl === 'string' ? args.searchConfig.searchUrl.trim() : '';
-      const rawLatest: string | undefined = args.searchConfig?.latestUrl;
-      const latestUrl: string | undefined = typeof rawLatest === 'string' ? buildRssSearchUrl(rawLatest.trim(), '') : undefined;
-      const tier: number = typeof args.tier === 'number' && Number.isSafeInteger(args.tier) ? args.tier : 0;
-      const nsfw: boolean = /nsfw|里站|里番|sukebei|nyaa\[h\]/i.test(name + ' ' + description + ' ' + searchUrl);
-      const supported: boolean = kind === 'rss' && buildRssSearchUrl(searchUrl, '') !== undefined;
-      const id: string = JSON.stringify([subscriptionId, kind, name, searchUrl]);
-      rules.set(id, { id, subscriptionId, name, description, factoryId: kind, searchUrl, latestUrl, tier,
-        nsfw, supported, enabled: supported && !nsfw });
-    }
-    return Array.from(rules.values());
-  } catch (_) {
-    return [];
+function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId: string): ParsedBtSubscription {
+  const list: Array<XPlayerSourceItem> = manifest.sources ?? [];
+  const rules: Map<string, BtSourceRule> = new Map();
+  for (const source of list) {
+    if (typeof source?.name !== 'string' || !source.name.trim()) continue;
+    const name: string = source.name.trim();
+    const description: string = typeof source.description === 'string' ? source.description : '';
+    const isRss: boolean = source.type === 'rss';
+    const factoryId: 'rss' | 'web-selector' = isRss ? 'rss' : 'web-selector';
+    const searchUrl: string = typeof source.searchUrl === 'string' ? source.searchUrl.trim() : '';
+    const rawLatest: string | undefined = source.latestUrl;
+    const latestUrl: string | undefined = typeof rawLatest === 'string' ? buildRssSearchUrl(rawLatest.trim(), '') : undefined;
+    const tier: number = typeof source.tier === 'number' && Number.isSafeInteger(source.tier) ? source.tier : 0;
+    const nsfw: boolean = typeof source.nsfw === 'boolean' ? source.nsfw :
+      /nsfw|里站|里番|sukebei|nyaa\[h\]/i.test(name + ' ' + description + ' ' + searchUrl);
+    const supported: boolean = isRss && buildRssSearchUrl(searchUrl, '') !== undefined;
+    const enabled: boolean = supported && (typeof source.enabledByDefault === 'boolean' ? source.enabledByDefault : !nsfw);
+    const id: string = typeof source.id === 'string' && source.id.trim().length > 0 ?
+      subscriptionId + ':' + source.id.trim() :
+      JSON.stringify([subscriptionId, factoryId, name, searchUrl]);
+    rules.set(id, { id, subscriptionId, name, description, factoryId, searchUrl, latestUrl, tier, nsfw, supported, enabled });
   }
+  const manifestName: string | undefined = typeof manifest.name === 'string' && manifest.name.trim().length > 0 ?
+    manifest.name.trim() : undefined;
+  return { name: manifestName, rules: Array.from(rules.values()) };
+}
+
+function parseAnimekoRules(raw: AnimekoExport | Array<AnimekoSource> | null, subscriptionId: string): Array<BtSourceRule> {
+  const list: Array<AnimekoSource> | undefined = Array.isArray(raw) ? raw :
+    raw?.exportedMediaSourceDataList?.mediaSources ?? raw?.mediaSources;
+  if (!Array.isArray(list)) return [];
+  const rules: Map<string, BtSourceRule> = new Map();
+  for (const source of list) {
+    const kind: string | undefined = source?.factoryId;
+    const args: AnimekoArguments | undefined = source?.arguments;
+    if ((kind !== 'rss' && kind !== 'web-selector') || typeof args?.name !== 'string' || !args.name.trim()) continue;
+    const name: string = args.name.trim();
+    const description: string = typeof args.description === 'string' ? args.description : '';
+    const searchUrl: string = typeof args.searchConfig?.searchUrl === 'string' ? args.searchConfig.searchUrl.trim() : '';
+    const rawLatest: string | undefined = args.searchConfig?.latestUrl;
+    const latestUrl: string | undefined = typeof rawLatest === 'string' ? buildRssSearchUrl(rawLatest.trim(), '') : undefined;
+    const tier: number = typeof args.tier === 'number' && Number.isSafeInteger(args.tier) ? args.tier : 0;
+    const nsfw: boolean = /nsfw|里站|里番|sukebei|nyaa\[h\]/i.test(name + ' ' + description + ' ' + searchUrl);
+    const supported: boolean = kind === 'rss' && buildRssSearchUrl(searchUrl, '') !== undefined;
+    const id: string = JSON.stringify([subscriptionId, kind, name, searchUrl]);
+    rules.set(id, { id, subscriptionId, name, description, factoryId: kind, searchUrl, latestUrl, tier,
+      nsfw, supported, enabled: supported && !nsfw });
+  }
+  return Array.from(rules.values());
+}
+
+export function parseBtSubscription(rawText: string, subscriptionId: string): ParsedBtSubscription {
+  if (rawText.length > MAX_BT_SUBSCRIPTION_BYTES) return { rules: [] };
+  try {
+    const parsed: XPlayerSourcesManifest | AnimekoExport | Array<AnimekoSource> | null =
+      JSON.parse(rawText) as XPlayerSourcesManifest | AnimekoExport | Array<AnimekoSource> | null;
+    if (parsed !== null && !Array.isArray(parsed)) {
+      const manifest: XPlayerSourcesManifest = parsed as XPlayerSourcesManifest;
+      if (manifest.schemaVersion === 1 && Array.isArray(manifest.sources)) {
+        return parseXPlayerSourcesV1(manifest, subscriptionId);
+      }
+    }
+    return { rules: parseAnimekoRules(parsed as AnimekoExport | Array<AnimekoSource> | null, subscriptionId) };
+  } catch (_) {
+    return { rules: [] };
+  }
+}
+
+export function parseAnimekoSubscription(rawJson: string, subscriptionId: string): Array<BtSourceRule> {
+  return parseBtSubscription(rawJson, subscriptionId).rules;
 }
 
 function builtInDuplicateKey(rule: BtSourceRule): string | undefined {

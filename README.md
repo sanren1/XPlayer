@@ -2,7 +2,7 @@
   <img src="AppScope/resources/base/media/app_icon.png" alt="XPlayer" width="108" height="108" />
   <h1>XPlayer</h1>
   <p>面向 HarmonyOS 平板的开源视频播放器。选一个本地文件夹就能开始播放，也可以把家里的 NAS、Jellyfin / Emby 媒体服务器、网络共享和本地视频放在同一个界面里浏览。</p>
-  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.1.0</code>　|　<a href="LICENSE">GPL-3.0</a></p>
+  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.1.1</code>　|　<a href="LICENSE">GPL-3.0</a></p>
   <p>
     <a href="#快速上手">快速上手</a> ·
     <a href="#海报墙与-tmdb-配置">海报墙与 TMDB</a> ·
@@ -37,7 +37,7 @@
 
 ## 海报墙与 TMDB 配置
 
-海报墙功能用于根据文件名自动刮削影视海报、剧集分集、简介和评分。**应用不内置任何第三方 API Key**，你需要配置自己免费申请的 TMDB 凭据（凭据仅加密保存在本机系统凭据库中，不会上传或写入源码）：
+海报墙功能用于根据文件名自动刮削本地目录与 WebDAV / SMB / FTP 网络共享的影视海报、剧集分集、简介和评分（Jellyfin / Emby 媒体服务器直接复用服务器自带海报，无需额外配置 TMDB）。本地与服务器的海报墙布局及目录条目会通过原生 SQLite 媒体索引库（`xplayer_library.db`）持久化缓存，切页与切源优先秒开并在后台增量校验。**应用不内置任何第三方 API Key**，你需要配置自己免费申请的 TMDB 凭据（凭据仅加密保存在本机系统凭据库中，不会上传或写入源码）：
 
 1. **注册并申请 TMDB 凭据**　在浏览器打开 [TMDB API 设置页](https://www.themoviedb.org/settings/api) 登录或免费注册账号，按页面指引申请个人开发者 API（选择 Developer，用途填写个人媒体管理即可）。
 2. **复制凭据**　申请通过后，复制页面中的 **API 密钥（v3，32 位字符）** 或 **API 读取访问令牌（v4 长令牌）**，两者均受 XPlayer 支持。
@@ -48,10 +48,11 @@
 
 ### 添加和管理订阅
 
-在「设置 → BT 与下载 → 订阅源管理」选择「添加订阅源」，输入兼容 Animeko 格式的 **HTTPS JSON 订阅地址**。也可以点「填入 Animeko 社区源」查看预设地址，确认来源后再添加。
+XPlayer 内置了规范化的官方订阅源仓库 [XPlayer-Sources](https://github.com/sanren1/XPlayer-Sources)（XPlayer Sources v1 JSON 规范，同时兼容 Animeko RSS JSON 导出格式），不再硬编码具体资源站点。你可以在「设置 → BT 与下载」中管理：
 
-- 订阅文件是一组站点检索规则。当前支持其中的 RSS 规则，网页选择器规则暂未启用。单个站点可通过「手动添加站点」单独配置。
-- 在「数据源管理」中按需启用或关闭站点。点开已添加的订阅可刷新、修改地址或删除。刷新会重新读取第三方规则，请留意新增站点和地址变化。
+- **订阅源管理**：首次进入自动接入官方规范订阅源，也可随时刷新、删除或恢复；点「添加订阅源」可添加任意符合规范的 **HTTPS JSON 订阅地址**。
+- **数据源管理**：按需启用或关闭各 RSS 站点（NSFW 源默认关闭），也可以点「手动添加 RSS 数据源」单独配置包含 `{keyword}` 占位符的 HTTPS RSS 地址。当前仅支持 RSS 规则，网页选择器规则暂未启用。
+- **Tracker 列表**：默认使用 [XIU2/TrackersListCollection](https://github.com/XIU2/TrackersListCollection/) 维护的公共 Tracker 列表（带镜像容灾），并支持手动添加、开关和管理多个 HTTPS Tracker 列表地址，刷新时自动合并去重。
 - 搜索词会发送给参与检索的站点。只添加可信来源，避免公开带有私人令牌、账号或访问密钥的订阅链接。
 
 ### 使用和分享前请确认授权
@@ -158,4 +159,4 @@ Get-ChildItem scripts/verify-*.mjs | Sort-Object Name | ForEach-Object {
 
 XPlayer 采用 [GNU GPL v3](LICENSE) 发布。第三方组件各自遵循其许可证，来源、构建信息和声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-感谢 mpv、FFmpeg、libsmb2、libtorrent、Anime4K 等开源项目。
+感谢 mpv、FFmpeg、libsmb2、libtorrent、Anime4K 以及 [XIU2/TrackersListCollection](https://github.com/XIU2/TrackersListCollection/)（默认 BT Tracker 列表来源）等开源项目。

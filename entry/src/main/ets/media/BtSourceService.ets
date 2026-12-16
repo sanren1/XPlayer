@@ -1,6 +1,4 @@
 import { BtResourceItem, BtSiteFilter, BtSiteId, filterBtItems } from './BtRssModel';
-import { MikanClient } from './MikanClient';
-import { DmhyClient } from './DmhyClient';
 import { GenericRssClient } from './GenericRssClient';
 import { BtSourceRule } from './BtSubscriptionModel';
 import { BtSubscriptionService } from './BtSubscriptionService';
@@ -22,7 +20,7 @@ interface BtSiteResult {
 }
 
 export class BtSourceService {
-  static async query(keyword: string, site: BtSiteFilter, endpoints: BtEndpoints, cacheDir: string,
+  static async query(keyword: string, site: BtSiteFilter, _endpoints: BtEndpoints, cacheDir: string,
     onBatch?: (result: BtSearchResult, completed: number, total: number) => boolean): Promise<BtSearchResult> {
     const term: string = keyword.trim().replace(/\s+/g, ' ');
     const sources: Array<BtSourceRule> = await BtSubscriptionService.forCache(cacheDir).activeRssRules();
@@ -31,7 +29,7 @@ export class BtSourceService {
     const failedSites: Array<BtSiteId> = [];
     for (let index: number = 0; index < selected.length; index += 4) {
       const batch: Array<BtSiteResult> = await Promise.all(selected.slice(index, index + 4)
-        .map((rule: BtSourceRule): Promise<BtSiteResult> => BtSourceService.collect(rule, term, endpoints)));
+        .map((rule: BtSourceRule): Promise<BtSiteResult> => BtSourceService.collect(rule, term)));
       for (const result of batch) {
         if (result.items === undefined) failedSites.push(result.site);
         else items.push(...result.items);
@@ -43,17 +41,10 @@ export class BtSourceService {
     return { items: filterBtItems(items, 'all', '', ''), failedSites, sources };
   }
 
-  private static async collect(rule: BtSourceRule, term: string, endpoints: BtEndpoints): Promise<BtSiteResult> {
+  private static async collect(rule: BtSourceRule, term: string): Promise<BtSiteResult> {
     const site: BtSiteId = rule.id;
     try {
-      let items: Array<BtResourceItem>;
-      if (site === 'mikan') {
-        items = await (term.length > 0 ? MikanClient.search(endpoints.mikanBaseUrl, term) : MikanClient.latest(endpoints.mikanBaseUrl));
-      } else if (site === 'dmhy') {
-        items = await (term.length > 0 ? DmhyClient.search(endpoints.dmhyBaseUrl, term) : DmhyClient.latest(endpoints.dmhyBaseUrl));
-      } else {
-        items = await GenericRssClient.query(rule, term);
-      }
+      const items: Array<BtResourceItem> = await GenericRssClient.query(rule, term);
       return { site, items };
     } catch (_) {
       return { site, items: undefined };

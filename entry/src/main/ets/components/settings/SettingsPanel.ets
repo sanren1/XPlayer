@@ -12,7 +12,7 @@ import { GeneralSettingsPage } from './pages/GeneralSettingsPage';
 import { ListRow, SettingsChoice } from './rows/NativeSettingsRows';
 
 const TITLE_HEIGHT: number = 72; // both columns share one title row so baselines line up
-const CATEGORY_TITLES: string[] = ['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与关于'];
+const CATEGORY_TITLES: string[] = ['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与数据', '关于'];
 
 interface SettingsRoute {
   readonly category: number;
@@ -100,7 +100,8 @@ export struct SettingsPanel {
 
   private openSubsection(category: number, subsection: string): void {
     const title: string = subsection === 'audio' ? '首选音轨' : subsection === 'subtitles' ? '首选字幕' :
-      subsection === 'subtitle-style' ? '字幕样式' : '开源组件';
+      subsection === 'subtitle-style' ? '字幕样式' : subsection === 'bt-subscriptions' ? '订阅源管理' :
+      subsection === 'bt-rules' ? '数据源管理' : subsection === 'bt-trackers' ? 'Tracker 列表' : '开源组件与致谢';
     const route: SettingsRoute = { category, subsection, title };
     this.stack.pushPath({ name: 'subsection', param: route });
     this.syncDepth();
@@ -247,7 +248,8 @@ export struct SettingsPanel {
                     this.categoryItem(3, '字幕', $r('sys.symbol.text_dot_rectangle_fill'))
                     this.categoryItem(4, '海报墙', $r('sys.symbol.picture_fill'))
                     this.categoryItem(5, 'BT 与下载', $r('sys.symbol.arrow_down_to_line_circle_fill'))
-                    this.categoryItem(6, '存储与关于', $r('sys.symbol.externaldrive_fill'))
+                    this.categoryItem(6, '存储与数据', $r('sys.symbol.externaldrive_fill'))
+                    this.categoryItem(7, '关于', $r('sys.symbol.info_circle_fill'))
                   }.width('100%').height('100%').padding({ left: 8, right: 8 }).contentStartOffset(this.embeddedTop() + TITLE_HEIGHT).fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(24) })
                     .linearGradientBlur(this.useProgressiveBlur() ? 28 : 0, {
                       fractionStops: [[1, 0], [0.55, 0.055], [0, 0.11]],

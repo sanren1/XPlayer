@@ -18,7 +18,7 @@ const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf
 
 const app = JSON.parse(read('AppScope/app.json5')).app;
 const rootPackage = JSON.parse(read('oh-package.json5'));
-const about = read('entry/src/main/ets/components/settings/pages/StorageSettingsPage.ets');
+const about = read('entry/src/main/ets/components/settings/pages/AboutSettingsPage.ets');
 const readme = read('README.md');
 
 // --- bundleName: reverse-DNS shape, and no leftover of the original typo ---

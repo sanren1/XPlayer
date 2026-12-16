@@ -5,8 +5,6 @@ import { common } from '@kit.AbilityKit';
 import { LocalFolderRepository } from '../../media/LocalFolderRepository';
 import { SavedLocalFolder } from '../../data/LocalFolderModel';
 import { ServerBrowser } from '../../media/ServerBrowser';
-import { ScanCache } from '../../data/ScanCache';
-import { scanCacheKey } from '../../data/ScanCacheModel';
 import { COPY_STAGE_PERMISSION, NetworkCopyManager, recordCopyFailure } from '../../media/NetworkCopyManager';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
@@ -23,7 +21,15 @@ import { HeaderTitleBar } from './HeaderTitleBar';
 import { initialWidthVp } from './HomeEntries';
 import { PosterFailureCapsule, PosterSession } from './PosterWall';
 import { RematchDialog } from './RematchDialog';
-import { loadTmdbKey } from '../../data/TmdbKey';
+import { isTmdbKeyLoaded, loadTmdbKey, peekTmdbKey } from '../../data/TmdbKey';
+import { DescendantDirsResult, MediaLibraryIndex } from '../../data/MediaLibraryIndex';
+import {
+  childViewsFingerprint,
+  folderViewFingerprint,
+  isFreshTimestamp,
+  normalizeDirPath,
+  SERVER_DIR_FRESH_TTL_MS
+} from '../../data/MediaLibraryIndexModel';
 import { folderHasVideos, mergeGroupsByTmdbId, PosterGroup } from '../../media/PosterAggregateModel';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, matchKey, ParsedTitle, posterLayoutAvailable, PosterMatch, shownLayout, TmdbCandidate } from '../../media/TmdbModel';
 import { PosterWallDataSource, PosterWallView } from './PosterWallView';
@@ -79,6 +85,11 @@ export struct FolderContent {
   @Prop @Watch('refreshPosterGroups') localChildViews: Map<string, FolderView> = new Map<string, FolderView>();
   @State private scannedChildViews: Map<string, FolderView> = new Map<string, FolderView>();
   private childScanToken: number = 0;
+  private childrenReady: boolean = true;
+  private forceChildScan: boolean = false;
+  private lastViewFingerprint: string = '';
+  private lastChildrenFingerprint: string = '';
+  private lastPosterParams: string = '';
   private lastChildScanKey: string = '';
   @Prop @Watch('pathChanged') path: string = '';
   @Prop @Watch('statusChanged') status: 'loading' | 'ready' | 'permission-required' | 'error' = 'loading';
@@ -306,6 +317,11 @@ export struct FolderContent {
     this.posterRows.setGroupTransform((groups: ReadonlyArray<PosterGroup>): Array<PosterGroup> =>
       this.transformPosterGroups(groups));
     this.posterRows.setOnGroupsApplied((): void => { this.persistPosterSnapshot(); });
+    if (this.posterWallEnabled) {
+      // Synchronous key peek: a remount must not flash the compact list while the vault resolves.
+      this.posterKey = peekTmdbKey() ?? '';
+      this.keyPending = !isTmdbKeyLoaded();
+    }
     this.refreshKey();
     this.previousPath = this.path;
     this.indexTiles();
@@ -639,13 +655,15 @@ export struct FolderContent {
   private persistPosterSnapshot(): void {
     if (!this.alive || this.layoutNow() !== 'poster' || this.status !== 'ready' ||
       this.query.trim() !== '' || this.rootId === '') return;
+    // Degraded-snapshot guard: never persist a wall built before the subfolder scan landed.
+    if (this.isNetwork && !this.childrenReady && this.view.folders.length > 0) return;
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (host === undefined) return;
     const snapshot: PosterLayoutSnapshot | undefined = this.posterRows.exportSnapshot(
       this.isNetwork ? 'server' : 'local', this.rootId, this.path);
     if (snapshot !== undefined) {
       if (!this.isNetwork) this.onLocalPoster(snapshot);
-      void PosterLayoutCache.of((host as common.UIAbilityContext).cacheDir).save(snapshot);
+      void PosterLayoutCache.of((host as common.UIAbilityContext).cacheDir).save(snapshot, this.childrenReady);
     }
   }
 
@@ -712,32 +730,106 @@ export struct FolderContent {
     }
     if (this.layoutNow() !== 'poster' || this.status !== 'ready') return;
     const raw: FolderView = UIUtils.getTarget(this.view);
+    if (this.isNetwork && !this.childrenReady && raw.folders.length > 0 && this.snapshotDisplayed()) {
+      // Keep the cached wall on screen instead of collapsing folders to icons while the scan runs.
+      if (this.posterScope !== `server|${this.rootId}|${this.path}`) this.snapshotChanged();
+      return;
+    }
+    const children: Map<string, FolderView> = this.activeChildViews();
+    const viewFp: string = folderViewFingerprint(raw);
+    const childFp: string = childViewsFingerprint(children);
+    const params: string = `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}|${this.sortField}|` +
+      `${this.sortAscending}|${this.query.trim()}|${this.childrenReady}|${this.posterKey !== ''}`;
+    if (viewFp === this.lastViewFingerprint && childFp === this.lastChildrenFingerprint &&
+      params === this.lastPosterParams) {
+      return; // e.g. playback-progress-only refresh: nothing the wall depends on changed
+    }
+    this.lastViewFingerprint = viewFp;
+    this.lastChildrenFingerprint = childFp;
+    this.lastPosterParams = params;
     this.posterRows.update(this.isNetwork ? 'server' : 'local', this.rootId, this.path,
-      raw, this.activeChildViews(), this.query.trim() !== '');
+      raw, children, this.query.trim() !== '');
+  }
+
+  private snapshotDisplayed(): boolean {
+    return this.posterSnapshot !== undefined && this.posterSnapshot.scopeKey === `${this.rootId}|${this.path}` &&
+      this.posterSnapshot.kind === 'server';
+  }
+
+  private normalizedChildFingerprint(children: ReadonlyMap<string, FolderView>): string {
+    const norm: Map<string, FolderView> = new Map<string, FolderView>();
+    children.forEach((v: FolderView, k: string): void => { norm.set(normalizeDirPath('server', k), v); });
+    return childViewsFingerprint(norm);
+  }
+
+  private coversFolders(children: ReadonlyMap<string, FolderView>): boolean {
+    for (const f of this.view.folders) {
+      if (!children.has(normalizeDirPath('server', f.path)) && !children.has(f.path)) return false;
+    }
+    return true;
+  }
+
+  /** Cached descendants are keyed by normalized path; expose the visible folders under their raw path too. */
+  private withRawKeys(children: ReadonlyMap<string, FolderView>): Map<string, FolderView> {
+    const out: Map<string, FolderView> = new Map<string, FolderView>(children);
+    for (const f of this.view.folders) {
+      const v: FolderView | undefined = children.get(normalizeDirPath('server', f.path));
+      if (v !== undefined && !out.has(f.path)) out.set(f.path, v);
+    }
+    return out;
+  }
+
+  private applyChildViewsNow(views: Map<string, FolderView>): void {
+    clearTimeout(this.scanFrame);
+    this.scanFrame = -1;
+    this.pendingChildViews = undefined;
+    this.scannedChildViews = views;
+    this.refreshPosterGroups();
   }
 
   private refreshChildViews(): void {
     if (!this.isNetwork || this.status !== 'ready') {
       this.childScanToken += 1;
       this.lastChildScanKey = '';
+      this.childrenReady = true;
       this.scannedChildViews = new Map<string, FolderView>();
       this.refreshPosterGroups();
       return;
     }
     const scanKey: string = this.childScanKey();
-    if (scanKey === this.lastChildScanKey) {
+    if (scanKey === this.lastChildScanKey && !this.forceChildScan) {
       this.refreshPosterGroups();
       return;
     }
+    const forced: boolean = this.forceChildScan;
+    this.forceChildScan = false;
     this.lastChildScanKey = scanKey;
     const token: number = ++this.childScanToken;
     clearTimeout(this.scanFrame);
     this.scanFrame = -1;
     this.pendingChildViews = undefined;
-    const cached: Map<string, FolderView> | undefined = this.childViewCache.get(scanKey);
-    this.scannedChildViews = cached ?? new Map<string, FolderView>();
+    if (forced) this.childViewCache.delete(scanKey);
+    if (this.view.folders.length === 0) {
+      this.childrenReady = true;
+      this.scannedChildViews = new Map<string, FolderView>();
+      this.refreshPosterGroups();
+      return;
+    }
+    let seed: Map<string, FolderView> | undefined = this.childViewCache.get(scanKey);
+    let seedFresh: boolean = seed !== undefined;
+    if (seed === undefined) {
+      // L1 peek: 0ms, no throttle. A fresh, complete hit skips the live listing entirely.
+      const peeked: DescendantDirsResult | undefined =
+        MediaLibraryIndex.shared().peekDescendantDirectories('server', this.rootId, this.path);
+      if (peeked !== undefined && this.coversFolders(peeked.children)) {
+        seed = this.withRawKeys(peeked.children);
+        seedFresh = !forced && isFreshTimestamp(peeked.updatedAt, SERVER_DIR_FRESH_TTL_MS);
+      }
+    }
+    this.childrenReady = seed !== undefined;
+    this.scannedChildViews = seed ?? new Map<string, FolderView>();
     this.refreshPosterGroups();
-    if (cached !== undefined || this.view.folders.length === 0) return;
+    if (seed !== undefined && seedFresh) return;
     const onBatch = (result: Map<string, FolderView>): void => {
       if (token !== this.childScanToken) return;
       this.pendingChildViews = result;
@@ -751,27 +843,41 @@ export struct FolderContent {
         this.refreshPosterGroups();
       }, SCAN_BATCH_THROTTLE_MS);
     };
-    void this.scanChildren(scanKey, token, onBatch);
+    void this.scanChildren(scanKey, token, onBatch, seed, forced);
   }
 
-  /** A scan from the last ten minutes is shown at once; the live scan then refreshes it silently (no partial batches). */
-  private async scanChildren(scanKey: string, token: number, onBatch: (result: Map<string, FolderView>) => void): Promise<void> {
+  /** Cached descendants (L1/L2) are shown at once; the live scan then refreshes them silently and persists only real changes. */
+  private async scanChildren(scanKey: string, token: number, onBatch: (result: Map<string, FolderView>) => void,
+    initialSeed: Map<string, FolderView> | undefined, forced: boolean): Promise<void> {
     const folders: ReadonlyArray<FolderEntry> = this.view.folders;
-    const disk: ScanCache = new ScanCache((this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir);
-    const diskKey: string = scanCacheKey(this.rootId, this.path);
-    const stored: Map<string, FolderView> | undefined = await disk.load(diskKey);
-    if (token !== this.childScanToken) return;
-    const silent: boolean = stored !== undefined;
-    if (stored !== undefined) {
-      this.childViewCache.set(scanKey, stored);
-      onBatch(stored);
+    const index: MediaLibraryIndex = MediaLibraryIndex.shared();
+    let seedFp: string = initialSeed !== undefined ? this.normalizedChildFingerprint(initialSeed) : '';
+    let silent: boolean = initialSeed !== undefined;
+    if (initialSeed === undefined) {
+      const stored: DescendantDirsResult | undefined =
+        await index.loadDescendantDirectories('server', this.rootId, this.path);
+      if (token !== this.childScanToken) return;
+      if (stored !== undefined && this.coversFolders(stored.children)) {
+        const views: Map<string, FolderView> = this.withRawKeys(stored.children);
+        silent = true;
+        seedFp = this.normalizedChildFingerprint(stored.children);
+        this.childViewCache.set(scanKey, views);
+        this.childrenReady = true;
+        this.applyChildViewsNow(views); // zero throttle on cached data
+        if (!forced && isFreshTimestamp(stored.updatedAt, SERVER_DIR_FRESH_TTL_MS)) return;
+      }
     }
     const result: Map<string, FolderView> = await this.browser.listChildrenOneLevel(
       this.serverPrefix, folders, (): boolean => token === this.childScanToken, silent ? ((): void => {}) : onBatch);
     if (token !== this.childScanToken) return;
     this.childViewCache.set(scanKey, result);
-    onBatch(result);
-    void disk.save(diskKey, result);
+    const nextFp: string = this.normalizedChildFingerprint(result);
+    const wasReady: boolean = this.childrenReady;
+    this.childrenReady = true;
+    if (nextFp !== seedFp || !wasReady) {
+      this.applyChildViewsNow(result);
+      void index.saveDescendantDirectories('server', this.rootId, this.path, result);
+    }
   }
 
   /** Leaving a directory or server: look-ups that have not started never will, and a grouping in flight is dropped. */
@@ -977,6 +1083,7 @@ export struct FolderContent {
   }
 
   private onRefreshingChanged(): void {
+    if (this.refreshing) this.forceChildScan = true;
     if (!this.refreshing) this.pullRefreshing = false;
   }
 

@@ -77,7 +77,7 @@ assert.equal(decoded.settings.autoCheckUpdate, false);
 assert.equal(decoded.settings.ignoredUpdateTag, 'v1.2.0');
 
 // UI wiring checks.
-const about = readFileSync(new URL('../entry/src/main/ets/components/settings/pages/StorageSettingsPage.ets', import.meta.url), 'utf8');
+const about = readFileSync(new URL('../entry/src/main/ets/components/settings/pages/AboutSettingsPage.ets', import.meta.url), 'utf8');
 assert.ok(about.includes("title: '检查更新'"), 'About section must expose manual update check');
 assert.ok(about.includes("title: '自动检查更新'"), 'About section must expose auto update toggle');
 assert.ok(about.includes("title: '开源主页'"), 'About section must expose GitHub homepage row');

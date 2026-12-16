@@ -22,6 +22,7 @@ const SUBTITLE_FILE: RegExp = /\.(?:srt|ass|ssa|vtt|sup|idx|sub)$/i;
 const SOFTWARE_FILE_RE: RegExp = /\.(?:exe|dll|msi|msp|cab|pak|uasset|so|sys|pdb|bin)$/i;
 const SOFTWARE_DIR_RE: RegExp = /^(?:engine|steam|d3d12|_crack|_extras|_original files|.*_data|redist|_commonredist|binaries|node_modules)$/i;
 const DIR_CACHE_TTL_MS: number = 5 * 60 * 1000;
+const MAX_CACHED_SERVERS: number = 8;
 
 interface CachedFolderView {
   readonly view: FolderView;
@@ -103,9 +104,37 @@ export class ServerBrowser {
   private credentials: NetworkCredentialSession | undefined = undefined;
   private generation: number = 0;
   private connecting: Promise<ServerOpenResult> | undefined = undefined;
-  private readonly dirCache: Map<string, CachedFolderView> = new Map<string, CachedFolderView>();
+  // Per-server directory caches survive close(); LRU-bounded by server count.
+  private readonly dirCaches: Map<string, Map<string, CachedFolderView>> = new Map<string, Map<string, CachedFolderView>>();
+
+  private cacheFor(serverId: string): Map<string, CachedFolderView> {
+    let cache: Map<string, CachedFolderView> | undefined = this.dirCaches.get(serverId);
+    if (cache === undefined) {
+      cache = new Map<string, CachedFolderView>();
+    } else {
+      this.dirCaches.delete(serverId);
+    }
+    this.dirCaches.set(serverId, cache);
+    while (this.dirCaches.size > MAX_CACHED_SERVERS) {
+      const oldest: string | undefined = this.dirCaches.keys().next().value;
+      if (oldest === undefined) break;
+      this.dirCaches.delete(oldest);
+    }
+    return cache;
+  }
+
+  invalidateServer(serverId: string): void {
+    this.dirCaches.delete(serverId);
+  }
 
   ownsServer(id: string): boolean { return this.server?.id === id; }
+
+  /** Adopts the server without connecting (cache-served views); the next list/lease connects lazily. */
+  select(server: SavedServer): void {
+    if (this.ownsServer(server.id)) return;
+    void this.close();
+    this.server = server;
+  }
 
   open(server: SavedServer, probePath: string = server.path): Promise<ServerOpenResult> {
     if (this.ownsServer(server.id)) return this.ensureSession(probePath);
@@ -127,11 +156,14 @@ export class ServerBrowser {
   }
 
   peekCached(path: string): FolderView | undefined {
+    const server: SavedServer | undefined = this.server;
+    if (server === undefined) return undefined;
+    const cache: Map<string, CachedFolderView> = this.cacheFor(server.id);
     const key: string = trimSlash(path);
-    const cached: CachedFolderView | undefined = this.dirCache.get(key);
+    const cached: CachedFolderView | undefined = cache.get(key);
     if (cached === undefined) return undefined;
     if (Date.now() - cached.at > DIR_CACHE_TTL_MS) {
-      this.dirCache.delete(key);
+      cache.delete(key);
       return undefined;
     }
     return cached.view;
@@ -152,7 +184,7 @@ export class ServerBrowser {
     if ((await this.ensureSession(path)) !== 'ok' || generation !== this.generation) throw new Error('NETWORK_UNREACHABLE');
     const view: FolderView = await this.read(path, maxEntries);
     if (generation !== this.generation) throw new Error('NETWORK_UNREACHABLE');
-    if (view.exists) this.dirCache.set(trimSlash(path), { view, at: Date.now() });
+    if (view.exists) this.cacheFor(server.id).set(trimSlash(path), { view, at: Date.now() });
     return view;
   }
 
@@ -243,7 +275,7 @@ export class ServerBrowser {
     const session: ReadOnlyNetworkSession | undefined = this.session;
     if (source?.deleteEntry === undefined || session === undefined) throw new Error('NETWORK_DELETE_UNAVAILABLE');
     await source.deleteEntry(session, path, isDirectory);
-    this.dirCache.clear();
+    this.invalidateServer(server.id);
   }
 
   async copyEntry(path: string, name: string, isDirectory: boolean, destination: string, copy: NetworkCopyManager): Promise<void> {
@@ -285,7 +317,6 @@ export class ServerBrowser {
   async close(): Promise<void> {
     this.generation += 1; // invalidates any connect() still in flight
     this.connecting = undefined;
-    this.dirCache.clear();
     const source: ReadOnlyNetworkSource | undefined = this.source;
     const session: ReadOnlyNetworkSession | undefined = this.session;
     const credentials: NetworkCredentialSession | undefined = this.credentials;

@@ -11,7 +11,7 @@ import {
 import type { AppPreferences } from '../data/PreferencesModel';
 import { showAppUpdateDialog } from '../components/settings/AppUpdateDialog';
 
-const FALLBACK_APP_VERSION: string = '1.1.0';
+const FALLBACK_APP_VERSION: string = '1.1.1';
 let autoCheckAttemptedInSession: boolean = false;
 
 export async function getCurrentAppVersion(): Promise<string> {

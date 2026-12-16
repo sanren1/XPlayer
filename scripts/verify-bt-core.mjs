@@ -189,9 +189,12 @@ assert.match(read('ets/components/bt/BtBrowseContent.ets'), /this\.localFolders\
 
 const subscriptionModule = new URL('../entry/src/main/ets/media/BtSubscriptionModel.ts', import.meta.url);
 assert.ok(existsSync(subscriptionModule), 'Animeko subscription parser is available');
-const { parseAnimekoSubscription, buildRssSearchUrl, decodeBtSubscriptionState, dedupeBtSourceRules,
-  normalizeCustomRssSiteUrl, CUSTOM_SITE_SUBSCRIPTION_ID, MAX_BT_SUBSCRIPTION_BYTES } =
-  await import(subscriptionModule);
+const {
+  parseAnimekoSubscription, parseBtSubscription, buildRssSearchUrl, decodeBtSubscriptionState, dedupeBtSourceRules,
+  normalizeCustomRssSiteUrl, CUSTOM_SITE_SUBSCRIPTION_ID, DEFAULT_XPLAYER_SUBSCRIPTION_NAME,
+  DEFAULT_XPLAYER_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES, XPLAYER_SUBSCRIPTION_MIRRORS
+} = await import(subscriptionModule);
+const { sanitizeBtTrackerUrl } = await import('../entry/src/main/ets/media/TrackerListModel.ts');
 const animekoSources = [
   ['蜜柑计划', 'https://mikanime.tv/RSS/Search?searchstr={keyword}', 'rss'],
   ['AnimeGarden', 'https://api.animes.garden/feed.xml?include={keyword}&type=动画', 'rss'],
@@ -218,11 +221,19 @@ let pendingSubscriptionText;
 let subscriptionReadError;
 let uuidCounter = 0;
 const SubscriptionService = runInNewContext(stripTypeScriptTypes(read('ets/media/BtSubscriptionService.ets')
-  .replace(/^import\s[^;]+;\s*$/gm, '').replace(/^export /gm, '') + '\nBtSubscriptionService'), {
+  .replace(/^import[\s\S]*?;\s*$/gm, '').replace(/^export /gm, '') + '\nBtSubscriptionService'), {
   CUSTOM_SITE_SUBSCRIPTION_ID,
+  DEFAULT_XPLAYER_SUBSCRIPTION_NAME,
+  DEFAULT_XPLAYER_SUBSCRIPTION_URL,
+  MAX_BT_SUBSCRIPTION_BYTES,
+  XPLAYER_SUBSCRIPTION_MIRRORS,
   decodeBtSubscriptionState,
   dedupeBtSourceRules,
   normalizeCustomRssSiteUrl,
+  parseBtSubscription,
+  sanitizeBtTrackerUrl,
+  http: { HttpDataType: { STRING: 0 } },
+  fetchBtHttp: async () => { throw new Error('offline'); },
   util: { generateRandomUUID: () => `uuid-${++uuidCounter}` },
   fs: {
     OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 }, access: async () => true,
@@ -235,12 +246,12 @@ const SubscriptionService = runInNewContext(stripTypeScriptTypes(read('ets/media
 });
 const subscriptions = SubscriptionService.forCache('/cache');
 const activeRuleIds = async () => Array.from(await subscriptions.activeRssRules(), rule => rule.id);
-assert.deepEqual(await activeRuleIds(), ['mikan', 'dmhy']);
+assert.deepEqual(await activeRuleIds(), []);
 const savedSubscription = { id: 's1', name: 'Animeko', url: 'https://example.org/sources.json',
-  updatedMs: 1, rssCount: 1, webCount: 0 };
+  updatedMs: 1, rssCount: 2, webCount: 0 };
 subscriptionText = JSON.stringify({ subscriptions: [null, savedSubscription],
-  rules: [null, { ...parsedSources[0], enabled: 'true' }, parsedSources[3]], builtInEnabled: { mikan: 'false', dmhy: false } });
-assert.deepEqual(await activeRuleIds(), ['mikan']);
+  rules: [null, { ...parsedSources[0], enabled: 'true' }, parsedSources[1], parsedSources[3]], builtInEnabled: {}, defaultSeeded: true });
+assert.deepEqual(await activeRuleIds(), [parsedSources[1].id]);
 assert.deepEqual(Array.from(await subscriptions.listSubscriptions(), record => record.id), ['s1']);
 const dedupedRules = dedupeBtSourceRules([
   { id: 'mikan', subscriptionId: '', name: '蜜柑计划', description: '', factoryId: 'rss', searchUrl: '', tier: 0, nsfw: false, supported: true, enabled: true },
@@ -251,12 +262,14 @@ const dedupedRules = dedupeBtSourceRules([
   { id: 'dup-garden', subscriptionId: 's2', name: 'AnimeGarden Mirror', description: '', factoryId: 'rss', searchUrl: 'https://api.animes.garden/feed.xml?include={keyword}&type=动画', tier: 0, nsfw: false, supported: true, enabled: true }
 ]);
 assert.deepEqual(dedupedRules.map(rule => rule.name), ['蜜柑计划', '动漫花园', 'AnimeGarden', 'Nyaa[CN]', 'Nyaa[H]', '网页源', '明文源']);
-await Promise.all([subscriptions.setRuleEnabled('mikan', false), subscriptions.setRuleEnabled('dmhy', true)]);
-assert.deepEqual(await activeRuleIds(), ['dmhy']);
-assert.deepEqual(JSON.parse(subscriptionText).rules, JSON.parse(JSON.stringify([parsedSources[3]])));
+await Promise.all([subscriptions.setRuleEnabled(parsedSources[1].id, false), subscriptions.setRuleEnabled(parsedSources[3].id, true)]);
+assert.deepEqual(await activeRuleIds(), [parsedSources[3].id]);
+assert.deepEqual(JSON.parse(subscriptionText).rules.map(rule => [rule.id, rule.enabled]),
+  [[parsedSources[1].id, false], [parsedSources[3].id, true]]);
 subscriptionReadError = new Error('Read denied');
-await assert.rejects(subscriptions.setRuleEnabled('mikan', true), subscriptionReadError);
-assert.deepEqual(JSON.parse(subscriptionText).builtInEnabled, { mikan: false, dmhy: true });
+await assert.rejects(subscriptions.setRuleEnabled(parsedSources[1].id, true), subscriptionReadError);
+assert.deepEqual(JSON.parse(subscriptionText).rules.map(rule => [rule.id, rule.enabled]),
+  [[parsedSources[1].id, false], [parsedSources[3].id, true]]);
 subscriptionReadError = undefined;
 assert.deepEqual(normalizeCustomRssSiteUrl('https://sukebei.nyaa.si/'), {
   searchUrl: 'https://sukebei.nyaa.si/?page=rss&q={keyword}',
@@ -579,6 +592,9 @@ assert.match(player, /noteBtPlayerPosition\(this\.routeMedia\.uri, state\.positi
 assert.match(player, /stopBtPlayerPlayback\(state\.media\.uri, 0\)/);
 assert.match(player, /loadAutoSubtitles\(playback\.subtitleFiles\.map/);
 const settings = read('ets/components/settings/pages/BtSettingsPage.ets');
-assert.match(settings, /sanitizeBtTrackerUrl\(this\.input, ''\) : sanitizeBtBaseUrl\(this\.input, ''\)/);
+const trackerDialog = read('ets/components/settings/BtTrackerDialog.ets');
+const subscriptionDialog = read('ets/components/settings/BtSubscriptionDialog.ets');
+assert.match(trackerDialog, /sanitizeBtTrackerUrl\(this\.urlInput, ''\)/);
+assert.match(subscriptionDialog, /sanitizeBtTrackerUrl\(this\.input, ''\)/);
 assert.match(settings, /trimBtStreamCache/);
 console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wiring.');

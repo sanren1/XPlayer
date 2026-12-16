@@ -53,7 +53,7 @@ for (const relative of wired) {
 const panel = readSettingsSource();
 assert.match(panel, /this\.correlationId = currentDiagnosticCorrelationId\(\)/);
 assert.match(panel, /StorageSettingsPage\(\{[^}]*correlationId: this\.correlationId/);
-assert.match(panel, /ListRow\(\{ title: '当前关联码', trailing: this\.correlationId,[\s\S]*?onTap:[^\n]*this\.copyCorrelationId\(\)/);
+assert.match(panel, /ListRow\(\{\s*title: '当前关联码',\s*trailing: this\.correlationId,[\s\S]*?onTap:[^\n]*this\.copyCorrelationId\(\)/);
 assert.match(panel, /await pasteboard\.getSystemPasteboard\(\)\.setData\(pasteboard\.createData\(pasteboard\.MIMETYPE_TEXT_PLAIN, this\.correlationId\)\)/);
 assert.match(panel, /private clearDiagnostics\(\): void \{\s*clearDiagnosticEvents\(\)/);
 assert.doesNotMatch(panel, /recentDiagnosticEvents|controllerGeneration|platformCode|event\.(?:category|eventCode|state|uri|path|filename|title|message|stack)\b/, 'diagnostics view exposes only the correlation ID and clear action');

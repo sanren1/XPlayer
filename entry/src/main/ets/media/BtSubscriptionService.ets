@@ -4,8 +4,9 @@ import { http } from '@kit.NetworkKit';
 import { fetchBtHttp } from './BtHttp';
 import {
   BtSourceRule, BtSubscriptionRecord, BtSubscriptionState, CUSTOM_SITE_SUBSCRIPTION_ID, CustomRssSiteUrls,
-  DEFAULT_ANIMEKO_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES, decodeBtSubscriptionState, dedupeBtSourceRules,
-  normalizeCustomRssSiteUrl, parseAnimekoSubscription
+  DEFAULT_XPLAYER_SUBSCRIPTION_NAME, DEFAULT_XPLAYER_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES,
+  ParsedBtSubscription, XPLAYER_SUBSCRIPTION_MIRRORS, decodeBtSubscriptionState, dedupeBtSourceRules,
+  normalizeCustomRssSiteUrl, parseBtSubscription
 } from './BtSubscriptionModel';
 import { sanitizeBtTrackerUrl } from './TrackerListModel';
 
@@ -13,6 +14,7 @@ export class BtSubscriptionService {
   private static readonly services: Map<string, BtSubscriptionService> = new Map();
   private readonly path: string;
   private writeTail: Promise<void> = Promise.resolve();
+  private seedPending: Promise<void> | undefined = undefined;
 
   private constructor(cacheDir: string) {
     this.path = cacheDir + '/bt-subscriptions.json';
@@ -27,17 +29,72 @@ export class BtSubscriptionService {
   }
 
   async listSubscriptions(): Promise<Array<BtSubscriptionRecord>> {
+    await this.ensureDefaultSubscription();
     return (await this.read()).subscriptions;
   }
 
   async listRules(): Promise<Array<BtSourceRule>> {
+    await this.ensureDefaultSubscription();
     const state: BtSubscriptionState = await this.read();
     const custom: Array<BtSourceRule> = state.rules.filter((rule: BtSourceRule): boolean => rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID);
     const subscribed: Array<BtSourceRule> = state.rules.filter((rule: BtSourceRule): boolean => rule.subscriptionId !== CUSTOM_SITE_SUBSCRIPTION_ID);
-    return dedupeBtSourceRules(
-      [this.builtInRule(state, 'mikan', '蜜柑计划'), this.builtInRule(state, 'dmhy', '动漫花园')],
-      custom.concat(subscribed)
-    );
+    return dedupeBtSourceRules([], custom.concat(subscribed));
+  }
+
+  ensureDefaultSubscription(): Promise<void> {
+    if (this.seedPending !== undefined) return this.seedPending;
+    const task: Promise<void> = this.runDefaultSeed().finally((): void => {
+      if (this.seedPending === task) this.seedPending = undefined;
+    });
+    this.seedPending = task;
+    return task;
+  }
+
+  private async runDefaultSeed(): Promise<void> {
+    let initial: BtSubscriptionState;
+    try {
+      initial = await this.read();
+    } catch (_) {
+      return;
+    }
+    if (initial.defaultSeeded === true || initial.subscriptions.length > 0 || initial.rules.length > 0) return;
+    const id: string = util.generateRandomUUID();
+    let parsed: ParsedBtSubscription;
+    try {
+      parsed = await this.fetchSubscription(DEFAULT_XPLAYER_SUBSCRIPTION_URL, id);
+    } catch (_) {
+      return;
+    }
+    try {
+      await this.update((state: BtSubscriptionState): void => {
+        if (state.defaultSeeded === true || state.subscriptions.length > 0 || state.rules.length > 0) return;
+        const name: string = parsed.name ?? DEFAULT_XPLAYER_SUBSCRIPTION_NAME;
+        state.subscriptions.push(this.record(id, name, DEFAULT_XPLAYER_SUBSCRIPTION_URL, parsed.rules));
+        for (const rule of parsed.rules) state.rules.push(rule);
+        state.defaultSeeded = true;
+      });
+    } catch (_) {
+      // Leave defaultSeeded unset so seeding can retry later.
+    }
+  }
+
+  restoreDefaultSubscription(): Promise<void> {
+    return this.update(async (state: BtSubscriptionState): Promise<void> => {
+      const existingIndex: number = state.subscriptions.findIndex((record: BtSubscriptionRecord): boolean =>
+        record.url === DEFAULT_XPLAYER_SUBSCRIPTION_URL);
+      if (existingIndex >= 0) {
+        const existing: BtSubscriptionRecord = state.subscriptions[existingIndex];
+        await this.replaceSubscription(state, existingIndex, existing.name, existing.url);
+        state.defaultSeeded = true;
+        return;
+      }
+      const id: string = util.generateRandomUUID();
+      const parsed: ParsedBtSubscription = await this.fetchSubscription(DEFAULT_XPLAYER_SUBSCRIPTION_URL, id);
+      const name: string = parsed.name ?? DEFAULT_XPLAYER_SUBSCRIPTION_NAME;
+      state.subscriptions.push(this.record(id, name, DEFAULT_XPLAYER_SUBSCRIPTION_URL, parsed.rules));
+      for (const rule of parsed.rules) state.rules.push(rule);
+      state.defaultSeeded = true;
+    });
   }
 
   async listCustomSites(): Promise<Array<BtSourceRule>> {
@@ -121,11 +178,13 @@ export class BtSubscriptionService {
         throw new Error('BT_SUBSCRIPTION_EXISTS');
       }
       const id: string = util.generateRandomUUID();
-      const rules: Array<BtSourceRule> = await this.fetchRules(url, id);
-      const name: string = url === DEFAULT_ANIMEKO_SUBSCRIPTION_URL ? 'Animeko 社区源' :
+      const parsed: ParsedBtSubscription = await this.fetchSubscription(url, id);
+      const fallbackName: string = url === DEFAULT_XPLAYER_SUBSCRIPTION_URL ? DEFAULT_XPLAYER_SUBSCRIPTION_NAME :
         (url.match(/^https:\/\/([^/?]+)/)?.[1] ?? '订阅源');
-      state.subscriptions.push(this.record(id, name, url, rules));
-      state.rules.push(...rules);
+      const name: string = parsed.name ?? fallbackName;
+      state.subscriptions.push(this.record(id, name, url, parsed.rules));
+      for (const rule of parsed.rules) state.rules.push(rule);
+      if (url === DEFAULT_XPLAYER_SUBSCRIPTION_URL) state.defaultSeeded = true;
     });
   }
 
@@ -147,15 +206,17 @@ export class BtSubscriptionService {
       if (state.subscriptions.some((record: BtSubscriptionRecord): boolean => record.id !== id && record.url === url)) {
         throw new Error('BT_SUBSCRIPTION_EXISTS');
       }
-      const name: string = url === DEFAULT_ANIMEKO_SUBSCRIPTION_URL ? 'Animeko 社区源' :
+      const fallbackName: string = url === DEFAULT_XPLAYER_SUBSCRIPTION_URL ? DEFAULT_XPLAYER_SUBSCRIPTION_NAME :
         (url.match(/^https:\/\/([^/?]+)/)?.[1] ?? '订阅源');
-      await this.replaceSubscription(state, index, name, url);
+      await this.replaceSubscription(state, index, fallbackName, url);
     });
   }
 
-  private async replaceSubscription(state: BtSubscriptionState, index: number, name: string, url: string): Promise<void> {
+  private async replaceSubscription(state: BtSubscriptionState, index: number, fallbackName: string, url: string): Promise<void> {
     const id: string = state.subscriptions[index].id;
-    const rules: Array<BtSourceRule> = await this.fetchRules(url, id);
+    const parsed: ParsedBtSubscription = await this.fetchSubscription(url, id);
+    const rules: Array<BtSourceRule> = parsed.rules;
+    const name: string = parsed.name ?? fallbackName;
     const previous: Map<string, BtSourceRule> = new Map();
     for (const rule of state.rules) {
       if (rule.subscriptionId === id) previous.set(rule.id, rule);
@@ -178,18 +239,9 @@ export class BtSubscriptionService {
 
   setRuleEnabled(ruleId: string, enabled: boolean): Promise<void> {
     return this.update((state: BtSubscriptionState): void => {
-      if (ruleId === 'mikan' || ruleId === 'dmhy') {
-        state.builtInEnabled[ruleId] = enabled;
-      } else {
-        const index: number = state.rules.findIndex((rule: BtSourceRule): boolean => rule.id === ruleId);
-        if (index >= 0 && state.rules[index].supported) state.rules[index] = this.withEnabled(state.rules[index], enabled);
-      }
+      const index: number = state.rules.findIndex((rule: BtSourceRule): boolean => rule.id === ruleId);
+      if (index >= 0 && state.rules[index].supported) state.rules[index] = this.withEnabled(state.rules[index], enabled);
     });
-  }
-
-  private builtInRule(state: BtSubscriptionState, id: string, name: string): BtSourceRule {
-    return { id, subscriptionId: '', name, description: '', factoryId: 'rss', searchUrl: '',
-      tier: 0, nsfw: false, supported: true, enabled: state.builtInEnabled[id] ?? true };
   }
 
   private withEnabled(rule: BtSourceRule, enabled: boolean): BtSourceRule {
@@ -204,15 +256,29 @@ export class BtSubscriptionService {
       webCount: rules.filter((rule: BtSourceRule): boolean => rule.factoryId === 'web-selector').length };
   }
 
-  private async fetchRules(url: string, id: string): Promise<Array<BtSourceRule>> {
-    const data: string | ArrayBuffer = await fetchBtHttp(url, http.HttpDataType.STRING, MAX_BT_SUBSCRIPTION_BYTES);
-    const rules: Array<BtSourceRule> = typeof data === 'string' ? parseAnimekoSubscription(data, id) : [];
-    if (rules.length === 0) throw new Error('BT_SUBSCRIPTION_INVALID');
-    return rules;
+  private async fetchSubscription(url: string, id: string): Promise<ParsedBtSubscription> {
+    const candidates: Array<string> = [url];
+    if (url === DEFAULT_XPLAYER_SUBSCRIPTION_URL) {
+      for (const mirror of XPLAYER_SUBSCRIPTION_MIRRORS) {
+        if (candidates.indexOf(mirror) < 0) candidates.push(mirror);
+      }
+    }
+    let lastError: Error | undefined = undefined;
+    for (const candidate of candidates) {
+      try {
+        const data: string | ArrayBuffer = await fetchBtHttp(candidate, http.HttpDataType.STRING, MAX_BT_SUBSCRIPTION_BYTES);
+        const parsed: ParsedBtSubscription = typeof data === 'string' ? parseBtSubscription(data, id) : { rules: [] };
+        if (parsed.rules.length > 0) return parsed;
+        lastError = new Error('BT_SUBSCRIPTION_INVALID');
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error('BT_SUBSCRIPTION_INVALID');
+      }
+    }
+    throw lastError ?? new Error('BT_SUBSCRIPTION_INVALID');
   }
 
   private async read(): Promise<BtSubscriptionState> {
-    if (!(await fs.access(this.path))) return { subscriptions: [], rules: [], builtInEnabled: {} };
+    if (!(await fs.access(this.path))) return { subscriptions: [], rules: [], builtInEnabled: {}, defaultSeeded: false };
     return decodeBtSubscriptionState(await fs.readText(this.path));
   }
 

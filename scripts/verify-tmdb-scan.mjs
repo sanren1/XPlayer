@@ -149,7 +149,7 @@ const refreshBody = folder.slice(refreshStart, folder.indexOf('\n  }', refreshSt
 assert.match(refreshBody, /\+\+this\.childScanToken/);
 assert.match(refreshBody, /!this\.isNetwork \|\| this\.status !== 'ready'/);
 assert.ok(!refreshBody.includes("layoutNow() !== 'poster'"), 'network subtree scan must run for all layouts when ready');
-assert.match(refreshBody, /void this\.scanChildren\(scanKey, token, onBatch\);/);
+assert.match(refreshBody, /void this\.scanChildren\(scanKey, token, onBatch, seed, forced\);/);
 const scanBody = folder.slice(folder.indexOf('private async scanChildren('), folder.indexOf('private dropPosterSession('));
 assert.match(scanBody, /this\.browser\.listChildrenOneLevel\(/);
 assert.match(scanBody, /token === this\.childScanToken/);
@@ -180,15 +180,15 @@ assert.match(browser, /const SOFTWARE_DIR_RE:\s*RegExp\s*=/, 'ServerBrowser must
 assert.match(browser, /videoCount === 0 && hasSoftwareMarker && self !== trimSlash\(this\.server\?\.path \?\? ''\)/,
   'software/game pruning must skip the server root and require videoCount === 0');
 assert.match(browser, /const DIR_CACHE_TTL_MS:\s*number\s*=\s*5 \* 60 \* 1000;/, 'ServerBrowser must define 5min DIR_CACHE_TTL_MS');
-assert.match(browser, /if \(view\.exists\) this\.dirCache\.set\(trimSlash\(path\), \{ view, at: Date\.now\(\) \}\);/,
+assert.match(browser, /if \(view\.exists\) this\.cacheFor\(server\.id\)\.set\(trimSlash\(path\), \{ view, at: Date\.now\(\) \}\);/,
   'ServerBrowser.list must cache any existing listing regardless of maxEntries');
-assert.match(browser, /private readonly dirCache:\s*Map<string,\s*CachedFolderView>\s*=\s*new Map<string,\s*CachedFolderView>\(\);/);
+assert.match(browser, /private readonly dirCaches:\s*Map<string,\s*Map<string,\s*CachedFolderView>>\s*=\s*new Map<string,\s*Map<string,\s*CachedFolderView>>\(\);/);
 assert.match(browser, /peekCached\(path:\s*string\):\s*FolderView \| undefined/, 'ServerBrowser must expose peekCached');
 assert.match(browser, /async list\(path:\s*string,\s*maxEntries\?:\s*number,\s*forceRefresh:\s*boolean = false\):\s*Promise<FolderView>/);
 const deleteBody = browser.slice(browser.indexOf('async deleteEntry('), browser.indexOf('async copyEntry('));
-assert.match(deleteBody, /this\.dirCache\.clear\(\)/, 'deleteEntry must invalidate dirCache');
+assert.match(deleteBody, /this\.invalidateServer\(server\.id\)/, 'deleteEntry must invalidate server dirCache');
 const closeBody = browser.slice(browser.indexOf('async close('), browser.indexOf('private async connect('));
-assert.match(closeBody, /this\.dirCache\.clear\(\)/, 'close must invalidate dirCache');
+assert.doesNotMatch(closeBody, /this\.dirCaches\.clear\(\)/, 'close must retain per-server dirCaches');
 
 // 9. HomePage.ets: instant cached server navigation via peekCached & forceRefresh on retry
 const openBody = home.slice(home.indexOf('private async open('), home.indexOf('private async openLocal('));

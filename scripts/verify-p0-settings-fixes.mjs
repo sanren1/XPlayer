@@ -21,7 +21,7 @@ test('settings updates avoid TMDB reads and reset connection status only on URL 
   assert.doesNotMatch(sync, /refreshPosterCacheSize\(|refreshKey\(/);
   assert.match(sync, /if \([^)]*apiBaseUrl[^)]*\|\|[^)]*imageBaseUrl[^)]*\) \{[^}]*resetTmdbTestStatus\(\)/);
   const open = method(settings, '  openCategory');
-  assert.match(open, /if \(this\.category === 4 \|\| this\.category === 6\) void this\.refreshPosterCacheSize\(\)/);
+  assert.match(open, /if \(this\.category === 6\) \{[\s\S]*?refreshPosterCacheSize\(\)/);
   assert.match(open, /if \(this\.category === 4\) void this\.refreshKey\(\)/);
   assert.match(method(settings, '  private async clearPosters'), /refreshPosterCacheSize\(\)/);
   assert.match(method(settings, '  emit'), /this\.onChange\(withPreferences[\s\S]*\blongPressSpeed,/);
@@ -61,15 +61,19 @@ test('the AVPlayer notice appears above a dimmed subtitle preview', () => {
   assert.doesNotMatch(page, /scrollBar\((?!BarState\.Off)/);
 });
 
-test('BT subscription removal requires confirmation and each URL can restore its own default', () => {
+test('BT subscription and tracker removal require confirmation and official subscription can be restored', () => {
   const page = read('settings/pages/BtSettingsPage.ets');
   const dialog = read('settings/BtSubscriptionDialog.ets');
+  const trackerDialog = read('settings/BtTrackerDialog.ets');
   assert.match(page, /onDelete:\s*\(\): void => this\.confirmRemoveSubscription\(subscription\)/);
   assert.match(dialog, /Button\('删除订阅源'[\s\S]*?this\.onDelete\(\)/);
   assert.match(method(page, '  private confirmRemoveSubscription'), /this\.openConfirmation\([\s\S]*?删除[\s\S]*?removeSubscription\(subscription\.id\)/);
+  assert.match(page, /onDelete:\s*\(\): void => this\.confirmRemoveTrackerSource\(source\)/);
+  assert.match(trackerDialog, /Button\('删除 Tracker 列表'[\s\S]*?this\.onDelete\(\)/);
+  assert.match(method(page, '  private confirmRemoveTrackerSource'), /this\.openConfirmation\([\s\S]*?删除[\s\S]*?removeSource\(source\.id\)/);
   assert.match(page, /primaryTone: 'danger'[\s\S]*?onPrimary:[\s\S]*?this\.onConfirm\(\)/);
-  assert.match(page, /Button\('恢复默认'[\s\S]*?this\.input = this\.defaultUrl/);
-  assert.match(method(page, '  private edit'), /defaultUrl:[\s\S]*?DEFAULT_MIKAN_BASE_URL[\s\S]*?DEFAULT_DMHY_BASE_URL[\s\S]*?DEFAULT_TRACKER_LIST_URL/);
+  assert.match(method(page, '  private restoreDefaultSubscription'), /restoreDefaultSubscription\(\)/);
+  assert.match(page, /title: '恢复 XPlayer 官方订阅源'/);
 });
 
 test('all eleven BT fields validate at the preferences write boundary', () => {

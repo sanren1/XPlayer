@@ -10,7 +10,7 @@ import { FolderContent, VideoTileInfo } from '../components/home/FolderContent';
 import { MediaServerBrowseContent } from '../components/home/MediaServerBrowseContent';
 import { FolderCounter, MediaInfoLoader } from '../components/home/MediaInfoLoader';
 import { NarrowHome, narrowBarClearance } from '../components/home/NarrowHome';
-import { removeDeletedHistory, homeFolderEntries, HomeFolderEntries, infoFacts, patchTile, continueEntries, initialWidthVp, initialHeightVp, folderEntries, rootTitle, serverEntries, focusEntry, pickLocalFolder, loadHomeHistory, loadMediaServerHistory, HomeHistory, removeContinueItem, clearContinueItems, checkAutoAppUpdate } from '../components/home/HomeEntries';
+import { removeDeletedHistory, homeFolderEntries, HomeFolderEntries, infoFacts, patchTile, continueEntries, initialWidthVp, initialHeightVp, folderEntries, rootTitle, serverEntries, focusEntry, pickLocalFolder, loadHomeHistory, loadMediaServerHistory, HomeHistory, removeContinueItem, clearContinueItems, checkAutoAppUpdate, initLibraryIndex, effectiveServerRoot, loadEffectiveServerRoot, peekCachedPoster, cachedServerOpen, persistServerOpen, CachedOpen } from '../components/home/HomeEntries';
 import { confirmRemoveServer, removeServerCredential, ServerSheet, ServerSheetMode } from '../components/home/ServerSheet';
 import { PlayerRouteParams, pushPlayer, localRoute, localPlaylistRoute, pushNetworkPlaylist, pushBtPlayback, localContinueRoute, openRemoteContinue } from '../components/home/HomePlayback';
 import { FileInfoDialog } from '../components/home/FileInfoDialog';
@@ -94,13 +94,13 @@ struct HomePage {
     if (host === undefined) return;
     this.context = host as common.UIAbilityContext;
     this.prefsStore = new PreferencesStore(this.context); this.historyStore = new PlaybackHistoryStore(this.context);
-    this.loader.open(this.context.cacheDir); this.browser.progressStore = new NetworkProgressStore(this.context); this.mediaServerBrowser.setCacheDir(this.context.cacheDir);
+    this.loader.open(this.context.cacheDir); this.browser.progressStore = new NetworkProgressStore(this.context); this.mediaServerBrowser.setCacheDir(this.context.cacheDir); initLibraryIndex(this.context);
     void this.start();
   }
   onPageShow(): void {
     const stopped: Promise<void> = stopBtPlayerPlayback().catch((): void => {});
     if (this.returnBtSection !== undefined) { this.btSection = this.returnBtSection; this.returnBtSection = undefined; if (!this.docked()) this.narrowTab = 'bt'; }
-    if (this.started) { void stopped.then((): Promise<void> => this.loadHistory()); if (this.btSection === undefined && this.location?.kind === 'server' && this.activeMediaServer() === undefined) this.openPath(this.location.path); else this.loadMediaInfo(); }
+    if (this.started) { void stopped.then((): Promise<void> => this.loadHistory()); this.loadMediaInfo(); }
   }
   aboutToDisappear(): void { this.token += 1; this.historyGen += 1; void this.browser.close(); this.mediaServerBrowser.close(); this.loader.reset(); }
   onBackPress(): boolean {
@@ -200,12 +200,14 @@ struct HomePage {
   private ownsTopFade(): boolean { return this.btSection !== undefined ||
     (this.location !== undefined && (this.docked() || memoryOf(this.memory, this.narrowTab) !== undefined)); }
   private async open(rawLoc: BrowseLocation, forceRefresh: boolean = false, fromSidebar: boolean = false): Promise<void> {
-    const loc: BrowseLocation = rawLoc.kind === 'server' && rawLoc.path === '' ? { kind: rawLoc.kind, rootId: rawLoc.rootId, path: '/' } : rawLoc;
     const token: number = ++this.token;
+    let loc: BrowseLocation = effectiveServerRoot(rawLoc.kind === 'server' && rawLoc.path === '' ? { kind: rawLoc.kind, rootId: rawLoc.rootId, path: '/' } : rawLoc, fromSidebar, forceRefresh);
+    if (loc.kind === 'server' && loc.path === '/' && fromSidebar && !forceRefresh) { loc = await loadEffectiveServerRoot(loc, fromSidebar, forceRefresh); if (token !== this.token) return; }
     const folder = loc.kind === 'local' ? this.savedFolders().find((f: SavedLocalFolder): boolean => f.uri === loc.rootId) : undefined;
     const authorized: boolean = loc.kind === 'server' || (folder !== undefined && folder.status !== 'authorization-lost');
     const sameRoot: boolean = authorized && loc.kind === 'local' && this.listedRootId === loc.rootId;
     const keepView: boolean = (forceRefresh || (fromSidebar && sameRoot)) && authorized && sameLocation(this.location, loc) && this.status === 'ready';
+    const wantsPoster: boolean = this.settings.homeLayout === 'poster' && (this.settings.posterWallEnabled ?? false);
     const resume = keepView && fromSidebar && sameRoot ? this.localPoster : undefined;
     this.localPoster = undefined; this.offlinePoster = false;
     this.location = loc; this.memory = remember(this.memory, loc); this.infoPath = ''; this.loader.reset(); this.update({ lastBrowse: loc });
@@ -214,24 +216,31 @@ struct HomePage {
       if (this.mediaServerBrowser.activeServer()?.id !== server.id) this.mediaServerBrowser.close();
       this.posterSnapshot = undefined; this.rawView = EMPTY_VIEW; this.status = 'ready'; this.refreshView(); return;
     }
-    this.mediaServerBrowser.close();
     if (server !== undefined) this.serverPrefix = server.path;
-    if (server !== undefined && this.browser.ownsServer(server.id) && !forceRefresh && !fromSidebar) {
+    if (server !== undefined && this.browser.ownsServer(server.id) && !forceRefresh) {
       const cached: FolderView | undefined = this.browser.peekCached(toServerAbsolute(server.path, loc.path));
-      if (cached !== undefined) { this.posterSnapshot = undefined; this.rawView = relativeServerView(this.serverPrefix, cached); this.status = 'ready'; this.refreshView(); return; }
+      if (cached !== undefined) { this.posterSnapshot = peekCachedPoster('server', loc.rootId, loc.path, wantsPoster); this.rawView = relativeServerView(this.serverPrefix, cached); this.status = 'ready'; this.refreshView(); return; }
     }
-    if (sameRoot && !forceRefresh && !fromSidebar && loc.kind === 'local') { this.posterSnapshot = undefined; this.rawView = buildFolderView(this.localPaths, loc.path); this.status = 'ready'; this.refreshView(); this.loadMediaInfo(); return; }
-    if (!keepView || fromSidebar) this.posterSnapshot = undefined;
-    if (fromSidebar && folder !== undefined) this.status = 'loading';
-    if (!keepView && (!sameRoot || loc.kind === 'server')) { this.status = 'loading'; this.rawView = EMPTY_VIEW; this.refreshView(); }
-    const cachedSnap: PosterLayoutSnapshot | undefined = !keepView && authorized && this.context !== undefined && (this.settings.homeLayout === 'poster' && (this.settings.posterWallEnabled ?? false))
-      ? await PosterLayoutCache.of(this.context.cacheDir).load(loc.kind, loc.rootId, loc.path) : undefined;
+    let co: CachedOpen | undefined = undefined;
+    if (server !== undefined && !forceRefresh && this.context !== undefined) {
+      co = await cachedServerOpen(loc.rootId, loc.path, wantsPoster, this.context.cacheDir);
+      if (token !== this.token) return;
+      if (co.dir !== undefined || co.snap !== undefined) { this.browser.select(server); this.posterSnapshot = co.snap; this.rawView = co.dir?.view ?? EMPTY_VIEW; this.status = 'ready'; this.refreshView(); if (co.fresh && co.dir !== undefined) return; }
+    }
+    const localSnap: PosterLayoutSnapshot | undefined = loc.kind === 'local' && authorized && !keepView ? peekCachedPoster('local', loc.rootId, loc.path, wantsPoster) : undefined;
+    const hydrated: boolean = (co !== undefined && (co.dir !== undefined || co.snap !== undefined)) || localSnap !== undefined;
+    if (sameRoot && !forceRefresh && !fromSidebar && loc.kind === 'local') { this.posterSnapshot = localSnap; this.rawView = buildFolderView(this.localPaths, loc.path); this.status = 'ready'; this.refreshView(); this.loadMediaInfo(); return; }
+    if ((!keepView || fromSidebar) && !hydrated) this.posterSnapshot = undefined;
+    if (fromSidebar && folder !== undefined && !hydrated) this.status = 'loading';
+    if (!keepView && (!sameRoot || loc.kind === 'server')) { if (!hydrated) { this.status = 'loading'; this.rawView = EMPTY_VIEW; this.refreshView(); } }
+    const cachedSnap: PosterLayoutSnapshot | undefined = localSnap ?? (!keepView && !hydrated && authorized && this.context !== undefined && wantsPoster
+      ? await PosterLayoutCache.of(this.context.cacheDir).load(loc.kind, loc.rootId, loc.path) : undefined);
     const seed = resume ?? cachedSnap;
     const showSeed = seed !== undefined && (folder === undefined || await this.folders.hasActiveReadPermission(folder));
     if (token !== this.token) return;
     if (showSeed) { this.posterSnapshot = seed; this.status = 'ready'; if (!resume) { this.rawView = EMPTY_VIEW; this.refreshView(); } }
     if (loc.kind === 'local') await this.openLocal(loc, sameRoot && !forceRefresh && !fromSidebar, token, forceRefresh);
-    else await this.openServer(loc, server, token, forceRefresh, fromSidebar);
+    else await this.openServer(loc, server, token, forceRefresh, fromSidebar, co);
   }
 
   private async openLocal(loc: BrowseLocation, cached: boolean, token: number, forceRefresh: boolean): Promise<void> {
@@ -242,24 +251,17 @@ struct HomePage {
       if (token !== this.token) return;
       if (listing.status === 'permission-required') {
         this.localPoster = undefined; this.posterSnapshot = undefined; this.listedRootId = '';
-        this.setFolderStatus(folder.uri, 'authorization-lost');
-        this.status = 'permission-required';
-        return;
+        this.setFolderStatus(folder.uri, 'authorization-lost'); this.status = 'permission-required'; return;
       }
       if (listing.status === 'error') { this.showError(listing.message); return; }
-      this.setFolderStatus(folder.uri, 'ready');
-      this.localBase = listing.basePath;
-      this.localPaths = listing.relativePaths;
-      this.listedRootId = loc.rootId;
+      this.setFolderStatus(folder.uri, 'ready'); this.localBase = listing.basePath; this.localPaths = listing.relativePaths; this.listedRootId = loc.rootId;
     }
     this.rawView = buildFolderView(this.localPaths, loc.path); if (!cached || !this.rawView.folders.length && !this.rawView.videos.length) this.posterSnapshot = undefined;
     if (forceRefresh && !this.rawView.exists) this.rawView = EMPTY_VIEW;
-    this.status = 'ready';
-    this.refreshView();
-    this.loadMediaInfo();
+    this.status = 'ready'; this.refreshView(); this.loadMediaInfo();
   }
 
-  private async openServer(loc: BrowseLocation, server: SavedServer | undefined, token: number, forceRefresh: boolean = false, fromSidebar: boolean = false): Promise<void> {
+  private async openServer(loc: BrowseLocation, server: SavedServer | undefined, token: number, forceRefresh: boolean = false, fromSidebar: boolean = false, co?: CachedOpen): Promise<void> {
     if (server === undefined) return this.reresolve();
     try {
       const result: ServerOpenResult = await this.browser.open(server, toServerAbsolute(server.path, loc.path));
@@ -280,11 +282,11 @@ struct HomePage {
       if (token !== this.token) return;
       if (fromSidebar) {
         const destination: BrowseLocation = { kind: loc.kind, rootId: loc.rootId, path: finalView.path };
-        this.location = destination;
-        this.memory = remember(this.memory, destination);
+        this.location = destination; this.memory = remember(this.memory, destination);
       }
-      this.posterSnapshot = undefined; this.rawView = finalView.view;
-      this.status = 'ready';
+      this.posterSnapshot = finalView.path === loc.path ? co?.snap : peekCachedPoster('server', loc.rootId, finalView.path, this.settings.homeLayout === 'poster' && (this.settings.posterWallEnabled ?? false));
+      this.rawView = finalView.view; this.status = 'ready';
+      persistServerOpen(loc.rootId, finalView.path, finalView.view, finalView.path === loc.path ? co?.dir : undefined, fromSidebar && loc.path === '/' && finalView.path !== '/' ? finalView.path : undefined);
     } catch (_) {
       if (token === this.token) this.serverFail('无法读取此文件夹，请检查网络');
     }
@@ -292,25 +294,20 @@ struct HomePage {
   }
 
   private serverFail(message: string): void {
-    if (this.posterSnapshot !== undefined) { this.offlinePoster = true; return; }
-    this.message = message; this.status = 'error';
+    if (this.posterSnapshot !== undefined) { this.offlinePoster = true; return; } this.message = message; this.status = 'error';
   }
   private showError(message: string): void { this.listedRootId = ''; this.message = message; this.status = 'error'; }
 
   private reresolve(): void {
-    this.listedRootId = '';
-    const start: BrowseLocation | undefined = this.docked() ? this.startLocation() : undefined; // narrow shows the tab's list instead
+    this.listedRootId = ''; const start: BrowseLocation | undefined = this.docked() ? this.startLocation() : undefined; // narrow shows the tab's list instead
     if (start === undefined) {
-      this.token += 1;
-      this.loader.reset();
-      this.location = undefined;
+      this.token += 1; this.loader.reset(); this.location = undefined;
     } else void this.open(start);
   }
 
   private openPath(path: string, forceRefresh: boolean = false): void {
     const loc: BrowseLocation | undefined = this.location;
-    if (loc === undefined) return;
-    void this.open({ kind: loc.kind, rootId: loc.rootId, path: loc.kind === 'server' && path === '' ? '/' : path }, forceRefresh);
+    if (loc !== undefined) void this.open({ kind: loc.kind, rootId: loc.rootId, path: loc.kind === 'server' && path === '' ? '/' : path }, forceRefresh);
   }
 
   private async refreshCurrentLocation(): Promise<void> {
@@ -332,8 +329,7 @@ struct HomePage {
     return sameLocation(loc, this.location) && (this.docked() || sameLocation(loc, memoryOf(this.memory, this.narrowTab)));
   }
   private goRoot(): void {
-    const loc: BrowseLocation | undefined = this.location;
-    if (loc === undefined) return;
+    const loc: BrowseLocation | undefined = this.location; if (loc === undefined) return;
     const root: string = loc.kind === 'server' ? '/' : '';
     if ((this.status === 'loading' && loc.path === root) || (loc.kind === 'server' && this.status === 'error')) return; // a failed network open is retried only by the user (重试)
     void this.open({ kind: loc.kind, rootId: loc.rootId, path: root });
@@ -426,8 +422,7 @@ struct HomePage {
   }
 
   private openPosterDetailPage(group: PosterGroup, match: PosterMatch | undefined, posterFile?: string): void {
-    const loc: BrowseLocation | undefined = this.location;
-    if (loc === undefined) return;
+    const loc: BrowseLocation | undefined = this.location; if (loc === undefined) return;
     const token: number = this.token;
     openPosterDetail(this.getUIContext(), buildPosterDetailPayload({
       group, match, posterFile, settings: this.settings, browseVideos: this.view.videos, backdropMode: this.settings.posterDetailBackdrop ?? 'still',
@@ -498,8 +493,8 @@ struct HomePage {
   private serverSaved(server: SavedServer): void {
     const reopen: boolean = this.sheetMode !== 'edit' || (this.location !== undefined && this.location.rootId === server.id);
     this.sheetVisible = false;
-    if (this.browser.ownsServer(server.id)) void this.browser.close();
-    if (isMediaServerProtocol(getServerProtocol(server)) || this.mediaServerBrowser.activeServer()?.id === server.id) this.mediaServerBrowser.close();
+    this.browser.invalidateServer(server.id); if (this.browser.ownsServer(server.id)) void this.browser.close();
+    if (isMediaServerProtocol(getServerProtocol(server)) || this.mediaServerBrowser.activeServer()?.id === server.id) { this.mediaServerBrowser.invalidateServer(server.id); this.mediaServerBrowser.close(); }
     this.update({ servers: upsertServer(this.savedServers(), server) });
     if (isMediaServerProtocol(getServerProtocol(server))) { if (reopen) this.mediaServerRevision += 1; void this.loadHistory(); }
     if (reopen) this.selectRoot('server', server.id);
@@ -508,8 +503,8 @@ struct HomePage {
   private serverDeleted(id: string): void {
     const deleted: SavedServer | undefined = this.savedServers().find((s: SavedServer): boolean => s.id === id);
     this.sheetVisible = false;
-    if (this.browser.ownsServer(id)) void this.browser.close();
-    if (deleted === undefined || isMediaServerProtocol(getServerProtocol(deleted)) || this.mediaServerBrowser.activeServer()?.id === id) this.mediaServerBrowser.close();
+    this.browser.invalidateServer(id); if (this.browser.ownsServer(id)) void this.browser.close();
+    if (deleted === undefined || isMediaServerProtocol(getServerProtocol(deleted)) || this.mediaServerBrowser.activeServer()?.id === id) { this.mediaServerBrowser.invalidateServer(id); this.mediaServerBrowser.close(); }
     this.update({ servers: this.savedServers().filter((s: SavedServer): boolean => s.id !== id) });
     if (deleted !== undefined && isMediaServerProtocol(getServerProtocol(deleted))) void this.loadHistory();
     if (this.location !== undefined && this.location.rootId === id) this.reresolve();

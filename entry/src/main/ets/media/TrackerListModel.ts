@@ -1,4 +1,7 @@
 export const DEFAULT_TRACKER_LIST_URL: string = 'https://cf.trackerslist.com/all.txt';
+export const DEFAULT_TRACKER_SOURCE_ID: string = 'xiu2-default';
+export const DEFAULT_TRACKER_SOURCE_NAME: string = 'XIU2 TrackersListCollection（默认）';
+export const TRACKER_SOURCE_REPO_URL: string = 'https://github.com/XIU2/TrackersListCollection';
 export const TRACKER_LIST_MIRRORS: ReadonlyArray<string> = [
   'https://trackerslist.com/all.txt',
   'https://fastly.jsdelivr.net/gh/XIU2/TrackersListCollection@master/all.txt',
@@ -62,4 +65,87 @@ export function sanitizeBtTrackerUrl(raw: string | undefined, fallback: string):
   const base: string = sanitizeBtBaseUrl(value.slice(0, split), '');
   const query: string = value.slice(split + 1);
   return base.length > 0 && !/[\s#\\\u0000-\u001f\u007f]/.test(query) ? base + '?' + query : fallback;
+}
+
+export interface TrackerListSource {
+  readonly id: string;
+  readonly name: string;
+  readonly url: string;
+  readonly enabled: boolean;
+  readonly builtIn?: boolean;
+}
+
+function defaultBuiltInSource(): TrackerListSource {
+  return {
+    id: DEFAULT_TRACKER_SOURCE_ID,
+    name: DEFAULT_TRACKER_SOURCE_NAME,
+    url: DEFAULT_TRACKER_LIST_URL,
+    enabled: true,
+    builtIn: true
+  };
+}
+
+function trackerHostLabel(url: string): string {
+  return /^https:\/\/([^/?#:]+)/i.exec(url)?.[1] ?? '自定义 Tracker';
+}
+
+export function defaultTrackerSources(legacyUrl?: string): Array<TrackerListSource> {
+  const sources: Array<TrackerListSource> = [defaultBuiltInSource()];
+  const cleanLegacy: string = sanitizeBtTrackerUrl(legacyUrl, '');
+  if (cleanLegacy.length > 0 && cleanLegacy.toLowerCase() !== DEFAULT_TRACKER_LIST_URL.toLowerCase()) {
+    sources.push({
+      id: 'legacy-custom',
+      name: trackerHostLabel(cleanLegacy),
+      url: cleanLegacy,
+      enabled: true
+    });
+  }
+  return sources;
+}
+
+export function encodeTrackerSources(sources: ReadonlyArray<TrackerListSource>): string {
+  return JSON.stringify(sources);
+}
+
+export function decodeTrackerSources(raw: string, legacyUrl?: string): Array<TrackerListSource> {
+  let parsed: Array<TrackerListSource> | null;
+  try {
+    parsed = JSON.parse(raw) as Array<TrackerListSource> | null;
+  } catch (_) {
+    return defaultTrackerSources(legacyUrl);
+  }
+  if (!Array.isArray(parsed)) return defaultTrackerSources(legacyUrl);
+  const result: Array<TrackerListSource> = [];
+  const seenIds: Set<string> = new Set<string>();
+  const seenUrls: Set<string> = new Set<string>();
+  let hasBuiltIn: boolean = false;
+  for (const item of parsed) {
+    if (typeof item?.id !== 'string' || !item.id.trim() || typeof item.url !== 'string' || typeof item.enabled !== 'boolean') {
+      continue;
+    }
+    const id: string = item.id.trim();
+    if (seenIds.has(id)) continue;
+    if (id === DEFAULT_TRACKER_SOURCE_ID) {
+      hasBuiltIn = true;
+      seenIds.add(id);
+      seenUrls.add(DEFAULT_TRACKER_LIST_URL.toLowerCase());
+      const name: string = typeof item.name === 'string' && item.name.trim().length > 0 ?
+        item.name.trim() : DEFAULT_TRACKER_SOURCE_NAME;
+      result.push({ id, name, url: DEFAULT_TRACKER_LIST_URL, enabled: item.enabled, builtIn: true });
+      continue;
+    }
+    const cleanUrl: string = sanitizeBtTrackerUrl(item.url, '');
+    if (cleanUrl.length === 0) continue;
+    const urlKey: string = cleanUrl.toLowerCase();
+    if (urlKey === DEFAULT_TRACKER_LIST_URL.toLowerCase() || seenUrls.has(urlKey)) continue;
+    seenIds.add(id);
+    seenUrls.add(urlKey);
+    const name: string = typeof item.name === 'string' && item.name.trim().length > 0 ?
+      item.name.trim() : trackerHostLabel(cleanUrl);
+    result.push({ id, name, url: cleanUrl, enabled: item.enabled });
+  }
+  if (!hasBuiltIn) {
+    result.unshift(defaultBuiltInSource());
+  }
+  return result;
 }

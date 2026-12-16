@@ -17,6 +17,9 @@ import { BtProgressStore } from '../../data/BtProgressStore';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
 import { BtProgressEntry, MediaServerContinueEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
 import { loadMediaServerContinueEntries } from '../../media/MediaServerBrowser';
+import { MediaLibraryIndex } from '../../data/MediaLibraryIndex';
+import { CachedDirRecord, folderViewFingerprint, isFreshTimestamp, SERVER_DIR_FRESH_TTL_MS } from '../../data/MediaLibraryIndexModel';
+import { PosterLayoutSnapshot } from '../../data/PosterLayoutCache';
 export { canUseMaterial, immersiveMenuMaterial } from '../GlassSurface';
 export { checkAutoAppUpdate } from '../../media/AppUpdateService';
 
@@ -223,4 +226,52 @@ export async function pickLocalFolder(folders: LocalFolderRepository, context: c
     promptAction.showToast({ message: '无法添加此文件夹，请重试' });
     return undefined;
   });
+}
+
+export function initLibraryIndex(context: common.UIAbilityContext): void {
+  MediaLibraryIndex.shared().init(context, context.cacheDir).catch((): void => {});
+}
+
+/** Auto-descend target remembered from a previous sidebar open; applies only to a plain sidebar open of the server root. */
+export function effectiveServerRoot(loc: BrowseLocation, fromSidebar: boolean, forceRefresh: boolean): BrowseLocation {
+  if (loc.kind !== 'server' || loc.path !== '/' || !fromSidebar || forceRefresh) return loc;
+  const resolved: string | undefined = MediaLibraryIndex.shared().peekResolvedRootPath('server', loc.rootId);
+  return resolved === undefined || resolved === '' ? loc : { kind: loc.kind, rootId: loc.rootId, path: resolved };
+}
+
+export async function loadEffectiveServerRoot(loc: BrowseLocation, fromSidebar: boolean, forceRefresh: boolean): Promise<BrowseLocation> {
+  if (loc.kind !== 'server' || loc.path !== '/' || !fromSidebar || forceRefresh) return loc;
+  const resolved: string | undefined = await MediaLibraryIndex.shared().loadResolvedRootPath('server', loc.rootId).catch((): undefined => undefined);
+  return resolved === undefined || resolved === '' ? loc : { kind: loc.kind, rootId: loc.rootId, path: resolved };
+}
+
+export function peekCachedPoster(kind: 'local' | 'server', rootId: string, path: string, wantsPoster: boolean): PosterLayoutSnapshot | undefined {
+  return wantsPoster ? MediaLibraryIndex.shared().peekPosterLayout(kind, rootId, path) : undefined;
+}
+
+export interface CachedOpen {
+  readonly snap: PosterLayoutSnapshot | undefined;
+  readonly dir: CachedDirRecord | undefined;
+  readonly fresh: boolean;
+}
+
+/** L1 synchronous peek first; only an L1 miss awaits SQLite, so a warm open never flashes a skeleton. */
+export async function cachedServerOpen(rootId: string, path: string, wantsPoster: boolean, cacheDir: string): Promise<CachedOpen> {
+  const index: MediaLibraryIndex = MediaLibraryIndex.shared();
+  let snap: PosterLayoutSnapshot | undefined = wantsPoster ? index.peekPosterLayout('server', rootId, path) : undefined;
+  let dir: CachedDirRecord | undefined = index.peekDirectory('server', rootId, path);
+  if (wantsPoster && snap === undefined) {
+    snap = await index.loadPosterLayout('server', rootId, path, cacheDir).catch((): undefined => undefined);
+  }
+  if (dir === undefined) {
+    dir = await index.loadDirectory('server', rootId, path).catch((): undefined => undefined);
+  }
+  return { snap, dir, fresh: dir !== undefined && isFreshTimestamp(dir.updatedAt, SERVER_DIR_FRESH_TTL_MS) };
+}
+
+/** Persists a live server listing (only when it differs from the cached one) and the auto-descend target. */
+export function persistServerOpen(rootId: string, path: string, view: FolderView, cached: CachedDirRecord | undefined, resolved: string | undefined): void {
+  const index: MediaLibraryIndex = MediaLibraryIndex.shared();
+  if (view.exists && (cached === undefined || cached.fingerprint !== folderViewFingerprint(view))) index.saveDirectory('server', rootId, path, view).catch((): void => {});
+  if (resolved !== undefined) index.saveResolvedRootPath('server', rootId, resolved).catch((): void => {});
 }

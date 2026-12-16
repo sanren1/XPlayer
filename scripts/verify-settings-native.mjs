@@ -10,7 +10,7 @@ assert.match(panel, /Navigation\(/);
 assert.match(panel, /NavigationMode.Split[\s\S]*NavigationMode.Stack/);
 
 const titles = [...panel.matchAll(/this\.categoryItem\(\d+, '([^']+)', \$r\('sys\.symbol\.([^']+)'/g)];
-assert.deepEqual(titles.map((match) => match[1]), ['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与关于']);
+assert.deepEqual(titles.map((match) => match[1]), ['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与数据', '关于']);
 assert.match(panel, /import \{ GeneralSettingsPage \}[\s\S]*?GeneralSettingsPage\(\{/);
 assert.ok(titles.every((match) => match[2].endsWith('_fill')));
 assert.match(panel, /NavDestination\(\)[\s\S]*?title\(\{ builder: this\.panelTitle\.bind\(this, route\.title\)/);
@@ -83,7 +83,7 @@ assert.match(panel, /if \(this\.split\) \{\s*Divider\(\)\.vertical\(true\)/, 'sp
 assert.ok(!rows.includes('arrowshape_right_fill'), 'no heavy arrow');
 assert.match(rows, /sys\.symbol\.chevron_right/, 'light chevron');
 assert.match(rows, /export function settingsGroupHeader[\s\S]*?ListItem\(\) \{\s*Text\(title\)/, 'group title is its own ListItem');
-for (const f of ['General', 'Playback', 'Picture', 'Subtitles', 'Poster', 'Storage']) {
+for (const f of ['General', 'Playback', 'Picture', 'Subtitles', 'Poster', 'Storage', 'About']) {
   const src = readFileSync(new URL(`${f}SettingsPage.ets`, pageDir), 'utf8');
   assert.ok(!/ListItemGroup\(\{\s*header/.test(src), `${f}: no header inside the carded ListItemGroup`);
   assert.ok(!/settingsGroupHeader\.bind|=>\s*settingsGroupHeader/.test(src), `${f}: global builder only called directly`);
@@ -105,7 +105,7 @@ for (const [name, list] of [['light', light], ['dark', dark]]) {
   assert.ok(colorOf(list, 'xp_panel') && colorOf(list, 'xp_card'), `${name}: panel and card colours exist`);
   assert.notEqual(colorOf(list, 'xp_panel'), colorOf(list, 'xp_card'), `${name}: card differs from panel`);
 }
-for (const f of ['General', 'Playback', 'Picture', 'Subtitles', 'Poster', 'Storage']) {
+for (const f of ['General', 'Playback', 'Picture', 'Subtitles', 'Poster', 'Storage', 'About']) {
   const src = readFileSync(new URL(`${f}SettingsPage.ets`, pageDir), 'utf8');
   assert.ok(!src.includes('backgroundColor(Tokens.surface)'), `${f}: cards use Tokens.card`);
   assert.match(src, /borderRadius\(20\)\.backgroundColor\(Tokens\.card\)/, `${f}: card radius 20`);
@@ -117,13 +117,15 @@ assert.equal((panel.match(/height: TITLE_HEIGHT/g) || []).length, 2, 'same title
 assert.ok(!/\.title\('设置'\)|\.title\(route\.title\)/.test(panel), 'no default-size titles');
 assert.match(panel, /margin\(\{ right: \d+, top: \(TITLE_HEIGHT - Tokens\.touchMin\) \/ 2 \}\)/, 'close button centred on the title row');
 const storage = readFileSync(new URL('StorageSettingsPage.ets', pageDir), 'utf8');
-assert.match(storage, /getBundleInfoForSelf\(bundleManager\.BundleFlag\.GET_BUNDLE_INFO_DEFAULT\)[\s\S]*?trailing: this\.versionName/);
+const about = readFileSync(new URL('AboutSettingsPage.ets', pageDir), 'utf8');
+assert.match(about, /getBundleInfoForSelf\(bundleManager\.BundleFlag\.GET_BUNDLE_INFO_DEFAULT\)[\s\S]*?trailing: this\.versionName/);
 assert.match(storage, /await pasteboard\.getSystemPasteboard\(\)\.setData\([^\n]*this\.correlationId\)\);\s*promptAction\.showToast\(\{ message: '已复制关联码'/);
 const rowOf = (title) => storage.split(String.fromCharCode(10)).find((l) => l.includes(`ListRow({ title: '${title}'`)) ?? '';
-for (const t of ['清除海报缓存', '清除缩略图缓存']) {
+for (const t of ['缩略图缓存', '海报与媒体库索引缓存', 'BT 在线缓冲']) {
   assert.ok(rowOf(t).includes('action: true') && !rowOf(t).includes('danger'), `${t}: accent`);
 }
-for (const t of ['清除播放记录', '清除文件夹记忆']) {
+assert.match(storage, /title: '清理全部缓存'[\s\S]*?action: true[\s\S]*?confirmClearAllCaches\(\)/, '清理全部缓存: accent and confirmed');
+for (const t of ['清除播放记录', '清除文件夹记忆', '清除手动海报匹配']) {
   assert.ok(rowOf(t).includes('danger: true') && /confirmClear/.test(rowOf(t)), `${t}: red and confirmed`);
 }
 
