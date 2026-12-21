@@ -14,7 +14,7 @@ import {
   PickContext, SearchStep, TmdbAuth, TmdbErrorCategory, TmdbImageSize, TmdbKind, TmdbResult, TmdbTestResult,
   authOf, classifyTmdbFailure, externalPosterFileName, findByImdbUrl, matchSource, rankCandidates, TmdbCandidate,
   configurationUrl, imageUrl, normalizeHttpsBase, pickResult, posterFileName, requiresExactPosterTitle,
-  sanitizeExternalPosterUrl, searchSequence, searchUrl, withTitle
+  sanitizeExternalPosterUrl, searchSequence, searchUrl, withTitle, withYear
 } from './TmdbModel';
 import { BangumiSubjectResult, normalizeMediaTitle } from './BangumiModel';
 import { searchBangumiBridge } from './BangumiClient';
@@ -488,7 +488,7 @@ export class TmdbClient {
         if (tmdbId !== undefined) {
           const info: TmdbDetailInfo | undefined = await this.requestDetail(wdKind, tmdbId, this.language, auth);
           if (info !== undefined && info.posterPath !== undefined) {
-            return { match: withTitle({ id: info.id, kind: wdKind, posterPath: info.posterPath }, this.language, info.title), networkFailed: false };
+            return { match: withYear(withTitle({ id: info.id, kind: wdKind, posterPath: info.posterPath }, this.language, info.title), info.year), networkFailed: false };
           }
         }
         if (wd.imdbId !== undefined) {
@@ -503,17 +503,17 @@ export class TmdbClient {
         (normalizeMediaTitle(bgmHit.name) === wantedNorm || normalizeMediaTitle(bgmHit.nameCn) === wantedNorm);
       if (bgmHit !== undefined && bgmExactTitle && bgmHit.id > 0 && bgmHit.posterUrl !== undefined) {
         const label: string = this.language.startsWith('zh') && bgmHit.nameCn.length > 0 ? bgmHit.nameCn : (bgmHit.name.length > 0 ? bgmHit.name : bgmHit.nameCn);
-        const match: PosterMatch = withTitle(
+        const match: PosterMatch = withYear(withTitle(
           { id: bgmHit.id, kind: fallbackKind, source: 'bangumi', posterPath: '', externalPosterUrl: bgmHit.posterUrl },
           this.language, label
-        );
+        ), bgmHit.year);
         return { match, networkFailed: false };
       }
       if (aniHit !== undefined && aniHit.id > 0 && aniHit.posterUrl !== undefined) {
-        const match: PosterMatch = withTitle(
+        const match: PosterMatch = withYear(withTitle(
           { id: aniHit.id, kind: fallbackKind, source: 'anilist', posterPath: '', externalPosterUrl: aniHit.posterUrl },
           this.language, aniHit.title
-        );
+        ), aniHit.year);
         return { match, networkFailed: false };
       }
     }
@@ -591,7 +591,10 @@ export class TmdbClient {
           if (Number.isSafeInteger(item.id) && item.id > 0 && typeof item.poster_path === 'string' &&
             /^\/[A-Za-z0-9_-]+\.(?:jpg|png)$/.test(item.poster_path)) {
             const title: string = (kind === 'movie' ? item.title : item.name) ?? '';
-            return withTitle({ id: item.id, kind, posterPath: item.poster_path }, this.language, title);
+            const date: string | undefined = kind === 'movie' ? item.release_date : item.first_air_date;
+            const yearMatch: RegExpMatchArray | null = typeof date === 'string' ? date.match(/^(\d{4})/) : null;
+            const year: number | undefined = yearMatch !== null ? Number(yearMatch[1]) : undefined;
+            return withYear(withTitle({ id: item.id, kind, posterPath: item.poster_path }, this.language, title), year);
           }
         }
       }

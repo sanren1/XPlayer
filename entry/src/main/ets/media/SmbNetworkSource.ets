@@ -9,6 +9,13 @@ import type {
 } from './ReadOnlyNetworkSource';
 
 const MAX_SMB_READ_BYTES: number = 4 * 1024 * 1024;
+const SMB_PARALLEL_MIN_BYTES: number = 16 * 1024 * 1024;
+const SMB_PARALLEL_CONNECTIONS: number = 4;
+
+interface SmbDownloadHandle {
+  readonly connectionId: number;
+  readonly fileId: number;
+}
 
 interface SmbLocation {
   readonly encodedPath: string;
@@ -283,16 +290,57 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
     }
   }
 
+  private async openExtraDownloadHandle(session: ReadOnlyNetworkSession, share: string,
+    nativePath: string): Promise<SmbDownloadHandle> {
+    const connId: number = await this.connect(session, share);
+    let openedFileId: number | undefined;
+    try {
+      this.requireSession(session);
+      const file: SmbFile = await smb.openFile(connId, nativePath);
+      openedFileId = file.fileId;
+      return { connectionId: connId, fileId: file.fileId };
+    } catch (error) {
+      if (openedFileId !== undefined) {
+        try {
+          await smb.closeFile(connId, openedFileId);
+        } catch (_) {
+          // Connection disconnect handles remaining cleanup.
+        }
+      }
+      await this.disconnect(connId);
+      throw error as Error;
+    }
+  }
+
   private async executeDownloadToFd(session: ReadOnlyNetworkSession, share: string, nativePath: string,
     fd: number, options?: NetworkDownloadOptions): Promise<number> {
-    const connectionId: number = await this.connect(session, share);
-    let fileId: number | undefined;
+    const primaryConnectionId: number = await this.connect(session, share);
+    const connectionIds: number[] = [primaryConnectionId];
+    const fileIds: number[] = [];
     let timer: number | undefined;
     try {
       this.requireSession(session);
       if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
-      const file: SmbFile = await smb.openFile(connectionId, nativePath);
-      fileId = file.fileId;
+      const primaryFile: SmbFile = await smb.openFile(primaryConnectionId, nativePath);
+      fileIds.push(primaryFile.fileId);
+      this.requireSession(session);
+      if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
+
+      if (primaryFile.size >= SMB_PARALLEL_MIN_BYTES) {
+        const extraCount: number = SMB_PARALLEL_CONNECTIONS - 1;
+        const extraTasks: Promise<SmbDownloadHandle>[] = [];
+        for (let i: number = 0; i < extraCount; i++) {
+          extraTasks.push(this.openExtraDownloadHandle(session, share, nativePath));
+        }
+        const results: PromiseSettledResult<SmbDownloadHandle>[] = await Promise.allSettled(extraTasks);
+        for (const result of results) {
+          if (result.status === 'fulfilled') {
+            connectionIds.push(result.value.connectionId);
+            fileIds.push(result.value.fileId);
+          }
+        }
+      }
+
       this.requireSession(session);
       if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
       if (options?.isCancelled !== undefined) {
@@ -301,21 +349,30 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
         timer = setInterval((): void => {
           if (!cancelSent && (checkCancelled() || !session.isOpen())) {
             cancelSent = true;
-            void smb.cancelDownload(connectionId).catch((): void => {});
+            for (const id of connectionIds) {
+              void smb.cancelDownload(id).catch((): void => {});
+            }
           }
         }, 120);
       }
-      return await smb.downloadToFd(connectionId, file.fileId, fd, file.size, options?.onProgress);
+      if (connectionIds.length > 1) {
+        return await smb.downloadToFdMulti(connectionIds, fileIds, fd, primaryFile.size, options?.onProgress);
+      }
+      return await smb.downloadToFd(primaryConnectionId, primaryFile.fileId, fd, primaryFile.size, options?.onProgress);
     } finally {
       if (timer !== undefined) clearInterval(timer);
-      if (fileId !== undefined) {
+      for (let i: number = 0; i < fileIds.length; i++) {
         try {
-          await smb.closeFile(connectionId, fileId);
+          await smb.closeFile(connectionIds[i], fileIds[i]);
         } catch (_) {
           // Connection disconnect handles remaining cleanup.
         }
       }
-      await this.disconnect(connectionId);
+      const disconnects: Promise<void>[] = [];
+      for (const id of connectionIds) {
+        disconnects.push(this.disconnect(id));
+      }
+      await Promise.all(disconnects);
     }
   }
 

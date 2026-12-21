@@ -200,7 +200,7 @@ const dts = text('entry/src/main/cpp/types/libxplayer_smb/index.d.ts');
 const cmake = text('entry/src/main/cpp/CMakeLists.txt');
 const browser = text('entry/src/main/ets/media/ServerBrowser.ets');
 const exported = [...dts.matchAll(/export function (\w+)/g)].map((m) => m[1]).sort();
-assert.deepEqual(exported, ['cancelDownload', 'closeFile', 'connect', 'disconnect', 'downloadToFd', 'list', 'listShares', 'openFile', 'readAt', 'rmdir', 'stat', 'unlink']);
+assert.deepEqual(exported, ['cancelDownload', 'closeFile', 'connect', 'disconnect', 'downloadToFd', 'downloadToFdMulti', 'list', 'listShares', 'openFile', 'readAt', 'rmdir', 'stat', 'unlink']);
 assert.deepEqual([...cpp.matchAll(/Binding\{"(\w+)"/g)].map((m) => m[1]).sort(), exported);
 assert.doesNotMatch(`${dts}\n${cpp}`, /smb2_(write|pwrite|mkdir|rename|truncate|ftruncate|fsync|symlink|set_file_info)|O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)|\bdelete\w*\s*\(|\bmkdir\w*\s*\(/i);
 assert.doesNotMatch(cpp, /printf|fprintf|std::cout|std::cerr|hilog|OH_LOG/);
@@ -242,7 +242,7 @@ assert.match(ets, /releaseSession[\s\S]*?state\.sharePool\.values\(\)[\s\S]*?thi
 assert.match(ets, /finally \{\s*if \(!retained\) await this\.disconnect\(connectionId\);/);
 assert.match(ets, /releaseFile[\s\S]*?smb\.closeFile\([\s\S]*?finally \{\s*await this\.disconnect\(record\.connectionId\);/);
 assert.equal((ets.match(/smb\.connect\(/g) ?? []).length, 1);
-assert.equal((ets.match(/this\.connect\(/g) ?? []).length, 3);
+assert.equal((ets.match(/this\.connect\(/g) ?? []).length, 4);
 assert.match(ets, /session\.useCredentials/);
 assert.doesNotMatch(ets, /CredentialVault|Preferences|preferences/);
 // Dispatch through ServerBrowser, same lease/proxy path as FTP and WebDAV.

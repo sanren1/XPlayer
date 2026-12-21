@@ -169,8 +169,8 @@ export async function descendServerView(path: string, view: FolderView, enabled:
   return { path, view };
 }
 
-/** Name starts A-Z; recent starts newest first (descending). */
-export function defaultAscending(field: 'name' | 'recent'): boolean {
+/** Name starts A-Z; recent and release year start newest first (descending). */
+export function defaultAscending(field: 'name' | 'recent' | 'year'): boolean {
   return field === 'name';
 }
 

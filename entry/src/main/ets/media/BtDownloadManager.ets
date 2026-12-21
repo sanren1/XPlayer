@@ -29,6 +29,7 @@ export interface BtDownloadInput {
   readonly targetDirUri: string;
   readonly targetFolderName: string;
   readonly trackerUrl?: string;
+  readonly keepRootFolder?: boolean;
 }
 
 export class BtMoveResult {
@@ -61,6 +62,8 @@ export interface BtDownloadTaskView {
   readonly progress: number;
   readonly downloadRate: number;
   readonly numPeers: number;
+  readonly downloadedBytes?: number;
+  readonly totalBytes?: number;
   readonly savedLocalPath?: string;
   readonly savedLocalPaths: Array<string>;
   readonly errorMessage?: string;
@@ -113,6 +116,7 @@ interface PersistedDownloadJob {
   readonly magnet?: string;
   readonly torrentFile?: string;
   readonly trackerUrl?: string;
+  readonly keepRootFolder?: boolean;
   readonly errorMessage?: string;
 }
 
@@ -170,6 +174,7 @@ class DownloadJob {
   magnet: string | undefined;
   torrentFile: string | undefined;
   trackerUrl: string | undefined;
+  keepRootFolder: boolean = true;
   lastStatus: TorrentStatus | undefined;
 
   get savedLocalPaths(): Array<string> {
@@ -193,6 +198,7 @@ class DownloadJob {
     this.fileIndices = input.fileIndices.slice();
     this.magnet = input.magnet;
     this.trackerUrl = input.trackerUrl;
+    this.keepRootFolder = input.keepRootFolder !== false;
     this.totalBytes = this.files.reduce((total: number, file: TorrentFileInfo): number => total + file.size, 0);
   }
 
@@ -215,6 +221,7 @@ class DownloadJob {
       magnet: this.magnet,
       torrentFile: this.torrentFile,
       trackerUrl: this.trackerUrl,
+      keepRootFolder: this.keepRootFolder,
       errorMessage: this.errorMessage
     };
   }
@@ -224,6 +231,7 @@ class DownloadJob {
       move: this.move,
       taskId: this.taskId, title: this.title, targetFolderName: this.targetFolderName,
       state: this.state, progress: this.progress, downloadRate: this.downloadRate, numPeers: this.numPeers,
+      downloadedBytes: this.downloadedBytes, totalBytes: this.totalBytes,
       savedLocalPath: this.savedFiles[0]?.uri, savedLocalPaths: this.savedLocalPaths, errorMessage: this.errorMessage
     };
   }
@@ -403,7 +411,8 @@ export class BtDownloadManager {
           infoHash: typeof item.infoHash === 'string' ? item.infoHash : undefined,
           targetDirUri: item.targetDirUri,
           targetFolderName: item.targetFolderName,
-          trackerUrl: typeof item.trackerUrl === 'string' ? item.trackerUrl : undefined
+          trackerUrl: typeof item.trackerUrl === 'string' ? item.trackerUrl : undefined,
+          keepRootFolder: item.keepRootFolder !== false
         };
         const job: DownloadJob = new DownloadJob(input, item.taskId);
         job.targetPath = typeof item.targetPath === 'string' ? item.targetPath : '';
@@ -961,6 +970,7 @@ export class BtDownloadManager {
     const view: BtDownloadTaskView = connected && status !== undefined ? {
       taskId: job.taskId, title: job.title, targetFolderName: job.targetFolderName,
       state: job.state, progress: status.progress, downloadRate: status.downloadRate, numPeers: status.numPeers,
+      downloadedBytes: status.downloadedBytes, totalBytes: status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
       savedLocalPath: job.savedFiles[0]?.uri, savedLocalPaths: job.savedLocalPaths, errorMessage: job.errorMessage
     } : job.view();
     const savedFiles: Array<BtSavedDownloadFile> = job.savedFiles.map((file: BtSavedFile): BtSavedDownloadFile => {
@@ -1102,7 +1112,7 @@ export class BtDownloadManager {
       const destination: string = await this.folders.writablePath(job.targetDirUri);
       job.targetPath = destination;
       const paths: Array<string> = planBtSavePaths(files.map((file: TorrentFileInfo): string => file.path),
-        job.title, job.torrentFileCount);
+        job.title, job.torrentFileCount, job.keepRootFolder);
       const savedPaths: Set<string> = new Set(job.savedFiles.map((file: BtSavedFile): string => file.torrentPath));
       for (let i: number = 0; i < files.length; i++) {
         const file: TorrentFileInfo = files[i];

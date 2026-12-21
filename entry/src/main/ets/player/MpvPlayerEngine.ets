@@ -459,7 +459,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.publish({ phase: 'buffering' });
       return;
     }
-    this.playIntent = state.playing;
+    if (state.playing !== this.playIntent) return;
     this.publish({ phase: state.playing ? 'playing' : 'paused' });
   }
 

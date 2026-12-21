@@ -20,12 +20,31 @@ export function splitBtRelativePath(path: string): Array<string> {
   return parts;
 }
 
-export function planBtSavePaths(paths: ReadonlyArray<string>, title: string, torrentFileCount: number = paths.length): Array<string> {
+export function btCommonRootFolder(paths: ReadonlyArray<string>, torrentFileCount: number = paths.length): string | undefined {
+  if (torrentFileCount <= 1 || paths.length === 0) return undefined;
+  let parts: Array<Array<string>>;
+  try {
+    parts = paths.map(splitBtRelativePath);
+  } catch (_) {
+    return undefined;
+  }
+  const root: string = parts[0][0];
+  return parts.every((path: Array<string>): boolean => path.length > 1 && path[0] === root) ? root : undefined;
+}
+
+export function planBtSavePaths(
+  paths: ReadonlyArray<string>,
+  title: string,
+  torrentFileCount: number = paths.length,
+  keepRootFolder: boolean = true
+): Array<string> {
   const parts: Array<Array<string>> = paths.map(splitBtRelativePath);
   if (parts.length === 0) return [];
   if (torrentFileCount === 1) return [parts[0][parts[0].length - 1]];
   if (parts.every((path: Array<string>): boolean => path.length > 1 && path[0] === parts[0][0])) {
-    return paths.slice();
+    return keepRootFolder
+      ? paths.slice()
+      : parts.map((path: Array<string>): string => path.slice(1).join('/'));
   }
   const safeTitle: string = Array.from(title.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_'))
     .slice(0, 50).join('').replace(/^[. ]+|[. ]+$/g, '');

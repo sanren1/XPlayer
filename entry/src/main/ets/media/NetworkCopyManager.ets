@@ -4,7 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { cleanupCopyJob } from './CopyCleanup';
 import { CopyNotifier } from './CopyNotifier';
-import { RateMeter } from './CopyRate';
+import { formatEta, RateMeter } from './CopyRate';
 import { CopyTransferView, EMPTY_COPY_TRANSFER } from './TransferCenterModel';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import { networkDeletePlan, ReadOnlyNetworkEntry, ReadOnlyNetworkError, ReadOnlyNetworkSession, ReadOnlyNetworkSource } from './ReadOnlyNetworkSource';
@@ -66,7 +66,7 @@ export class NetworkCopyManager {
     if (NetworkCopyManager.active === undefined) return;
     NetworkCopyManager.active.cancel();
     const t: CopyTransferView = NetworkCopyManager.transfer;
-    NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: t.rateText, cancelling: true });
+    NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: t.rateText, etaText: t.etaText, cancelling: true });
   }
 
   private static publish(transfer: CopyTransferView): void {
@@ -87,13 +87,15 @@ export class NetworkCopyManager {
       const now: number = Date.now();
       if (now - lastUpdate >= 500 || progress.index !== NetworkCopyManager.transfer.index) {
         lastUpdate = now;
+        const rateText: string = rate.push(now, progress.bytes);
+        const etaText: string = progress.total > progress.bytes ? formatEta(progress.total - progress.bytes, rate.lastBps()) : '';
         NetworkCopyManager.publish({ active: true, name: progress.name, index: progress.index, count: progress.count,
-          bytes: progress.bytes, total: progress.total, rateText: rate.push(now, progress.bytes), cancelling: task.cancelled });
+          bytes: progress.bytes, total: progress.total, rateText, etaText, cancelling: task.cancelled });
       }
       notifier.update(progress);
     });
     NetworkCopyManager.active = task;
-    NetworkCopyManager.publish({ active: true, name, index: 0, count: 0, bytes: 0, total: 0, rateText: '', cancelling: false });
+    NetworkCopyManager.publish({ active: true, name, index: 0, count: 0, bytes: 0, total: 0, rateText: '', etaText: '', cancelling: false });
     task.ready = notifier.start(name).then((): Promise<boolean> => notifier.keepAlive());
     let result: string = '复制未完成';
     try {
@@ -196,7 +198,8 @@ export class NetworkCopyManager {
               bytes += deltaBytes;
               this.report({ name: displayName, index, count, bytes, total });
             },
-            isCancelled: (): boolean => this.cancelled
+            isCancelled: (): boolean => this.cancelled,
+            expectedSize
           });
         } catch (error) {
           if (this.cancelled || (error instanceof Error && error.message === 'NETWORK_CANCELLED')) {
@@ -358,7 +361,8 @@ export class NetworkCopyManager {
                 bytes += deltaBytes;
                 this.report({ name: displayName, index, count: files.length, bytes, total });
               },
-              isCancelled: (): boolean => this.cancelled
+              isCancelled: (): boolean => this.cancelled,
+              expectedSize
             });
           } catch (error) {
             if (this.cancelled || (error instanceof Error && error.message === 'NETWORK_CANCELLED')) {

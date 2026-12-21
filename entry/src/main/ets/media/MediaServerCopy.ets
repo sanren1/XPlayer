@@ -220,7 +220,8 @@ export async function copyMediaServerItemsToLocal(
                   total: totalBytes
                 });
               },
-              (): boolean => task.isCancelled()
+              (): boolean => task.isCancelled(),
+              entry.expectedSize > 0 ? entry.expectedSize : undefined
             );
           } catch (downloadErr) {
             if (task.isCancelled() || (downloadErr instanceof Error && downloadErr.message === 'NETWORK_CANCELLED')) {

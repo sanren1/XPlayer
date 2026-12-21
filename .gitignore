@@ -34,6 +34,7 @@ test-assets/t4/staging/*.mp4
 
 # Local agent rules (not distributed)
 /CLAUDE.md
+/AGENTS.md
 
 # Native build cache
 entry/.cxx/

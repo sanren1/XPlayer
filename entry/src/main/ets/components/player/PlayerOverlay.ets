@@ -1124,6 +1124,7 @@ export struct PlayerOverlay {
             top: Math.max(Tokens.space3, this.topInsetVp),
             bottom: Tokens.space2
           })
+          .onTouch((): void => {})
           .hitTestBehavior(this.isVisible() ? HitTestMode.Default : HitTestMode.None)
 
           Blank()
@@ -1229,6 +1230,7 @@ export struct PlayerOverlay {
                 }
               }
               .layoutWeight(1)
+              .height(32)
               .onAreaChange((_old: Area, next: Area): void => {
                 const w: number = Number(next.width);
                 if (Number.isFinite(w) && w > 0) this.sliderWidthVp = w;
@@ -1396,6 +1398,7 @@ export struct PlayerOverlay {
             top: Tokens.space1,
             bottom: Math.max(Tokens.space3, this.bottomInsetVp)
           })
+          .onTouch((): void => {})
           .hitTestBehavior(this.isVisible() ? HitTestMode.Default : HitTestMode.None)
         }
         .width('100%')

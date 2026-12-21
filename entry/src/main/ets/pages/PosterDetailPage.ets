@@ -1084,14 +1084,14 @@ struct PosterDetailPage {
       this.theatricalVersion += 1;
       return;
     }
-    const detail: TmdbDetailInfo | undefined = await client.detail('movie', matched.id);
+    const detail: TmdbDetailInfo | undefined = await client.detail(matched.kind, matched.id);
     if (!this.alive) return;
     if (detail !== undefined) {
       this.theatricalDetails.set(movie.id, detail);
     }
-    const cardImagePath: string | undefined = detail?.backdropPath ?? detail?.posterPath ?? matched.posterPath;
+    const cardImagePath: string | undefined = detail?.posterPath ?? matched.posterPath ?? detail?.backdropPath;
     if (cardImagePath !== undefined) {
-      const thumb: string | undefined = await client.image(cardImagePath, 'w300');
+      const thumb: string | undefined = await client.image(cardImagePath, 'w342');
       if (this.alive && thumb !== undefined) {
         this.theatricalThumbs.set(movie.id, thumb);
       }
@@ -1395,7 +1395,7 @@ struct PosterDetailPage {
       Stack({ alignContent: Alignment.BottomStart }) {
         if (this.theatricalImagePath(movie) !== undefined) {
           Image(fileUri.getUriFromPath(this.theatricalImagePath(movie) as string))
-            .sourceSize({ width: 440, height: 248 })
+            .sourceSize({ width: 342, height: 513 })
             .draggable(false)
             .interpolation(ImageInterpolation.High)
             .width('100%')
@@ -1461,8 +1461,8 @@ struct PosterDetailPage {
           })
         }
       }
-      .width(EPISODE_CARD_WIDTH)
-      .aspectRatio(16 / 9)
+      .width(144)
+      .aspectRatio(2 / 3)
       .backgroundColor(DETAIL_SURFACE)
       .borderRadius(Tokens.radiusM)
       .clip(true)
@@ -1472,16 +1472,16 @@ struct PosterDetailPage {
         .fontWeight(FontWeight.Medium)
         .fontColor(DETAIL_TEXT_SECONDARY)
         .maxLines(1)
-        .width(EPISODE_CARD_WIDTH)
+        .width(144)
 
       Text(this.theatricalTitle(movie))
         .fontSize(Tokens.fontBody)
         .fontColor(DETAIL_TEXT)
-        .maxLines(1)
+        .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(EPISODE_CARD_WIDTH)
+        .width(144)
     }
-    .width(EPISODE_CARD_WIDTH)
+    .width(144)
     .alignItems(HorizontalAlign.Start)
     .opacity(this.openingVideoKey !== '' && this.openingVideoKey === movie.video?.relativePath ? 0.55 : 1)
     .scale({ x: this.pressedKey === movie.id ? 0.96 : 1, y: this.pressedKey === movie.id ? 0.96 : 1 })

@@ -180,13 +180,34 @@ export class LocalFolderRepository {
     if (path === undefined) throw new Error('FOLDER_PERMISSION_FAILED');
     try { await fileShare.activatePermission([policyFor(uri)]); }
     catch (error) { recordFolderError(platformCodeFrom(error as Object)); }
-    // Checking each source folder during a batch move must not create and delete files.
+    // Fast path: POSIX write check avoids touching the directory when supported.
     try {
       if (await fs.access(path, fs.AccessModeType.WRITE)) return path;
     } catch (error) {
       recordFolderError(platformCodeFrom(error as Object));
     }
+    // Picker-granted HMDFS/FUSE paths can report false/EACCES on fs.access(W_OK) even when writable.
+    if (await this.probeWritable(path)) return path;
     throw new Error('FOLDER_PERMISSION_FAILED');
+  }
+
+  private async probeWritable(path: string): Promise<boolean> {
+    if (typeof fs.open !== 'function') return false;
+    const base: string = path.replace(/\/+$/, '');
+    const probe: string = `${base}/.xplayer_write_probe_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+    let opened: fs.File | undefined = undefined;
+    try {
+      opened = await fs.open(probe, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      return true;
+    } catch (error) {
+      recordFolderError(platformCodeFrom(error as Object));
+      return false;
+    } finally {
+      if (opened !== undefined) {
+        try { await fs.close(opened); } catch (_) {}
+        try { await fs.unlink(probe); } catch (_) {}
+      }
+    }
   }
 
   async deleteLocalEntry(uri: string, relativePath: string, isDirectory: boolean, cacheDir: string): Promise<void> {

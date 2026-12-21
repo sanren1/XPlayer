@@ -27,6 +27,8 @@ export interface PlayerEngine {
   seek(positionMs: number): Promise<void>;
   /** Rate is a positive multiplier; 1.0 is normal speed. */
   setSpeed(rate: number): Promise<void>;
+  /** Volume percentage (0..100 for AVPlayer); optional per engine. */
+  setVolume?(percent: number): void;
   stop(): Promise<void>;
   subscribe(listener: (update: EngineStateUpdate) => void): () => void;
   /** Must be idempotent and clean any fd for which source.closeFd is true. */

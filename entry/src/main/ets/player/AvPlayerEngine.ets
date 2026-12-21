@@ -44,6 +44,7 @@ export class AvPlayerEngine implements PlayerEngine {
   private openGeneration: number = 0;
   private released: boolean = false;
   private surfaceId: string = '';
+  private volumeRatio: number = 1;
 
   constructor(surfaceId?: string) {
     if (surfaceId !== undefined) this.surfaceId = surfaceId;
@@ -150,6 +151,20 @@ export class AvPlayerEngine implements PlayerEngine {
     }
   }
 
+  setVolume(percent: number): void {
+    const ratio: number = Math.max(0, Math.min(1, percent / 100));
+    this.volumeRatio = ratio;
+    const player: media.AVPlayer | undefined = this.player;
+    if (player === undefined || this.released) return;
+    if (player.state === 'prepared' || player.state === 'playing' || player.state === 'paused' || player.state === 'completed') {
+      try {
+        player.setVolume(ratio);
+      } catch (_) {
+        // Ignore transient state rejections; prepared state reapplies volumeRatio.
+      }
+    }
+  }
+
   async stop(): Promise<void> {
     const player: media.AVPlayer = this.requirePlayer();
     try {
@@ -217,6 +232,13 @@ export class AvPlayerEngine implements PlayerEngine {
       return;
     }
     if (state === 'prepared') {
+      if (this.volumeRatio < 1) {
+        try {
+          player.setVolume(this.volumeRatio);
+        } catch (_) {
+          // Best-effort initial volume sync.
+        }
+      }
       const durationMs: number = Number.isFinite(player.duration) ? Math.max(0, player.duration) : 0;
       this.publish({ phase: 'ready', durationMs });
       const resolveOpen: (() => void) | undefined = this.pendingOpenResolve;

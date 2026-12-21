@@ -124,7 +124,9 @@ class SystemFtpStreamSocket implements FtpSocket {
       timeout: FTP_TIMEOUT_MS
     });
     await this.connecting;
-    if (this.closing === undefined) await this.tcp.setExtraOptions({ socketTimeout: FTP_TIMEOUT_MS });
+    if (this.closing === undefined) {
+      await this.tcp.setExtraOptions({ socketTimeout: FTP_TIMEOUT_MS, receiveBufferSize: 262144 });
+    }
   }
 
   send(command: string): Promise<void> {

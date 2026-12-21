@@ -25,6 +25,8 @@ export struct PlayerGestureLayer {
   @Prop bottomInsetVp: number = 0;
   @Prop leftInsetVp: number = 0;
   @Prop rightInsetVp: number = 0;
+  @Prop seekBarActive: boolean = false;
+  @Prop bottomGuardVp: number = 0;
   onZoom: (scale: number, centerX: number, centerY: number) => void = () => {};
   onZoomEnd: () => void = () => {};
   onPan: (x: number, y: number) => void = () => {};
@@ -66,6 +68,7 @@ export struct PlayerGestureLayer {
   }
 
   private inEdgeGuard(x: number, y: number): boolean {
+    if (this.bottomGuardVp > 0 && this.areaHeight > 0 && y >= this.areaHeight - this.bottomGuardVp) return true;
     return isSystemEdgeGuard(x, y, this.areaWidth, this.areaHeight, 24, this.topInsetVp, this.bottomInsetVp,
       this.leftInsetVp, this.rightInsetVp);
   }
@@ -159,7 +162,7 @@ export struct PlayerGestureLayer {
             PanGesture({ fingers: 1, direction: PanDirection.All, distance: 12 })
               .onActionStart((event: GestureEvent): void => {
                 this.dragKind = 'none';
-                if (!this.canRunGestures() || this.downInEdge) return;
+                if (!this.canRunGestures() || this.downInEdge || this.seekBarActive) return;
                 const x: number = event.fingerList.length > 0 ? event.fingerList[0].localX : this.areaWidth / 2;
                 const y: number = event.fingerList.length > 0 ? event.fingerList[0].localY : this.areaHeight / 2;
                 if (this.inEdgeGuard(x, y)) return;
@@ -180,7 +183,7 @@ export struct PlayerGestureLayer {
                 }
               })
               .onActionUpdate((event: GestureEvent): void => {
-                if (this.dragKind === 'none') return;
+                if (this.dragKind === 'none' || this.seekBarActive) return;
                 if (this.dragKind === 'seek') {
                   const offsetMs: number = horizontalSeekOffsetMs(event.offsetX, this.areaWidth, this.durationMs);
                   const targetMs: number = Math.max(0, Math.min(this.durationMs, this.startPosMs + offsetMs));

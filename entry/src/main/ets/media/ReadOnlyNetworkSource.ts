@@ -44,6 +44,7 @@ export interface ReadOnlyNetworkRange {
 export interface NetworkDownloadOptions {
   readonly onProgress?: (deltaBytes: number) => void;
   readonly isCancelled?: () => boolean;
+  readonly expectedSize?: number;
 }
 
 /** Credentials are intentionally session-only and have no serialization method. */

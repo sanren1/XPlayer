@@ -2,7 +2,7 @@ import { TouchFeedback } from '../TouchFeedback';
 import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
 import { formatSize } from '../../data/MediaInfoModel';
 import { formatBtErrorMessage, sanitizeTorrentFileName } from '../../media/BtStreamModel';
-import { displayTorrentPath, expandSelectionWithCompanionSubs, planBtSavePaths, totalSelectedBytes } from '../../media/BtFileTreeModel';
+import { btCommonRootFolder, displayTorrentPath, expandSelectionWithCompanionSubs, planBtSavePaths, totalSelectedBytes } from '../../media/BtFileTreeModel';
 import { Tokens } from '../../theme/Tokens';
 import { GroupCard, RowDivider } from '../GroupCard';
 import { ListRow } from '../ListRow';
@@ -21,7 +21,7 @@ export struct BtFilePickerDialog {
   load: () => Promise<TorrentMetadata> = () => Promise.reject(new Error('BT_METADATA_MISSING'));
   peerCount: () => number = () => 0;
   onPickPlay: (index: number, title: string) => void = () => {};
-  onPickDownload: (indices: Array<number>, useDefault: boolean) => void = () => {};
+  onPickDownload: (indices: Array<number>, useDefault: boolean, keepRootFolder?: boolean) => void = () => {};
   onCancel: () => void = () => {};
   private allFiles: Array<TorrentFileInfo> = [];
   @State private files: Array<TorrentFileInfo> = [];
@@ -32,6 +32,8 @@ export struct BtFilePickerDialog {
   @State private retryable: boolean = false;
   @State private savePreview: Array<string> = [];
   @State private previewError: string = '';
+  @State private commonRootFolder: string = '';
+  @State private keepRootFolder: boolean = true;
   private saveIndices: Array<number> = [];
   @State private selectedBytes: number = 0;
   private torrentTitle: string = '';
@@ -83,22 +85,28 @@ export struct BtFilePickerDialog {
     }
   }
 
-  private updateSelection(indices: Array<number>): void {
-    this.saveIndices = expandSelectionWithCompanionSubs(this.allFiles, indices);
-    this.selectedBytes = totalSelectedBytes(this.allFiles, this.saveIndices);
-    this.selection = new Set<number>(indices);
+  private refreshSavePreview(): void {
     this.previewError = '';
     const selected = new Set<number>(this.saveIndices);
     const files: Array<TorrentFileInfo> = this.allFiles.filter((file: TorrentFileInfo): boolean => selected.has(file.index));
+    const paths: Array<string> = files.map((file: TorrentFileInfo): string => file.path);
+    this.commonRootFolder = btCommonRootFolder(paths, this.allFiles.length) ?? '';
     const title: string = this.taskTitle || this.torrentTitle ||
       (files[0] === undefined ? '' : sanitizeTorrentFileName(files[0].path)) || 'BT 下载任务';
     try {
-      this.savePreview = planBtSavePaths(files.map((file: TorrentFileInfo): string => file.path), title, this.allFiles.length);
+      this.savePreview = planBtSavePaths(paths, title, this.allFiles.length, this.keepRootFolder);
       if (this.previewOpen) this.savePreview.sort(compareBtFilePaths);
     } catch (error) {
       this.savePreview = [];
       this.previewError = formatBtErrorMessage(error as Error);
     }
+  }
+
+  private updateSelection(indices: Array<number>): void {
+    this.saveIndices = expandSelectionWithCompanionSubs(this.allFiles, indices);
+    this.selectedBytes = totalSelectedBytes(this.allFiles, this.saveIndices);
+    this.selection = new Set<number>(indices);
+    this.refreshSavePreview();
   }
 
   private select(file: TorrentFileInfo): void {
@@ -114,7 +122,7 @@ export struct BtFilePickerDialog {
   private finishDownload(useDefault: boolean): void {
     if (!this.selection.size || this.previewError || (useDefault && !this.defaultDirName)) return;
     this.controller.close();
-    this.onPickDownload(this.saveIndices, useDefault);
+    this.onPickDownload(this.saveIndices, useDefault, this.keepRootFolder);
   }
 
   @Builder
@@ -187,6 +195,25 @@ export struct BtFilePickerDialog {
             if (index < this.files.length - 1) RowDivider()
           }, (file: TorrentFileInfo): string => String(file.index))
         }
+      }
+      if (this.mode === 'download' && this.commonRootFolder !== '') {
+        Row({ space: Tokens.space2 }) {
+          Checkbox().select(this.keepRootFolder).selectedColor(Tokens.accent)
+            .accessibilityText('保留根文件夹 ' + this.commonRootFolder)
+            .onChange((checked: boolean): void => {
+              this.keepRootFolder = checked;
+              this.refreshSavePreview();
+            })
+          Text('保留根文件夹「' + this.commonRootFolder + '」')
+            .fontSize(Tokens.fontBody).fontColor(Tokens.text).layoutWeight(1)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%').constraintSize({ minHeight: Tokens.touchMin })
+        .padding({ left: Tokens.space2, right: Tokens.space2 })
+        .onClick((): void => {
+          this.keepRootFolder = !this.keepRootFolder;
+          this.refreshSavePreview();
+        })
       }
       if (this.previewError !== '') {
         Text(this.previewError).fontSize(Tokens.fontCaption).fontColor(Tokens.danger).padding(Tokens.space3)

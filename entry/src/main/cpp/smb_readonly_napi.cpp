@@ -6,14 +6,18 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -43,7 +47,8 @@ enum Stage : uint32_t { STAGE_NONE, STAGE_TCP_CONNECT, STAGE_NEGOTIATE, STAGE_SE
     STAGE_TIMEOUT, STAGE_OTHER };
 
 enum class Operation {
-    Unlink, Rmdir, Connect, ListShares, List, Stat, OpenFile, ReadAt, DownloadToFd, CancelDownload, CloseFile, Disconnect
+    Unlink, Rmdir, Connect, ListShares, List, Stat, OpenFile, ReadAt, DownloadToFd, DownloadToFdMulti,
+    CancelDownload, CloseFile, Disconnect
 };
 
 // libsmb2 keeps a process-wide active-context list in init/destroy.
@@ -79,7 +84,9 @@ constexpr std::array BINDINGS{
     Binding{"list", Operation::List, 2}, Binding{"stat", Operation::Stat, 2},
     Binding{"unlink", Operation::Unlink, 2}, Binding{"rmdir", Operation::Rmdir, 2},
     Binding{"openFile", Operation::OpenFile, 2}, Binding{"readAt", Operation::ReadAt, 4},
-    Binding{"downloadToFd", Operation::DownloadToFd, 5}, Binding{"cancelDownload", Operation::CancelDownload, 1},
+    Binding{"downloadToFd", Operation::DownloadToFd, 5},
+    Binding{"downloadToFdMulti", Operation::DownloadToFdMulti, 5},
+    Binding{"cancelDownload", Operation::CancelDownload, 1},
     Binding{"closeFile", Operation::CloseFile, 2}, Binding{"disconnect", Operation::Disconnect, 1},
 };
 
@@ -118,6 +125,8 @@ struct Request {
     uint32_t stage = 0;
     uint64_t connectionId = 0;
     uint64_t fileId = 0;
+    std::vector<uint64_t> connectionIds;
+    std::vector<uint64_t> fileIds;
     uint64_t offset = 0;
     uint32_t length = 0;
     int fd = -1;
@@ -419,6 +428,26 @@ void WriteAllToFd(int fd, const uint8_t* data, size_t size)
     }
 }
 
+void PwriteAllToFd(int fd, const uint8_t* data, size_t size, uint64_t offset)
+{
+    size_t written = 0;
+    while (written < size) {
+        const ssize_t n = ::pwrite(
+            fd, data + written, size - written, static_cast<off_t>(offset + written));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            lastStatus = static_cast<uint32_t>(errno);
+            throw UNREACHABLE;
+        }
+        if (n == 0) {
+            throw UNREACHABLE;
+        }
+        written += static_cast<size_t>(n);
+    }
+}
+
 void CallProgressJs(napi_env env, napi_value jsCallback, void*, void* data)
 {
     auto* delta = static_cast<uint64_t*>(data);
@@ -573,6 +602,16 @@ void DownloadToFd(Request& req, Connection& connection, smb2fh* file)
         throw UNREACHABLE;
     }
     const uint32_t slotSize = std::min(maxRead, static_cast<uint32_t>(1024 * 1024));
+    const size_t pipelineDepth = slotSize >= 512 * 1024
+        ? 12
+        : std::min<size_t>(16, std::max<size_t>(8, (12 * 1024 * 1024) / slotSize));
+    const size_t poolSize = pipelineDepth + 4;
+
+    const int sockFd = smb2_get_fd(smb);
+    if (sockFd >= 0) {
+        const int rcvBuf = 4 * 1024 * 1024;
+        static_cast<void>(setsockopt(sockFd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf)));
+    }
 
     auto emitProgress = [&req](uint64_t delta) {
         if (!req.progressTsfn || delta == 0) {
@@ -584,20 +623,188 @@ void DownloadToFd(Request& req, Connection& connection, smb2fh* file)
         }
     };
 
+    struct WriteTask {
+        std::vector<uint8_t>* buffer = nullptr;
+        size_t size = 0;
+    };
     struct DownloadSlot {
         Pending pending;
-        std::vector<uint8_t> buffer;
+        std::vector<uint8_t>* buffer = nullptr;
         uint32_t requested = 0;
     };
-    std::array<DownloadSlot, PIPELINE_DEPTH> slots{};
+
+    // Declaration order guarantees destruction order:
+    // 1. PipelineGuard resets connection.context while slots and pool remain alive.
+    // 2. WriterGuard stops and joins writerThread while pool remains alive.
+    // 3. slots and pool are destroyed last.
+    std::vector<std::vector<uint8_t>> pool(poolSize);
+    std::vector<DownloadSlot> slots(pipelineDepth);
     size_t head = 0;
     size_t inFlight = 0;
+
+    std::mutex queueMutex;
+    std::condition_variable queueCv;
+    std::deque<std::vector<uint8_t>*> freeBuffers;
+    std::deque<WriteTask> writeQueue;
+    for (auto& buf : pool) {
+        freeBuffers.push_back(&buf);
+    }
+    bool writerStop = false;
+    bool writerAbort = false;
+    bool writerFailed = false;
+    uint32_t writerStatus = 0;
+    uint64_t totalWritten = 0;
+
+    std::thread writerThread([&]() {
+        uint64_t pendingProgress = 0;
+        auto lastProgressTime = std::chrono::steady_clock::now();
+        for (;;) {
+            WriteTask task;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                queueCv.wait(lock, [&]() {
+                    return writerAbort || !writeQueue.empty() || writerStop;
+                });
+                if (writerAbort || (writeQueue.empty() && writerStop)) {
+                    break;
+                }
+                task = writeQueue.front();
+                writeQueue.pop_front();
+            }
+            bool ok = true;
+            uint32_t failedStatus = 0;
+            try {
+                lastStatus = 0;
+                WriteAllToFd(req.fd, task.buffer->data(), task.size);
+            } catch (...) {
+                ok = false;
+                failedStatus = lastStatus;
+            }
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                freeBuffers.push_back(task.buffer);
+                if (!ok) {
+                    writerFailed = true;
+                    writerStatus = failedStatus;
+                    writerAbort = true;
+                    queueCv.notify_all();
+                    return;
+                }
+                totalWritten += static_cast<uint64_t>(task.size);
+            }
+            queueCv.notify_one();
+
+            pendingProgress += static_cast<uint64_t>(task.size);
+            const auto now = std::chrono::steady_clock::now();
+            if (pendingProgress >= 2 * 1024 * 1024 ||
+                now - lastProgressTime >= std::chrono::milliseconds(150)) {
+                emitProgress(pendingProgress);
+                pendingProgress = 0;
+                lastProgressTime = now;
+            }
+        }
+        bool shouldFlushProgress = false;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            shouldFlushProgress = !writerAbort && !writerFailed && !connection.cancelled.load();
+        }
+        if (shouldFlushProgress && pendingProgress > 0) {
+            emitProgress(pendingProgress);
+        }
+    });
+
+    struct WriterGuard {
+        std::thread& thread;
+        std::mutex& mutex;
+        std::condition_variable& cv;
+        bool& stop;
+        bool& abort;
+        ~WriterGuard()
+        {
+            if (thread.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    abort = true;
+                    stop = true;
+                }
+                cv.notify_all();
+                thread.join();
+            }
+        }
+    };
+    WriterGuard writerGuard{writerThread, queueMutex, queueCv, writerStop, writerAbort};
     PipelineGuard guard{connection.context, inFlight};
 
+    auto returnBuffer = [&](std::vector<uint8_t>* buf) {
+        if (!buf) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            freeBuffers.push_back(buf);
+        }
+        queueCv.notify_one();
+    };
+
+    auto tryAcquireBuffer = [&]() -> std::vector<uint8_t>* {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (writerFailed) {
+            lastStatus = writerStatus;
+            throw UNREACHABLE;
+        }
+        if (freeBuffers.empty()) {
+            return nullptr;
+        }
+        auto* buf = freeBuffers.front();
+        freeBuffers.pop_front();
+        return buf;
+    };
+
+    auto acquireBuffer = [&]() -> std::vector<uint8_t>* {
+        for (;;) {
+            if (connection.cancelled.load()) {
+                if (inFlight > 0) {
+                    connection.context.reset();
+                }
+                throw CANCELLED;
+            }
+            std::unique_lock<std::mutex> lock(queueMutex);
+            if (writerFailed) {
+                lastStatus = writerStatus;
+                if (inFlight > 0) {
+                    connection.context.reset();
+                }
+                throw UNREACHABLE;
+            }
+            if (!freeBuffers.empty()) {
+                auto* buf = freeBuffers.front();
+                freeBuffers.pop_front();
+                return buf;
+            }
+            queueCv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+                return writerFailed || !freeBuffers.empty();
+            });
+        }
+    };
+
+    auto enqueueWrite = [&](std::vector<uint8_t>* buf, size_t size) {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            if (writerFailed) {
+                freeBuffers.push_back(buf);
+                lastStatus = writerStatus;
+                if (inFlight > 0) {
+                    connection.context.reset();
+                }
+                throw UNREACHABLE;
+            }
+            writeQueue.push_back({buf, size});
+        }
+        queueCv.notify_one();
+    };
+
     uint64_t nextIssueOffset = 0;
-    uint64_t totalWritten = 0;
-    uint64_t pendingProgress = 0;
-    auto lastProgressTime = std::chrono::steady_clock::now();
+    uint64_t totalReceived = 0;
     auto lastActivity = std::chrono::steady_clock::now();
     bool eof = false;
     bool shortReadFallback = false;
@@ -607,20 +814,27 @@ void DownloadToFd(Request& req, Connection& connection, smb2fh* file)
             connection.context.reset();
             throw CANCELLED;
         }
-        while (!eof && !shortReadFallback && inFlight < PIPELINE_DEPTH && nextIssueOffset < req.fileSize) {
-            const size_t idx = (head + inFlight) % PIPELINE_DEPTH;
+        while (!eof && !shortReadFallback && inFlight < pipelineDepth && nextIssueOffset < req.fileSize) {
+            std::vector<uint8_t>* buf = inFlight == 0 ? acquireBuffer() : tryAcquireBuffer();
+            if (!buf) {
+                break;
+            }
+            const size_t idx = (head + inFlight) % pipelineDepth;
             auto& slot = slots[idx];
             const uint32_t count = static_cast<uint32_t>(
                 std::min<uint64_t>(req.fileSize - nextIssueOffset, slotSize));
-            if (slot.buffer.size() < count) {
-                slot.buffer.resize(count);
+            if (buf->size() < count) {
+                buf->resize(count);
             }
             slot.pending = Pending{};
+            slot.buffer = buf;
             slot.requested = count;
             const int started = smb2_pread_async(
-                smb, file, slot.buffer.data(), count, nextIssueOffset, OnReply, &slot.pending);
+                smb, file, buf->data(), count, nextIssueOffset, OnReply, &slot.pending);
             if (started != 0) {
                 const char* err = ErrorCategory(started, smb);
+                slot.buffer = nullptr;
+                returnBuffer(buf);
                 if (inFlight > 0) {
                     connection.context.reset();
                 }
@@ -651,82 +865,460 @@ void DownloadToFd(Request& req, Connection& connection, smb2fh* file)
         while (inFlight > 0 && slots[head].pending.done) {
             auto& slot = slots[head];
             const int received = slot.pending.status;
-            head = (head + 1) % PIPELINE_DEPTH;
+            std::vector<uint8_t>* buf = slot.buffer;
+            slot.buffer = nullptr;
+            const uint32_t requested = slot.requested;
+            head = (head + 1) % pipelineDepth;
             --inFlight;
             lastActivity = std::chrono::steady_clock::now();
             if (eof || shortReadFallback) {
+                returnBuffer(buf);
                 continue;
             }
             if (received < 0) {
+                returnBuffer(buf);
                 const char* err = ErrorCategory(received, smb);
                 if (inFlight > 0) {
                     connection.context.reset();
                 }
                 throw err;
             }
-            if (static_cast<uint32_t>(received) > slot.requested) {
+            if (static_cast<uint32_t>(received) > requested) {
+                returnBuffer(buf);
                 connection.context.reset();
                 throw UNREACHABLE;
             }
             if (received == 0) {
+                returnBuffer(buf);
                 eof = true;
                 continue;
             }
-            WriteAllToFd(req.fd, slot.buffer.data(), static_cast<size_t>(received));
-            totalWritten += static_cast<uint64_t>(received);
-            pendingProgress += static_cast<uint64_t>(received);
-            const auto now = std::chrono::steady_clock::now();
-            if (pendingProgress >= 1024 * 1024 ||
-                now - lastProgressTime >= std::chrono::milliseconds(150)) {
-                emitProgress(pendingProgress);
-                pendingProgress = 0;
-                lastProgressTime = now;
-            }
-            if (static_cast<uint32_t>(received) < slot.requested) {
+            enqueueWrite(buf, static_cast<size_t>(received));
+            totalReceived += static_cast<uint64_t>(received);
+            if (static_cast<uint32_t>(received) < requested) {
                 shortReadFallback = true;
             }
         }
     }
 
     if (shortReadFallback && !eof) {
-        auto& buffer = slots[0].buffer;
-        if (buffer.size() < slotSize) {
-            buffer.resize(slotSize);
-        }
-        while (totalWritten < req.fileSize) {
+        while (totalReceived < req.fileSize) {
             if (connection.cancelled.load()) {
                 connection.context.reset();
                 throw CANCELLED;
             }
-            Pending pending;
+            std::vector<uint8_t>* buf = acquireBuffer();
             const uint32_t count = static_cast<uint32_t>(
-                std::min<uint64_t>(req.fileSize - totalWritten, slotSize));
-            const int received = Await(connection.context, pending,
-                smb2_pread_async(smb, file, buffer.data(), count, totalWritten, OnReply, &pending));
+                std::min<uint64_t>(req.fileSize - totalReceived, slotSize));
+            if (buf->size() < count) {
+                buf->resize(count);
+            }
+            Pending pending;
+            int received = 0;
+            try {
+                received = Await(connection.context, pending,
+                    smb2_pread_async(smb, file, buf->data(), count, totalReceived, OnReply, &pending));
+            } catch (...) {
+                returnBuffer(buf);
+                throw;
+            }
             if (received == 0) {
+                returnBuffer(buf);
                 break;
             }
             if (static_cast<uint32_t>(received) > count) {
+                returnBuffer(buf);
                 connection.context.reset();
                 throw UNREACHABLE;
             }
-            WriteAllToFd(req.fd, buffer.data(), static_cast<size_t>(received));
-            totalWritten += static_cast<uint64_t>(received);
-            pendingProgress += static_cast<uint64_t>(received);
+            enqueueWrite(buf, static_cast<size_t>(received));
+            totalReceived += static_cast<uint64_t>(received);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        writerStop = true;
+    }
+    queueCv.notify_all();
+    writerThread.join();
+
+    if (writerFailed) {
+        lastStatus = writerStatus;
+        throw UNREACHABLE;
+    }
+    req.bytesWritten = totalWritten;
+}
+
+void DownloadToFdMulti(Request& req)
+{
+    constexpr uint64_t MULTI_CHUNK_BYTES = 4 * 1024 * 1024;
+    constexpr size_t MULTI_PIPELINE_DEPTH = 6;
+    constexpr uint32_t MULTI_SLOT_MAX_BYTES = 1024 * 1024;
+    constexpr uint64_t PROGRESS_FLUSH_BYTES = 2 * 1024 * 1024;
+    constexpr auto PROGRESS_FLUSH_INTERVAL = std::chrono::milliseconds(150);
+
+    req.bytesWritten = 0;
+    const size_t count = req.connectionIds.size();
+    if (count == 0 || count != req.fileIds.size()) {
+        throw UNREACHABLE;
+    }
+
+    auto& registry = *req.registry;
+    std::vector<std::shared_ptr<Connection>> connections;
+    connections.reserve(count);
+    {
+        std::lock_guard lock(registry.mutex);
+        for (size_t i = 0; i < count; ++i) {
+            const auto pos = registry.connections.find(req.connectionIds[i]);
+            if (pos == registry.connections.end()) {
+                throw NOT_FOUND;
+            }
+            connections.push_back(pos->second);
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        std::lock_guard lock(connections[i]->mutex);
+        if (!connections[i]->context) {
+            throw NOT_FOUND;
+        }
+        if (connections[i]->files.find(req.fileIds[i]) == connections[i]->files.end()) {
+            throw NOT_FOUND;
+        }
+    }
+
+    if (req.fileSize == 0) {
+        return;
+    }
+
+    static_cast<void>(::ftruncate(req.fd, static_cast<off_t>(req.fileSize)));
+
+    auto emitProgress = [&req](uint64_t delta) {
+        if (!req.progressTsfn || delta == 0) {
+            return;
+        }
+        auto* payload = new uint64_t(delta);
+        if (napi_call_threadsafe_function(req.progressTsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+            delete payload;
+        }
+    };
+
+    std::atomic<uint64_t> nextOffset{0};
+    std::atomic<uint64_t> totalWritten{0};
+    std::atomic<bool> abortAll{false};
+    std::atomic<bool> anyCancelled{false};
+
+    std::mutex errorMutex;
+    const char* firstError = nullptr;
+    uint32_t firstStatus = 0;
+    auto recordError = [&](const char* category, uint32_t status) {
+        if (category == CANCELLED || (category && std::strcmp(category, CANCELLED) == 0)) {
+            anyCancelled.store(true);
+            abortAll.store(true);
+            return;
+        }
+        {
+            std::lock_guard lock(errorMutex);
+            if (!firstError) {
+                firstError = category ? category : UNREACHABLE;
+                firstStatus = status;
+            }
+        }
+        abortAll.store(true);
+    };
+
+    std::mutex progressMutex;
+    uint64_t pendingProgress = 0;
+    auto lastProgressTime = std::chrono::steady_clock::now();
+    auto addProgress = [&](uint64_t delta) {
+        if (delta == 0 || !req.progressTsfn) {
+            return;
+        }
+        uint64_t toEmit = 0;
+        {
+            std::lock_guard lock(progressMutex);
+            pendingProgress += delta;
             const auto now = std::chrono::steady_clock::now();
-            if (pendingProgress >= 1024 * 1024 ||
-                now - lastProgressTime >= std::chrono::milliseconds(150)) {
-                emitProgress(pendingProgress);
+            if (pendingProgress >= PROGRESS_FLUSH_BYTES || now - lastProgressTime >= PROGRESS_FLUSH_INTERVAL) {
+                toEmit = pendingProgress;
                 pendingProgress = 0;
                 lastProgressTime = now;
             }
         }
+        if (toEmit > 0) {
+            emitProgress(toEmit);
+        }
+    };
+
+    struct MultiReadSlot {
+        Pending pending;
+        std::vector<uint8_t> buffer;
+        uint64_t offset = 0;
+        uint32_t requested = 0;
+    };
+
+    auto worker = [&](size_t index) {
+        lastStatus = 0;
+        try {
+            auto& connection = *connections[index];
+            std::lock_guard lock(connection.mutex);
+            if (connection.cancelled.load()) {
+                anyCancelled.store(true);
+                abortAll.store(true);
+                return;
+            }
+            if (abortAll.load()) {
+                return;
+            }
+            auto* smb = connection.context.get();
+            if (!smb) {
+                throw NOT_FOUND;
+            }
+            const auto filePos = connection.files.find(req.fileIds[index]);
+            if (filePos == connection.files.end()) {
+                throw NOT_FOUND;
+            }
+            smb2fh* file = filePos->second;
+            smb2_set_error(smb, "");
+
+            const uint32_t maxRead = smb2_get_max_read_size(smb);
+            if (maxRead == 0) {
+                throw UNREACHABLE;
+            }
+            const uint32_t slotSize = std::min(maxRead, MULTI_SLOT_MAX_BYTES);
+
+            const int sockFd = smb2_get_fd(smb);
+            if (sockFd >= 0) {
+                const int rcvBuf = 4 * 1024 * 1024;
+                static_cast<void>(setsockopt(sockFd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf)));
+            }
+
+            // Declared before PipelineGuard so callbacks/context teardown finish while slots stay alive.
+            std::array<MultiReadSlot, MULTI_PIPELINE_DEPTH> slots{};
+            size_t inFlight = 0;
+            PipelineGuard guard{connection.context, inFlight};
+
+            for (;;) {
+                if (connection.cancelled.load()) {
+                    anyCancelled.store(true);
+                    abortAll.store(true);
+                    break;
+                }
+                if (abortAll.load()) {
+                    break;
+                }
+                const uint64_t chunkStart = nextOffset.fetch_add(MULTI_CHUNK_BYTES);
+                if (chunkStart >= req.fileSize) {
+                    break;
+                }
+                const uint64_t chunkEnd = std::min<uint64_t>(req.fileSize, chunkStart + MULTI_CHUNK_BYTES);
+
+                uint64_t issueOffset = chunkStart;
+                uint64_t fallbackOffset = chunkStart;
+                size_t head = 0;
+                inFlight = 0;
+                bool eof = false;
+                bool shortReadFallback = false;
+                auto lastActivity = std::chrono::steady_clock::now();
+
+                while ((!eof && !shortReadFallback && issueOffset < chunkEnd) || inFlight > 0) {
+                    if (connection.cancelled.load()) {
+                        anyCancelled.store(true);
+                        abortAll.store(true);
+                        if (inFlight > 0) {
+                            connection.context.reset();
+                            inFlight = 0;
+                        }
+                        return;
+                    }
+                    if (abortAll.load()) {
+                        if (inFlight > 0) {
+                            connection.context.reset();
+                            inFlight = 0;
+                        }
+                        return;
+                    }
+                    while (!eof && !shortReadFallback && inFlight < MULTI_PIPELINE_DEPTH && issueOffset < chunkEnd) {
+                        const size_t idx = (head + inFlight) % MULTI_PIPELINE_DEPTH;
+                        auto& slot = slots[idx];
+                        const uint32_t reqLen = static_cast<uint32_t>(
+                            std::min<uint64_t>(chunkEnd - issueOffset, slotSize));
+                        if (slot.buffer.size() < reqLen) {
+                            slot.buffer.resize(reqLen);
+                        }
+                        slot.pending = Pending{};
+                        slot.offset = issueOffset;
+                        slot.requested = reqLen;
+                        const int started = smb2_pread_async(
+                            smb, file, slot.buffer.data(), reqLen, issueOffset, OnReply, &slot.pending);
+                        if (started != 0) {
+                            throw ErrorCategory(started, smb);
+                        }
+                        issueOffset += reqLen;
+                        ++inFlight;
+                    }
+                    if (inFlight > 0 && !slots[head].pending.done) {
+                        if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(TIMEOUT_SECONDS)) {
+                            connection.context.reset();
+                            inFlight = 0;
+                            throw UNREACHABLE;
+                        }
+                        pollfd sock{smb2_get_fd(smb), static_cast<short>(smb2_which_events(smb)), 0};
+                        if (sock.fd < 0) {
+                            connection.context.reset();
+                            inFlight = 0;
+                            throw UNREACHABLE;
+                        }
+                        const int polled = poll(&sock, 1, 100);
+                        if (polled < 0 && errno == EINTR) {
+                            continue;
+                        }
+                        if (polled < 0 || smb2_service(smb, sock.revents) < 0) {
+                            connection.context.reset();
+                            inFlight = 0;
+                            throw UNREACHABLE;
+                        }
+                    }
+                    while (inFlight > 0 && slots[head].pending.done) {
+                        auto& slot = slots[head];
+                        const int received = slot.pending.status;
+                        const uint64_t slotOffset = slot.offset;
+                        const uint32_t requested = slot.requested;
+                        head = (head + 1) % MULTI_PIPELINE_DEPTH;
+                        --inFlight;
+                        lastActivity = std::chrono::steady_clock::now();
+
+                        if (eof || shortReadFallback) {
+                            continue;
+                        }
+                        if (connection.cancelled.load()) {
+                            anyCancelled.store(true);
+                            abortAll.store(true);
+                            if (inFlight > 0) {
+                                connection.context.reset();
+                                inFlight = 0;
+                            }
+                            return;
+                        }
+                        if (abortAll.load()) {
+                            if (inFlight > 0) {
+                                connection.context.reset();
+                                inFlight = 0;
+                            }
+                            return;
+                        }
+                        if (received < 0) {
+                            throw ErrorCategory(received, smb);
+                        }
+                        if (static_cast<uint32_t>(received) > requested) {
+                            connection.context.reset();
+                            inFlight = 0;
+                            throw UNREACHABLE;
+                        }
+                        if (received == 0) {
+                            eof = true;
+                            continue;
+                        }
+                        PwriteAllToFd(req.fd, slot.buffer.data(), static_cast<size_t>(received), slotOffset);
+                        const uint64_t receivedBytes = static_cast<uint64_t>(received);
+                        totalWritten.fetch_add(receivedBytes);
+                        addProgress(receivedBytes);
+                        if (static_cast<uint32_t>(received) < requested) {
+                            shortReadFallback = true;
+                            fallbackOffset = slotOffset + receivedBytes;
+                        }
+                    }
+                }
+
+                if (shortReadFallback && !eof) {
+                    while (fallbackOffset < chunkEnd) {
+                        if (connection.cancelled.load()) {
+                            anyCancelled.store(true);
+                            abortAll.store(true);
+                            return;
+                        }
+                        if (abortAll.load()) {
+                            return;
+                        }
+                        const uint32_t reqLen = static_cast<uint32_t>(
+                            std::min<uint64_t>(chunkEnd - fallbackOffset, slotSize));
+                        if (slots[0].buffer.size() < reqLen) {
+                            slots[0].buffer.resize(reqLen);
+                        }
+                        Pending pending;
+                        const int received = Await(connection.context, pending,
+                            smb2_pread_async(smb, file, slots[0].buffer.data(), reqLen, fallbackOffset, OnReply, &pending));
+                        if (received == 0) {
+                            eof = true;
+                            break;
+                        }
+                        if (static_cast<uint32_t>(received) > reqLen) {
+                            connection.context.reset();
+                            throw UNREACHABLE;
+                        }
+                        PwriteAllToFd(req.fd, slots[0].buffer.data(), static_cast<size_t>(received), fallbackOffset);
+                        const uint64_t receivedBytes = static_cast<uint64_t>(received);
+                        fallbackOffset += receivedBytes;
+                        totalWritten.fetch_add(receivedBytes);
+                        addProgress(receivedBytes);
+                    }
+                }
+
+                if (eof) {
+                    break;
+                }
+            }
+        } catch (const char* category) {
+            recordError(category, lastStatus);
+        } catch (...) {
+            recordError(UNREACHABLE, lastStatus);
+        }
+    };
+
+    struct JoinGuard {
+        std::vector<std::thread>& threads;
+        ~JoinGuard()
+        {
+            for (auto& t : threads) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(count);
+    {
+        JoinGuard joinGuard{threads};
+        try {
+            for (size_t i = 0; i < count; ++i) {
+                threads.emplace_back(worker, i);
+            }
+        } catch (...) {
+            recordError(UNREACHABLE, 0);
+        }
     }
 
-    if (pendingProgress > 0) {
-        emitProgress(pendingProgress);
+    if (anyCancelled.load()) {
+        throw CANCELLED;
     }
-    req.bytesWritten = totalWritten;
+    if (firstError) {
+        lastStatus = firstStatus;
+        throw firstError;
+    }
+
+    uint64_t remaining = 0;
+    {
+        std::lock_guard lock(progressMutex);
+        remaining = pendingProgress;
+        pendingProgress = 0;
+    }
+    if (remaining > 0) {
+        emitProgress(remaining);
+    }
+    req.bytesWritten = totalWritten.load();
 }
 
 void Disconnect(Connection& connection)
@@ -766,6 +1358,10 @@ void Run(Request& req)
         if (position != registry.connections.end()) {
             position->second->cancelled.store(true);
         }
+        return;
+    }
+    if (req.operation == Operation::DownloadToFdMulti) {
+        DownloadToFdMulti(req);
         return;
     }
 
@@ -922,6 +1518,53 @@ void ReadArguments(napi_env env, const napi_value* args, size_t argc, Request& r
         ReadString(env, args[credentialIndex], req.domain);
         return;
     }
+    if (req.operation == Operation::DownloadToFdMulti) {
+        bool isConnArray = false;
+        bool isFileArray = false;
+        Check(napi_is_array(env, args[0], &isConnArray));
+        Check(napi_is_array(env, args[1], &isFileArray));
+        if (!isConnArray || !isFileArray) {
+            throw UNREACHABLE;
+        }
+        uint32_t connLen = 0;
+        uint32_t fileLen = 0;
+        Check(napi_get_array_length(env, args[0], &connLen));
+        Check(napi_get_array_length(env, args[1], &fileLen));
+        if (connLen == 0 || connLen > 8 || connLen != fileLen) {
+            throw UNREACHABLE;
+        }
+        req.connectionIds.reserve(connLen);
+        req.fileIds.reserve(fileLen);
+        for (uint32_t i = 0; i < connLen; ++i) {
+            napi_value connItem = nullptr;
+            napi_value fileItem = nullptr;
+            Check(napi_get_element(env, args[0], i, &connItem));
+            Check(napi_get_element(env, args[1], i, &fileItem));
+            const uint64_t connId = ReadInteger(env, connItem, 1, MAX_JS_INTEGER);
+            const uint64_t fileId = ReadInteger(env, fileItem, 1, MAX_JS_INTEGER);
+            if (std::find(req.connectionIds.begin(), req.connectionIds.end(), connId) != req.connectionIds.end()) {
+                throw UNREACHABLE;
+            }
+            req.connectionIds.push_back(connId);
+            req.fileIds.push_back(fileId);
+        }
+        req.fd = static_cast<int>(ReadInteger(env, args[2], 0, INT32_MAX));
+        req.fileSize = ReadInteger(env, args[3], 0, MAX_JS_INTEGER);
+        if (argc >= 5) {
+            napi_valuetype type = napi_undefined;
+            Check(napi_typeof(env, args[4], &type));
+            if (type == napi_function) {
+                napi_value resourceName = nullptr;
+                Check(napi_create_string_utf8(env, "smbDownloadProgress", NAPI_AUTO_LENGTH, &resourceName));
+                Check(napi_create_threadsafe_function(
+                    env, args[4], nullptr, resourceName, 0, 1,
+                    nullptr, nullptr, nullptr, CallProgressJs, &req.progressTsfn));
+            } else if (type != napi_undefined && type != napi_null) {
+                throw UNREACHABLE;
+            }
+        }
+        return;
+    }
     req.connectionId = ReadInteger(env, args[0], 1, MAX_JS_INTEGER);
     switch (req.operation) {
         case Operation::List:
@@ -1032,6 +1675,7 @@ napi_value Result(napi_env env, const Request& req)
             return value;
         }
         case Operation::DownloadToFd:
+        case Operation::DownloadToFdMulti:
             return Number(env, static_cast<double>(req.bytesWritten));
         default:
             Check(napi_get_undefined(env, &value));
@@ -1111,7 +1755,8 @@ napi_value Dispatch(napi_env env, napi_callback_info info)
         void* opaque = nullptr;
         Check(napi_get_cb_info(env, info, &argc, args.data(), nullptr, &opaque));
         const auto& callback = *static_cast<const ModuleState::CallbackData*>(opaque);
-        const bool validArgc = callback.binding->operation == Operation::DownloadToFd
+        const bool validArgc = (callback.binding->operation == Operation::DownloadToFd ||
+            callback.binding->operation == Operation::DownloadToFdMulti)
             ? (argc == 4 || argc == 5)
             : (argc == callback.binding->argc);
         if (!validArgc) {

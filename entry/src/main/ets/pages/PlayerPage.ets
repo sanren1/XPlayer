@@ -2,6 +2,8 @@ import { TouchFeedback } from '../components/TouchFeedback';
 import router from '@ohos.router';
 import { Motion } from '../theme/Motion';
 import { common } from '@kit.AbilityKit';
+import { audio, AVVolumePanel } from '@kit.AudioKit';
+import { settings } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { Player } from '@mpv-ohos/mpv-arkts';
@@ -210,6 +212,11 @@ struct PlayerPage {
   @State private osdMeterKind: '' | 'brightness' | 'volume' = '';
   @State private osdMeterPercent: number = 0;
   @State private osdMeterMax: number = 100;
+  @State private systemVolumeLevel: number = -1;
+  @State private liveSystemVolumePercent: number | undefined = undefined;
+  private systemVolumeMin: number = 0;
+  private systemVolumeMax: number = 15;
+  private streamVolumeListener: ((event: audio.StreamVolumeEvent) => void) | undefined = undefined;
   @State private playbackTapFeedback: PlaybackTapFeedback = '';
   private lastDoubleTapAt: number = 0;
   private lastDoubleTapZone: TapZone | '' = '';
@@ -385,6 +392,12 @@ struct PlayerPage {
       }).catch((): void => { this.openingBoot = false; });
     }
     this.presentation = this.presenter.getSnapshot();
+    this.initSystemVolumeTracking();
+    const initialBrightness: number | undefined = this.readSystemBrightnessPercent();
+    const initialVolume: number | undefined = this.readSystemVolumePercent();
+    if (initialBrightness !== undefined || initialVolume !== undefined) {
+      this.presenter.syncInitialSystemLevels(initialBrightness, initialVolume);
+    }
     void this.injectedSystemControls.readCurrentLevels?.().then((levels: SystemControlLevels): void => {
       if (this.pageActive) this.presenter.syncInitialSystemLevels(levels.brightnessPercent, levels.volumePercent);
     }).catch((): void => { this.openingBoot = false; });
@@ -565,6 +578,7 @@ struct PlayerPage {
       this.teardownPending = true;
       return;
     }
+    this.stopSystemVolumeTracking();
     this.teardownPlayer();
   }
 
@@ -1344,6 +1358,7 @@ struct PlayerPage {
       this.historyOpenPending = false;
       this.historyRouteError = false;
       this.completedGeneration = undefined;
+      this.autoNext = false;
       this.ended = false;
       this.lastPersistedFingerprint = '';
       this.checkpointGate.reset();
@@ -1366,7 +1381,9 @@ struct PlayerPage {
       } else if (this.prefs.defaultSpeed !== undefined && this.prefs.defaultSpeed !== 1) {
         void this.presenter.setPlaybackRate(this.prefs.defaultSpeed);
       }
-      if (!this.teardownCompleted && (this.pageActive || fromSession) && this.controller.getState().phase === 'ready') {
+      const nextPhase: string = this.controller.getState().phase;
+      if (!this.teardownCompleted && (this.pageActive || fromSession) &&
+        (nextPhase === 'ready' || nextPhase === 'paused' || nextPhase === 'buffering')) {
         void this.controller.play().catch((): void => {});
       }
     } catch (_) {
@@ -1541,7 +1558,8 @@ struct PlayerPage {
       this.subtitlePickerInFlight = false;
       if (this.teardownPending) {
         this.teardownPending = false;
-        this.teardownPlayer();
+        this.stopSystemVolumeTracking();
+    this.teardownPlayer();
       } else if (wasPlaying && this.pageActive && !this.teardownCompleted) {
         void this.controller.play().catch((): void => {});
       }
@@ -1921,7 +1939,84 @@ struct PlayerPage {
     this.refreshAutoHide(true);
   }
 
+  private readSystemBrightnessPercent(): number | undefined {
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext === undefined) return undefined;
+    try {
+      const raw: string = settings.getValueSync(hostContext as common.UIAbilityContext,
+        settings.display.SCREEN_BRIGHTNESS_STATUS, '');
+      const value: number = Number(raw);
+      if (Number.isFinite(value) && value >= 0) {
+        return Math.max(0, Math.min(100, Math.round((Math.min(255, value) / 255) * 100)));
+      }
+    } catch (_) {
+      // Fall back to window brightness when settingsdata is unavailable.
+    }
+    return undefined;
+  }
+
+  private readSystemVolumePercent(): number | undefined {
+    try {
+      const volumeManager: audio.AudioVolumeManager = audio.getAudioManager().getVolumeManager();
+      const usage: audio.StreamUsage = audio.StreamUsage.STREAM_USAGE_MUSIC;
+      const min: number = volumeManager.getMinVolumeByStream(usage);
+      const max: number = volumeManager.getMaxVolumeByStream(usage);
+      const current: number = volumeManager.getVolumeByStream(usage);
+      if (max > min) {
+        this.systemVolumeMin = min;
+        this.systemVolumeMax = max;
+        const pct: number = Math.max(0, Math.min(100, Math.round(((current - min) / (max - min)) * 100)));
+        this.liveSystemVolumePercent = pct;
+        return pct;
+      }
+    } catch (_) {
+      // Fall back to presenter volume when audio manager is unavailable.
+    }
+    return undefined;
+  }
+
+  private initSystemVolumeTracking(): void {
+    try {
+      const volumeManager: audio.AudioVolumeManager = audio.getAudioManager().getVolumeManager();
+      const usage: audio.StreamUsage = audio.StreamUsage.STREAM_USAGE_MUSIC;
+      const min: number = volumeManager.getMinVolumeByStream(usage);
+      const max: number = volumeManager.getMaxVolumeByStream(usage);
+      if (max > min) {
+        this.systemVolumeMin = min;
+        this.systemVolumeMax = max;
+      }
+      this.streamVolumeListener = (event: audio.StreamVolumeEvent): void => {
+        if (!this.pageActive || this.systemVolumeMax <= this.systemVolumeMin) return;
+        const pct: number = Math.max(0, Math.min(100,
+          Math.round(((event.volume - this.systemVolumeMin) / (this.systemVolumeMax - this.systemVolumeMin)) * 100)));
+        this.liveSystemVolumePercent = pct;
+      };
+      volumeManager.on('streamVolumeChange', usage, this.streamVolumeListener);
+    } catch (_) {
+      // Stream volume tracking is best-effort.
+    }
+  }
+
+  private stopSystemVolumeTracking(): void {
+    if (this.streamVolumeListener === undefined) return;
+    try {
+      const volumeManager: audio.AudioVolumeManager = audio.getAudioManager().getVolumeManager();
+      volumeManager.off('streamVolumeChange', this.streamVolumeListener);
+    } catch (_) {
+      // Ignore cleanup errors.
+    }
+    this.streamVolumeListener = undefined;
+  }
+
   private setVolumeFromUi(percent: number): void {
+    const boundedSys: number = Math.max(0, Math.min(100, Math.round(percent)));
+    this.liveSystemVolumePercent = boundedSys;
+    if (this.systemVolumeMax > this.systemVolumeMin) {
+      const level: number = Math.round(
+        this.systemVolumeMin + (boundedSys / 100) * (this.systemVolumeMax - this.systemVolumeMin)
+      );
+      this.systemVolumeLevel = Math.max(this.systemVolumeMin, Math.min(this.systemVolumeMax, level));
+    }
     if (this.presentation.engineId === 'mpv') {
       this.mpvAudio = this.trackCommandPort.setVolumeGain(percent);
     }
@@ -2110,7 +2205,8 @@ struct PlayerPage {
       try { fileIo.unlinkSync(tempPath); } catch (_) {}
       if (this.teardownPending) {
         this.teardownPending = false;
-        this.teardownPlayer();
+        this.stopSystemVolumeTracking();
+    this.teardownPlayer();
       } else if (wasPlaying && this.pageActive && !this.teardownCompleted) {
         void this.controller.play().catch((): void => {});
       }
@@ -2154,13 +2250,18 @@ struct PlayerPage {
     Stack() {
       this.playerCanvas()
 
+      AVVolumePanel({
+        volumeLevel: this.systemVolumeLevel,
+        volumeParameter: { position: { x: -1, y: -1 } }
+      })
+
       PlayerGestureLayer({
         locked: this.presentation.locked,
         gesturesEnabled: this.gesturesEnabled,
         durationMs: this.presentation.durationMs,
         positionMs: this.presentation.positionMs,
         brightnessPercent: this.presentation.brightnessPercent,
-        volumePercent: boostedSliderValue(this.presentation.volumePercent,
+        volumePercent: boostedSliderValue(this.liveSystemVolumePercent ?? this.presentation.volumePercent,
           this.presentation.engineId === 'mpv' ? this.mpvAudio.gainPercent : 100),
         volumeMaxPercent: this.presentation.engineId === 'mpv' ? this.mpvAudio.boostPercent : 100,
         zoomScale: this.zoomScale,
@@ -2168,6 +2269,8 @@ struct PlayerPage {
         bottomInsetVp: this.playerBottomInsetVp,
         leftInsetVp: this.playerLeftInsetVp,
         rightInsetVp: this.playerRightInsetVp,
+        seekBarActive: this.presentation.isSeeking,
+        bottomGuardVp: this.presentation.controlsVisible ? Math.max(120, this.playerBottomInsetVp + 112) : 0,
         onZoom: (scale: number, cx: number, cy: number) => this.setZoom(scale, cx, cy),
         onZoomEnd: () => {
           const target: number = snapZoomScale(this.zoomScale);

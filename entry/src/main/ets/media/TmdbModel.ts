@@ -37,6 +37,8 @@ export interface PosterMatch {
   readonly titleChecked?: boolean;
   readonly ambiguous?: boolean;
   readonly ambiguitySeen?: boolean;
+  /** Release / first-air year from TMDB, used for release-year sorting on the poster wall. */
+  readonly year?: number;
   /** TMDB's own title per `posterLanguage`; lives in the match record only, never in preferences. */
   readonly titles?: Record<string, string>;
 }
@@ -75,6 +77,7 @@ const YEAR_CONFLICT_PENALTY: number = 0.8;
 const LANGUAGE_BONUS: number = 0.1;
 const ANIMATION_BONUS: number = 0.1;
 export const AMBIGUITY_GAP: number = 0.08;
+const SUBTITLE_WEIGHT: number = 0.2;
 const KIND_BONUS: number = 0.1;
 const CANDIDATES: number = 5;
 export const MAX_SEARCH_REQUESTS: number = 4;
@@ -95,10 +98,20 @@ export const SPECIAL_EPISODE_TAG: RegExp =
 const SEASON_TAG: RegExp = /(?:^|[^a-z0-9])s\d{1,2}(?![a-z0-9])|(?:^|[^a-z0-9])season\s*\d|第\s*[一二三四五六七八九十\d]{1,3}\s*季/i;
 const PART_COUR_TAG: RegExp = /(?<![a-z0-9])(?:part|cour)\s*\d{1,2}(?![a-z0-9])/gi;
 
+const TRAILING_SHORT_SUBTITLE: RegExp = /[:：]\s*([一-鿿a-z])(?![a-z0-9一-鿿])/i;
+
 function filterTitleTokens(raw: string): Array<string> {
-  return tokenizeTitle(`${raw.replace(PART_COUR_TAG, ' ')}.`)
+  const tokens: Array<string> = tokenizeTitle(`${raw.replace(PART_COUR_TAG, ' ')}.`)
     .filter((t: string): boolean => !/^(?:s\d{1,2}|part\d+|cour\d+|vol\d+|volume\d+)$/.test(t) &&
       t !== 'season' && t !== 'tv' && t !== 'vol' && t !== 'volume');
+  if (tokens.length > 0) {
+    const subMatch: RegExpExecArray | null = TRAILING_SHORT_SUBTITLE.exec(raw);
+    if (subMatch !== null) {
+      const sub: string = subMatch[1].toLowerCase();
+      if (!tokens.includes(sub)) tokens.push(sub);
+    }
+  }
+  return tokens;
 }
 
 /** Only the portion preceding the episode marker identifies the series. */
@@ -192,6 +205,19 @@ function scoreAlias(wanted: string, alias: string): number {
   return sim >= 0.7 ? sim : 0;
 }
 
+function colonSubtitle(text: string): string {
+  const cut: number = text.search(/[:：]/);
+  if (cut < 0) return '';
+  return normalized(text.slice(cut + 1));
+}
+
+function queryTrailingShortSubtitle(query: string): string | undefined {
+  const tokens: Array<string> = query.trim().toLowerCase().split(/\s+/);
+  if (tokens.length < 2) return undefined;
+  const last: string = tokens[tokens.length - 1];
+  return /^[一-鿿a-z]$/.test(last) ? last : undefined;
+}
+
 /** Title similarity plus small bonuses for a year within 1 and for a kind that fits the file name; 0 when not eligible. */
 function scoreCandidate(query: string, result: TmdbResult, kind: TmdbKind, aliases: ReadonlyArray<string>, ctx: PickContext): number {
   const wanted: string = normalized(query);
@@ -215,9 +241,21 @@ function scoreCandidate(query: string, result: TmdbResult, kind: TmdbKind, alias
   const variant: number = hints?.variant === undefined ? 0 :
     titles.some((t: string | undefined): boolean => titleHints(t ?? '', [], true).variant === hints.variant) ||
     aliases.some((t: string): boolean => titleHints(t, [], true).variant === hints.variant) ? VARIANT_WEIGHT : -VARIANT_WEIGHT;
+  const wantedSub: string | undefined = queryTrailingShortSubtitle(query);
+  let subtitleAdj: number = 0;
+  if (wantedSub !== undefined) {
+    const candidateSubs: Array<string> = titles
+      .map((t: string | undefined): string => t === undefined ? '' : colonSubtitle(t))
+      .filter((s: string): boolean => s.length > 0);
+    if (candidateSubs.some((s: string): boolean => s === wantedSub || s.endsWith(wantedSub))) {
+      subtitleAdj = SUBTITLE_WEIGHT;
+    } else if (candidateSubs.length > 0) {
+      subtitleAdj = -SUBTITLE_WEIGHT;
+    }
+  }
   return similar + (yearOk ? (found === ctx.year ? EXACT_YEAR_BONUS : YEAR_BONUS) :
     ctx.year !== undefined && found !== undefined ? -YEAR_CONFLICT_PENALTY : 0) +
-    (kindOk ? KIND_BONUS : 0) + country + variant +
+    (kindOk ? KIND_BONUS : 0) + country + variant + subtitleAdj +
     (language !== undefined && language === result.original_language ? LANGUAGE_BONUS : 0) +
     (hints?.isAnime && result.genre_ids?.includes(16) ? ANIMATION_BONUS : 0);
 }
@@ -235,7 +273,10 @@ export function scoredPosterMatches(query: string, results: ReadonlyArray<TmdbRe
     const result: TmdbResult = results[i];
     const score: number = scoreCandidate(query, result, kind, i === 0 ? alternativeTitles : [], ctx);
     if (score < MATCH_THRESHOLD || typeof result.poster_path !== 'string') continue;
-    const match: PosterMatch = { id: result.id, kind, posterPath: result.poster_path };
+    const year: number | undefined = resultYear(result, kind);
+    const match: PosterMatch = year === undefined
+      ? { id: result.id, kind, posterPath: result.poster_path }
+      : { id: result.id, kind, posterPath: result.poster_path, year };
     const title: string | undefined = resultTitle(result, kind);
     scored.push({ score, match: title === undefined || ctx.language === undefined ? match : withTitle(match, ctx.language, title) });
   }
@@ -335,8 +376,14 @@ export function stripSubtitle(query: string): string {
 /** `中文名 english name` becomes the Chinese part and the Latin part; empty unless both exist. */
 export function splitBilingual(query: string): Array<string> {
   const tokens: Array<string> = query.split(' ').filter((t: string): boolean => t.length > 0);
-  const cjk: string = tokens.filter((t: string): boolean => /[一-鿿]/.test(t)).join(' ');
-  const latin: string = tokens.filter((t: string): boolean => !/[一-鿿]/.test(t)).join(' ');
+  const trailingSingleLatin: boolean = tokens.length >= 2 && /^[a-z]$/i.test(tokens[tokens.length - 1]) &&
+    /[一-鿿]/.test(tokens[tokens.length - 2]);
+  const cjkTokens: Array<string> = tokens.filter((t: string, idx: number): boolean =>
+    /[一-鿿]/.test(t) || (trailingSingleLatin && idx === tokens.length - 1));
+  const latinTokens: Array<string> = tokens.filter((t: string, idx: number): boolean =>
+    !/[一-鿿]/.test(t) && !(trailingSingleLatin && idx === tokens.length - 1));
+  const cjk: string = cjkTokens.join(' ');
+  const latin: string = latinTokens.join(' ');
   return cjk.length > 0 && latin.length > 0 ? [cjk, latin] : [];
 }
 
@@ -508,6 +555,12 @@ export function withTitle(match: PosterMatch, language: string, title: string): 
   return { ...match, titles };
 }
 
+/** A copy of `match` with its TMDB release / first-air year attached. */
+export function withYear(match: PosterMatch, year: number | undefined): PosterMatch {
+  if (year === undefined || !Number.isInteger(year) || year < 1880 || year > 2200 || match.year === year) return match;
+  return { ...match, year };
+}
+
 /** Invalid input yields an empty map, never an exception; oversized input keeps the newest entries. */
 export function decodeMatches(raw: string): Map<string, StoredMatch> {
   const out: Map<string, StoredMatch> = new Map<string, StoredMatch>();
@@ -525,11 +578,14 @@ export function decodeMatches(raw: string): Map<string, StoredMatch> {
       if (typeof m === 'object' && m !== null && Number.isInteger(m.id) && m.id > 0 && (m.kind === 'movie' || m.kind === 'tv')) {
         const src: PosterSource = m.source === 'bangumi' || m.source === 'anilist' ? m.source : 'tmdb';
         const titles: Record<string, string> | undefined = decodeTitles(m.titles);
+        const year: number | undefined = typeof m.year === 'number' && Number.isInteger(m.year) && m.year >= 1880 && m.year <= 2200
+          ? m.year : undefined;
         if (src === 'tmdb') {
           if (typeof m.posterPath === 'string' && POSTER_PATH.test(m.posterPath)) {
             const base: PosterMatch = m.titleChecked === true ?
               { id: m.id, kind: m.kind, posterPath: m.posterPath, titleChecked: true } : { id: m.id, kind: m.kind, posterPath: m.posterPath };
-            const match: PosterMatch = titles === undefined ? base : { ...base, titles };
+            const withY: PosterMatch = year === undefined ? base : { ...base, year };
+            const match: PosterMatch = titles === undefined ? withY : { ...withY, titles };
             out.set(key, m.ambiguous !== true ? match : m.ambiguitySeen === true ?
               { ...match, ambiguous: true, ambiguitySeen: true } : { ...match, ambiguous: true });
           }
@@ -539,7 +595,8 @@ export function decodeMatches(raw: string): Map<string, StoredMatch> {
             const base: PosterMatch = m.titleChecked === true
               ? { id: m.id, kind: m.kind, source: src, posterPath: '', externalPosterUrl: extUrl, titleChecked: true }
               : { id: m.id, kind: m.kind, source: src, posterPath: '', externalPosterUrl: extUrl };
-            const match: PosterMatch = titles === undefined ? base : { ...base, titles };
+            const withY: PosterMatch = year === undefined ? base : { ...base, year };
+            const match: PosterMatch = titles === undefined ? withY : { ...withY, titles };
             out.set(key, match);
           }
         }

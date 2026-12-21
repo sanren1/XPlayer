@@ -112,6 +112,7 @@ export struct BtBrowseContent {
   private nextLocation: number = 0;
   private attemptId: number = 0;
   private indices: Array<number> = [];
+  private keepRootFolder: boolean = true;
   private filesDialog: CustomDialogController | undefined;
   private addLinkDialog: CustomDialogController | undefined;
   private bufferDialog: CustomDialogController | undefined;
@@ -265,9 +266,10 @@ export struct BtBrowseContent {
         },
         peerCount: (): number => this.session?.status()?.numPeers ?? 0,
         onPickPlay: (index: number, title: string): void => this.buffer(id, index, title),
-        onPickDownload: (indices: Array<number>, useDefault: boolean): void => {
+        onPickDownload: (indices: Array<number>, useDefault: boolean, keepRootFolder?: boolean): void => {
           if (!this.alive || this.attemptId !== id) return;
           this.indices = indices;
+          this.keepRootFolder = keepRootFolder !== false;
           const session: BtStreamSession | undefined = this.session;
           this.session = undefined;
           void session?.stop();
@@ -379,6 +381,7 @@ export struct BtBrowseContent {
     const selectedFiles: Array<TorrentFileInfo> = this.metadata?.files.filter(
       (file: TorrentFileInfo): boolean => selected.has(file.index)) ?? [];
     const infoHash: string | undefined = this.metadata?.infoHash;
+    const keepRootFolder: boolean = this.keepRootFolder;
     const alternatives: Array<BtResourceLocation> = this.locations.slice(this.nextLocation);
     const title: string = this.downloadTitle || this.metadata?.name.trim() ||
       (selectedFiles[0] !== undefined ? sanitizeTorrentFileName(selectedFiles[0].path) : '') || 'BT 下载任务';
@@ -387,7 +390,7 @@ export struct BtBrowseContent {
       await BtDownloadManager.get(context).enqueue({
         magnet: source.magnet, torrentBytes: source.torrentBytes, title, fileIndices,
         alternativeLocations: alternatives, selectedFiles, infoHash,
-        targetDirUri: folder.uri, targetFolderName: folder.title, trackerUrl: this.trackerUrl
+        targetDirUri: folder.uri, targetFolderName: folder.title, trackerUrl: this.trackerUrl, keepRootFolder
       });
       if (this.alive) this.getUIContext().getPromptAction().showToast({ message: '已加入下载队列' });
     } catch (error) {

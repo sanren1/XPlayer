@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { SavedServer, getServerProtocol } from '../data/ServerModel';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import type { DiagnosticProtocol } from '../diagnostics/DiagnosticLogModel';
+import { HTTP_PARALLEL_MIN_BYTES, downloadHttpParallelToFd } from './HttpParallelDownload';
 import {
   MediaServerAuthResult,
   MediaServerError,
@@ -33,6 +34,7 @@ const PROGRESS_TIMEOUT_MS: number = 5000;
 const DEFAULT_APP_VERSION: string = '1.0.1';
 const DEFAULT_RESUME_LIMIT: number = 12;
 const MAX_REDIRECTS: number = 5;
+const WRITE_BUFFER_BYTES: number = 1024 * 1024;
 
 const ITEM_FIELDS: string = 'Overview,Genres,MediaSources,ProductionYear,CommunityRating,RunTimeTicks,UserData';
 const RESUME_FIELDS: string = 'Overview,MediaSources,RunTimeTicks,UserData';
@@ -554,12 +556,88 @@ export class MediaServerClient {
     url: string,
     fd: number,
     onProgress?: (deltaBytes: number) => void,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    expectedSize?: number
   ): Promise<number> {
     if (isCancelled !== undefined && isCancelled()) {
       throw new Error('NETWORK_CANCELLED');
     }
     const protocol: DiagnosticProtocol = diagnosticProtocol(server);
+    const buildDownloadOptions = (rangeHeader?: string): http.HttpRequestOptions => {
+      const headers: Record<string, string> = {};
+      headers['Authorization'] = buildMediaServerAuthHeader(resolveDeviceId(server), this.appVersion, token);
+      if (token.length > 0) {
+        headers['X-Emby-Token'] = token;
+      }
+      if (rangeHeader !== undefined && rangeHeader.length > 0) {
+        headers['Range'] = rangeHeader;
+      }
+      return {
+        method: http.RequestMethod.GET,
+        header: headers as Object,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
+        connectTimeout: RANGE_TIMEOUT_MS,
+        readTimeout: 0,
+        maxRedirects: MAX_REDIRECTS
+      };
+    };
+    if (expectedSize !== undefined && expectedSize >= HTTP_PARALLEL_MIN_BYTES) {
+      recordDiagnostic({
+        level: 'debug',
+        category: 'network',
+        eventCode: 'NETWORK_REQUEST',
+        protocol: protocol,
+        state: 'pending'
+      });
+      try {
+        return await downloadHttpParallelToFd({
+          url: url,
+          fd: fd,
+          expectedSize: expectedSize,
+          createOptions: buildDownloadOptions,
+          onProgress: onProgress,
+          isCancelled: isCancelled,
+          onStatusError: (status: number): Error => {
+            if (status === 401 || status === 403) {
+              return new MediaServerError('INVALID_CREDENTIALS', 'downloadToFd', status);
+            }
+            if (status === 404) {
+              return new MediaServerError('NOT_FOUND', 'downloadToFd', status);
+            }
+            return new MediaServerError('BAD_RESPONSE', 'downloadToFd', status);
+          },
+          onTransportError: (code: number): Error => {
+            recordDiagnostic({
+              level: 'warn',
+              category: 'network',
+              eventCode: 'NETWORK_ERROR',
+              protocol: protocol,
+              state: 'error',
+              platformCode: Number.isFinite(code) ? code : -1
+            });
+            return new MediaServerError('UNREACHABLE', 'downloadToFd');
+          },
+          onStatusSuccess: (status: number): void => {
+            recordDiagnostic({
+              level: 'debug',
+              category: 'network',
+              eventCode: 'NETWORK_RESULT',
+              protocol: protocol,
+              state: 'success',
+              platformCode: Number(status)
+            });
+          }
+        });
+      } finally {
+        recordDiagnostic({
+          level: 'debug',
+          category: 'network',
+          eventCode: 'NETWORK_CLOSE',
+          protocol: protocol
+        });
+      }
+    }
     recordDiagnostic({
       level: 'debug',
       category: 'network',
@@ -572,16 +650,10 @@ export class MediaServerClient {
     let writeQueue: Promise<void> = Promise.resolve();
     let writeError: Error | undefined = undefined;
     let cancelled: boolean = false;
-    const onDataReceive = (chunk: ArrayBuffer): void => {
-      if (cancelled || writeError !== undefined) {
-        return;
-      }
-      if (isCancelled !== undefined && isCancelled()) {
-        cancelled = true;
-        try { task.destroy(); } catch (_) {}
-        return;
-      }
-      if (chunk.byteLength === 0) {
+    let mergeBuffer: Uint8Array = new Uint8Array(WRITE_BUFFER_BYTES);
+    let mergeLength: number = 0;
+    const enqueueWrite = (data: ArrayBuffer, length: number): void => {
+      if (length <= 0) {
         return;
       }
       writeQueue = writeQueue.then(async (): Promise<void> => {
@@ -593,9 +665,8 @@ export class MediaServerClient {
           try { task.destroy(); } catch (_) {}
           return;
         }
-        const length: number = chunk.byteLength;
         for (let offset: number = 0; offset < length;) {
-          const slice: ArrayBuffer = offset === 0 ? chunk : chunk.slice(offset);
+          const slice: ArrayBuffer = offset === 0 ? data : data.slice(offset);
           const n: number = await fs.write(fd, slice);
           if (n <= 0) {
             throw new Error('NETWORK_WRITE_FAILED');
@@ -613,23 +684,52 @@ export class MediaServerClient {
         try { task.destroy(); } catch (_) {}
       });
     };
-    try {
-      const headers: Record<string, string> = {};
-      headers['Authorization'] = buildMediaServerAuthHeader(resolveDeviceId(server), this.appVersion, token);
-      if (token.length > 0) {
-        headers['X-Emby-Token'] = token;
+    const flushPending = (): void => {
+      if (cancelled || writeError !== undefined || mergeLength <= 0) {
+        return;
       }
-      const options: http.HttpRequestOptions = {
-        method: http.RequestMethod.GET,
-        header: headers as Object,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        usingCache: false,
-        connectTimeout: RANGE_TIMEOUT_MS,
-        readTimeout: 0,
-        maxRedirects: MAX_REDIRECTS
-      };
+      const tail: ArrayBuffer = mergeBuffer.buffer.slice(0, mergeLength) as ArrayBuffer;
+      const tailLength: number = mergeLength;
+      mergeLength = 0;
+      enqueueWrite(tail, tailLength);
+    };
+    const onDataReceive = (chunk: ArrayBuffer): void => {
+      if (cancelled || writeError !== undefined) {
+        return;
+      }
+      if (isCancelled !== undefined && isCancelled()) {
+        cancelled = true;
+        try { task.destroy(); } catch (_) {}
+        return;
+      }
+      if (chunk.byteLength === 0) {
+        return;
+      }
+      if (mergeLength === 0 && chunk.byteLength >= WRITE_BUFFER_BYTES) {
+        enqueueWrite(chunk, chunk.byteLength);
+        return;
+      }
+      const src: Uint8Array = new Uint8Array(chunk);
+      let srcOffset: number = 0;
+      while (srcOffset < src.byteLength) {
+        const space: number = WRITE_BUFFER_BYTES - mergeLength;
+        const take: number = Math.min(space, src.byteLength - srcOffset);
+        mergeBuffer.set(src.subarray(srcOffset, srcOffset + take), mergeLength);
+        mergeLength += take;
+        srcOffset += take;
+        if (mergeLength === WRITE_BUFFER_BYTES) {
+          const fullBuffer: ArrayBuffer = mergeBuffer.buffer as ArrayBuffer;
+          mergeBuffer = new Uint8Array(WRITE_BUFFER_BYTES);
+          mergeLength = 0;
+          enqueueWrite(fullBuffer, WRITE_BUFFER_BYTES);
+        }
+      }
+    };
+    try {
+      const options: http.HttpRequestOptions = buildDownloadOptions();
       task.on('dataReceive', onDataReceive);
       const responseCode: number = await task.requestInStream(url, options);
+      flushPending();
       await writeQueue;
       if (cancelled || (isCancelled !== undefined && isCancelled())) {
         throw new Error('NETWORK_CANCELLED');

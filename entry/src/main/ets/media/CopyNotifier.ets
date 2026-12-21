@@ -4,7 +4,7 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { commonEventManager } from '@kit.BasicServicesKit';
 import { formatSize } from '../data/MediaInfoModel';
 import type { NetworkCopyProgress } from './NetworkCopyManager';
-import { RateMeter } from './CopyRate';
+import { formatEta, RateMeter } from './CopyRate';
 
 const NOTIFICATION_ID: number = 7001;
 const CANCEL_EVENT: string = 'dev.xplayer.ohos.COPY_CANCEL'; // app-internal: only the notification's WantAgent publishes it
@@ -54,7 +54,7 @@ export class CopyNotifier {
       });
       this.subscriber = await commonEventManager.createSubscriber({ events: [this.cancelEvent], publisherBundleName: 'dev.xplayer.ohos' });
       await commonEventManager.subscribeToEvent(this.subscriber, () => { this.onCancel(); });
-      await this.publish(name, 0, 0, '');
+      await this.publish(name, 0, 0, '', '');
       return true;
     } catch (error) {
       this.release();
@@ -77,7 +77,7 @@ export class CopyNotifier {
       this.continuousNotificationId = info.notificationId;
       this.continuousSlotType = info.slotType;
       this.continuousContentType = info.contentType;
-      void this.publishContinuousProgress(this.activeName || this.title, 0, 0, '').catch((): void => {});
+      void this.publishContinuousProgress(this.activeName || this.title, 0, 0, '', '').catch((): void => {});
     } catch (error) { /* copy still runs while the app is in the foreground */ }
     return this.taskId !== undefined;
   }
@@ -89,11 +89,12 @@ export class CopyNotifier {
     if (this.action === undefined && this.continuousNotificationId === undefined) return;
     this.lastUpdate = now;
     const rate: string = this.meter.push(now, progress.bytes);
+    const eta: string = progress.total > progress.bytes ? formatEta(progress.total - progress.bytes, this.meter.lastBps()) : '';
     if (this.action !== undefined) {
-      void this.publish(progress.name, progress.bytes, progress.total, rate).catch((): void => {});
+      void this.publish(progress.name, progress.bytes, progress.total, rate, eta).catch((): void => {});
     }
     if (this.continuousNotificationId !== undefined) {
-      void this.publishContinuousProgress(progress.name, progress.bytes, progress.total, rate).catch((): void => {});
+      void this.publishContinuousProgress(progress.name, progress.bytes, progress.total, rate, eta).catch((): void => {});
     }
   }
 
@@ -122,24 +123,26 @@ export class CopyNotifier {
     } catch (error) { /* notification gone or disabled: the in-app toast already reported the result */ }
   }
 
-  private async publish(name: string, bytes: number, total: number, rate: string): Promise<void> {
+  private async publish(name: string, bytes: number, total: number, rate: string, eta: string): Promise<void> {
     const percent: number = total > 0 ? Math.min(99, Math.floor(bytes / total * 100)) : 0;
     await notificationManager.publish({
       id: this.notificationId,
       isOngoing: true,
       isAlertOnce: true,
       content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: { title: name, text: percent + '% · ' + formatSize(bytes) + ' / ' + formatSize(total) + (rate === '' ? '' : ' · ' + rate) } },
+        normal: { title: name, text: percent + '% · ' + formatSize(bytes) + ' / ' + formatSize(total) +
+          (rate === '' ? '' : ' · ' + rate) + (eta === '' ? '' : ' · ' + eta) } },
       actionButtons: this.action === undefined ? [] : [{ title: '取消', wantAgent: this.action }]
     });
   }
 
-  private async publishContinuousProgress(name: string, bytes: number, total: number, rate: string): Promise<void> {
+  private async publishContinuousProgress(name: string, bytes: number, total: number, rate: string, eta: string): Promise<void> {
     const id: number | undefined = this.continuousNotificationId;
     if (id === undefined) return;
     const percent: number = total > 0 ? Math.min(99, Math.floor(bytes / total * 100)) : 0;
     const detail: string = total > 0
-      ? percent + '% · ' + formatSize(bytes) + ' / ' + formatSize(total) + (rate === '' ? '' : ' · ' + rate)
+      ? percent + '% · ' + formatSize(bytes) + ' / ' + formatSize(total) +
+        (rate === '' ? '' : ' · ' + rate) + (eta === '' ? '' : ' · ' + eta)
       : '正在复制…';
     await notificationManager.publish({
       id,

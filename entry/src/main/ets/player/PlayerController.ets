@@ -38,6 +38,7 @@ export class PlayerController {
   private activeSource: OpenedMediaSource | undefined = undefined;
   private unsubscribeEngine: (() => void) | undefined = undefined;
   private releasePromise: Promise<void> | undefined = undefined;
+  private volumePercent: number | undefined = undefined;
   private closed: boolean = false;
 
   constructor(engineFactory: PlayerEngineFactory, sourceResolver: PlayerSourceResolver) {
@@ -146,6 +147,13 @@ export class PlayerController {
     });
   }
 
+  setVolume(percent: number): void {
+    if (!Number.isFinite(percent)) return;
+    const bounded: number = Math.max(0, Math.min(100, Math.round(percent)));
+    this.volumePercent = bounded;
+    this.activeEngine?.setVolume?.(bounded);
+  }
+
   stop(): Promise<void> {
     return this.enqueue(async (): Promise<void> => {
       this.ensureNotReleased();
@@ -220,6 +228,7 @@ export class PlayerController {
       this.activeSource = source;
       // Ownership of closeFd=true transfers at this call, including rejection.
       await engine.open(source);
+      if (this.volumePercent !== undefined) engine.setVolume?.(this.volumePercent);
       // Seek once after open and before the engine can publish ready to the page.
       if (resume === undefined && openedPositionMs > 0) await engine.seek(openedPositionMs);
       this.attachEngineSubscription(engine, generation);

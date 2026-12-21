@@ -32,6 +32,9 @@ import {
 } from '../../data/MediaLibraryIndexModel';
 import { folderHasVideos, mergeGroupsByTmdbId, PosterGroup } from '../../media/PosterAggregateModel';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, matchKey, ParsedTitle, posterLayoutAvailable, PosterMatch, shownLayout, TmdbCandidate } from '../../media/TmdbModel';
+import { EpisodeProgress, pickPrimaryEpisode, PrimaryPlayAction } from '../../media/TmdbDetailModel';
+import { toServerAbsolute } from '../../data/HomePageModel';
+import { NetworkProgressStore } from '../../data/NetworkProgressStore';
 import { PosterWallDataSource, PosterWallView } from './PosterWallView';
 import { PosterLayoutCache, PosterLayoutSnapshot } from '../../data/PosterLayoutCache';
 import { HomeLayout, MaterialLevelOption } from '../../data/PreferencesModel';
@@ -117,10 +120,12 @@ export struct FolderContent {
   private rematchDialog: CustomDialogController | undefined = undefined;
   private alive: boolean = true;
   @Prop isNetwork: boolean = false; // network folders have no watch-time order
-  @Prop @Watch('refreshPosterGroups') sortField: 'name' | 'recent' = 'name';
+  @Prop @Watch('refreshPosterGroups') sortField: 'name' | 'recent' | 'year' = 'name';
   @Prop @Watch('refreshPosterGroups') sortAscending: boolean = true;
   @Prop defaultEngine: 'avplayer' | 'mpv' = 'avplayer';
   @Prop @Watch('indexTiles') tiles: Array<VideoTileInfo> = [];
+  @Prop @Watch('syncActiveSeasons') historyRevision: number = 0;
+  localProgressOf: (relativePath: string) => EpisodeProgress | undefined = () => undefined;
   @State private contentAlpha: number = 1;
   @State private scrolled: boolean = false;
   @State private contentOffset: number = 0;
@@ -160,7 +165,7 @@ export struct FolderContent {
   onPlayWith: (relativePath: string, engine: 'avplayer' | 'mpv') => void = () => {};
   onToggleWatched: (relativePath: string, watched: boolean, batch: boolean) => Promise<void> = async () => {};
   onShowInfo: (relativePath: string) => void = () => {};
-  onSortChange: (field: 'name' | 'recent', ascending: boolean) => void = () => {};
+  onSortChange: (field: 'name' | 'recent' | 'year', ascending: boolean) => void = () => {};
   onLayoutChange: (layout: HomeLayout) => void = () => {};
   onReauthorize: () => void = () => {};
   onRootFallback: () => void = () => {};
@@ -316,7 +321,10 @@ export struct FolderContent {
     this.barHeight = this.topInset + Tokens.space3 + HEADER_VP;
     this.posterRows.setGroupTransform((groups: ReadonlyArray<PosterGroup>): Array<PosterGroup> =>
       this.transformPosterGroups(groups));
-    this.posterRows.setOnGroupsApplied((): void => { this.persistPosterSnapshot(); });
+    this.posterRows.setOnGroupsApplied((): void => {
+      this.persistPosterSnapshot();
+      if (this.effectiveSort() === 'year') this.triggerYearBackfill();
+    });
     if (this.posterWallEnabled) {
       // Synchronous key peek: a remount must not flash the compact list while the vault resolves.
       this.posterKey = peekTmdbKey() ?? '';
@@ -566,6 +574,77 @@ export struct FolderContent {
     this.tiles.forEach((t: VideoTileInfo): void => { m.set(t.relativePath, t); });
     this.tileIndex = m;
     this.posterRows.setTiles(m);
+    this.syncActiveSeasons();
+  }
+
+  syncActiveSeasons(): void {
+    const session: PosterSession | undefined = this.session;
+    if (session === undefined || this.layoutNow() !== 'poster') return;
+    this.posterRows.forEachGroup((g: PosterGroup): void => {
+      if (g.kind === 'tv' && g.seasons.length > 1) {
+        void this.syncGroupSeason(session, g);
+      }
+    });
+  }
+
+  private async syncGroupSeason(session: PosterSession, g: PosterGroup): Promise<void> {
+    if (g.kind !== 'tv' || g.seasons.length <= 1) return;
+    if (!this.isNetwork) {
+      let hasProgress: boolean = false;
+      for (const season of g.seasons) {
+        for (const ep of season.episodes) {
+          const p: EpisodeProgress | undefined = this.localProgressOf(ep.video.relativePath);
+          if (p !== undefined && (p.completed || p.positionMs > 0)) {
+            hasProgress = true;
+            break;
+          }
+        }
+        if (hasProgress) break;
+      }
+      if (!hasProgress) {
+        session.setPreferredSeason(g.matchKey, undefined);
+        return;
+      }
+      const primary: PrimaryPlayAction | undefined = pickPrimaryEpisode(
+        g.seasons,
+        (relativePath: string): EpisodeProgress | undefined => this.localProgressOf(relativePath)
+      );
+      session.setPreferredSeason(g.matchKey, primary?.season);
+      return;
+    }
+    const store: NetworkProgressStore | undefined = this.browser.progressStore;
+    if (store === undefined) return;
+    const rootId: string = this.rootId;
+    const prefix: string = this.serverPrefix;
+    const progressMap: Map<string, EpisodeProgress> = new Map<string, EpisodeProgress>();
+    let hasProgress: boolean = false;
+    for (const season of g.seasons) {
+      for (const ep of season.episodes) {
+        if (!this.alive || this.session !== session || this.rootId !== rootId) return;
+        const remotePath: string = toServerAbsolute(prefix, ep.video.relativePath);
+        const key: string = await store.key(rootId, remotePath);
+        const loaded = await store.load(key);
+        if (loaded !== undefined && (loaded.completed || loaded.positionMs > 0)) {
+          hasProgress = true;
+          progressMap.set(ep.video.relativePath, {
+            positionMs: loaded.positionMs,
+            durationMs: loaded.durationMs,
+            completed: loaded.completed,
+            updatedAtMs: loaded.updatedAt
+          });
+        }
+      }
+    }
+    if (!this.alive || this.session !== session || this.rootId !== rootId) return;
+    if (!hasProgress) {
+      session.setPreferredSeason(g.matchKey, undefined);
+      return;
+    }
+    const primary: PrimaryPlayAction | undefined = pickPrimaryEpisode(
+      g.seasons,
+      (relativePath: string): EpisodeProgress | undefined => progressMap.get(relativePath)
+    );
+    session.setPreferredSeason(g.matchKey, primary?.season);
   }
 
   private infoOf(relativePath: string): VideoTileInfo {
@@ -573,11 +652,13 @@ export struct FolderContent {
     return found ?? { relativePath: relativePath, subtitle: '', completed: false };
   }
 
-  private effectiveSort(): 'name' | 'recent' {
+  private effectiveSort(): 'name' | 'recent' | 'year' {
+    if (this.sortField === 'year') return this.layoutNow() === 'poster' ? 'year' : 'name';
     return this.isNetwork ? 'name' : this.sortField;
   }
 
   private effectiveAscending(): boolean {
+    if (this.sortField === 'year' && this.layoutNow() !== 'poster') return defaultAscending('name');
     return this.isNetwork && this.sortField === 'recent' ? defaultAscending('name') : this.sortAscending;
   }
 
@@ -585,7 +666,7 @@ export struct FolderContent {
     return on ? new SymbolGlyphModifier($r('sys.symbol.checkmark')) : undefined;
   }
 
-  private sortItem(field: 'name' | 'recent', text: string): MenuElement {
+  private sortItem(field: 'name' | 'recent' | 'year', text: string): MenuElement {
     const on: boolean = this.effectiveSort() === field;
     return {
       value: on ? `${text}（${this.effectiveAscending() ? '升序' : '降序'}）` : text,
@@ -597,6 +678,7 @@ export struct FolderContent {
   private sortItems(): Array<MenuElement> {
     const items: Array<MenuElement> = [this.sortItem('name', '名称')];
     if (!this.isNetwork) items.push(this.sortItem('recent', '最近观看'));
+    if (this.layoutNow() === 'poster') items.push(this.sortItem('year', '发布年份'));
     return items;
   }
 
@@ -703,6 +785,10 @@ export struct FolderContent {
     return best;
   }
 
+  private posterGroupYear(group: PosterGroup): number | undefined {
+    return this.session?.yearOf(group.matchKey) ?? group.parsed.year;
+  }
+
   private transformPosterGroups(groups: ReadonlyArray<PosterGroup>): Array<PosterGroup> {
     const merged: Array<PosterGroup> = mergeGroupsByTmdbId(groups,
       (key: string): PosterMatch | undefined => this.session?.matchOf(key));
@@ -712,9 +798,21 @@ export struct FolderContent {
       : merged.filter((g: PosterGroup): boolean => this.posterGroupMatchesQuery(g, q));
     this.posterScope = `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}`;
     this.posterCount = filtered.length;
-    const dir: number = this.sortAscending ? 1 : -1;
-    const byRecent: boolean = !this.isNetwork && this.sortField === 'recent';
+    const effSort: 'name' | 'recent' | 'year' = this.effectiveSort();
+    const dir: number = this.effectiveAscending() ? 1 : -1;
+    const byRecent: boolean = effSort === 'recent';
+    const byYear: boolean = effSort === 'year';
     return filtered.slice().sort((a: PosterGroup, b: PosterGroup): number => {
+      if (byYear) {
+        const ya: number | undefined = this.posterGroupYear(a);
+        const yb: number | undefined = this.posterGroupYear(b);
+        if (ya !== yb) {
+          if (ya === undefined) return 1;
+          if (yb === undefined) return -1;
+          return (ya - yb) * dir;
+        }
+        return this.posterGroupOrderKey(a).localeCompare(this.posterGroupOrderKey(b));
+      }
       if (byRecent) {
         const diff: number = this.posterGroupRecentScore(a) - this.posterGroupRecentScore(b);
         if (diff !== 0) return diff * dir;
@@ -749,6 +847,7 @@ export struct FolderContent {
     this.lastPosterParams = params;
     this.posterRows.update(this.isNetwork ? 'server' : 'local', this.rootId, this.path,
       raw, children, this.query.trim() !== '');
+    if (this.effectiveSort() === 'year') this.triggerYearBackfill();
   }
 
   private snapshotDisplayed(): boolean {
@@ -926,20 +1025,44 @@ export struct FolderContent {
           this.posterRows.setArtwork(key, this.session?.fileOf(key), this.session?.titleOf(key));
           if (this.posterRows.hasMergeCandidate((k: string): PosterMatch | undefined => this.session?.matchOf(k))) {
             this.posterRows.reapplyGroups();
+          } else if (this.effectiveSort() === 'year') {
+            this.posterRows.reapplyGroups();
           }
           this.persistPosterSnapshot();
         },
-        (): void => { this.posterNetworkFailed = true; }
+        (): void => { this.posterNetworkFailed = true; },
+        (): void => {
+          if (this.effectiveSort() === 'year') {
+            this.posterRows.reapplyGroups();
+            this.triggerYearBackfill();
+          }
+        }
       );
     }
     return this.session;
+  }
+
+  private triggerYearBackfill(): void {
+    if (this.effectiveSort() !== 'year' || this.layoutNow() !== 'poster') return;
+    const session: PosterSession | undefined = this.ensurePosterSession();
+    if (session === undefined) return;
+    const keys: Array<string> = [];
+    this.posterRows.forEachGroup((g: PosterGroup): void => {
+      if (g.kind === 'tv' || g.kind === 'movie') keys.push(g.matchKey);
+    });
+    if (keys.length > 0) session.ensureYears(keys);
   }
 
   private requestGroupPoster(g: PosterGroup): void {
     if (this.layoutNow() !== 'poster') return;
     if (g.kind !== 'tv' && g.kind !== 'movie') return;
     const session: PosterSession | undefined = this.ensurePosterSession();
-    if (session !== undefined) void session.lookupParsed(g.matchKey, g.parsed);
+    if (session !== undefined) {
+      if (g.kind === 'tv' && g.seasons.length > 1) {
+        void this.syncGroupSeason(session, g);
+      }
+      void session.lookupParsed(g.matchKey, g.parsed);
+    }
   }
 
   private openRematchFor(key: string, parsed: ParsedTitle, session: PosterSession): void {
@@ -1111,7 +1234,7 @@ export struct FolderContent {
   @Builder
   private compactMoreMenu() {
     Menu() {
-      if (!this.isNetwork) {
+      if (!this.isNetwork || this.layoutNow() === 'poster') {
         MenuItemGroup({ header: '排序' }) {
           MenuItem({
             content: this.effectiveSort() === 'name'
@@ -1126,19 +1249,36 @@ export struct FolderContent {
               this.moreMenuShown = false;
               this.onSortChange('name', this.effectiveSort() === 'name' ? !this.effectiveAscending() : defaultAscending('name'));
             })
-          MenuItem({
-            content: this.effectiveSort() === 'recent'
-              ? `最近观看（${this.effectiveAscending() ? '升序' : '降序'}）`
-              : '最近观看',
-            symbolEndIcon: this.effectiveSort() === 'recent'
-              ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
-              : undefined
-          })
-            .contentFontColor(this.effectiveSort() === 'recent' ? Tokens.accent : Tokens.text)
-            .onClick((): void => {
-              this.moreMenuShown = false;
-              this.onSortChange('recent', this.effectiveSort() === 'recent' ? !this.effectiveAscending() : defaultAscending('recent'));
+          if (!this.isNetwork) {
+            MenuItem({
+              content: this.effectiveSort() === 'recent'
+                ? `最近观看（${this.effectiveAscending() ? '升序' : '降序'}）`
+                : '最近观看',
+              symbolEndIcon: this.effectiveSort() === 'recent'
+                ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+                : undefined
             })
+              .contentFontColor(this.effectiveSort() === 'recent' ? Tokens.accent : Tokens.text)
+              .onClick((): void => {
+                this.moreMenuShown = false;
+                this.onSortChange('recent', this.effectiveSort() === 'recent' ? !this.effectiveAscending() : defaultAscending('recent'));
+              })
+          }
+          if (this.layoutNow() === 'poster') {
+            MenuItem({
+              content: this.effectiveSort() === 'year'
+                ? `发布年份（${this.effectiveAscending() ? '升序' : '降序'}）`
+                : '发布年份',
+              symbolEndIcon: this.effectiveSort() === 'year'
+                ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accent])
+                : undefined
+            })
+              .contentFontColor(this.effectiveSort() === 'year' ? Tokens.accent : Tokens.text)
+              .onClick((): void => {
+                this.moreMenuShown = false;
+                this.onSortChange('year', this.effectiveSort() === 'year' ? !this.effectiveAscending() : defaultAscending('year'));
+              })
+          }
         }
       }
       MenuItemGroup({ header: '布局' }) {
@@ -1229,7 +1369,7 @@ export struct FolderContent {
           SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([Tokens.text])
             .rotate({ angle: this.refreshSpin })
         }
-        if (!this.isNetwork) {
+        if (!this.isNetwork || this.layoutNow() === 'poster') {
           Column() {
             this.headerButton($r('sys.symbol.sort'), '排序', () => { this.sortMenuShown = !this.sortMenuShown; })
           }
@@ -1250,7 +1390,7 @@ export struct FolderContent {
         })
       }
     }
-    .width(this.isCompactTools() || this.isNetwork ? TWO_ACTIONS_VP : THREE_ACTIONS_VP)
+    .width(this.isCompactTools() || (this.isNetwork && this.layoutNow() !== 'poster') ? TWO_ACTIONS_VP : THREE_ACTIONS_VP)
     .height(HEADER_VP).flexShrink(0)
   }
 

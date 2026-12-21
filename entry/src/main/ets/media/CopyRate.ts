@@ -28,13 +28,39 @@ export function formatRate(bytesPerSecond: number): string {
   return mb >= 1 ? mb.toFixed(1) + ' MB/s' : Math.round(bytesPerSecond / 1024) + ' KB/s';
 }
 
+export function formatEta(remainingBytes: number, bytesPerSecond: number): string {
+  if (!(remainingBytes > 0) || !(bytesPerSecond > 0)) return '';
+  const seconds: number = Math.ceil(remainingBytes / bytesPerSecond);
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 99 * 3600) return '';
+  if (seconds < 60) return `剩余 ${seconds} 秒`;
+  if (seconds < 3600) {
+    const m: number = Math.floor(seconds / 60);
+    const s: number = seconds % 60;
+    return s > 0 ? `剩余 ${m} 分 ${s} 秒` : `剩余 ${m} 分`;
+  }
+  const h: number = Math.floor(seconds / 3600);
+  const m: number = Math.floor((seconds % 3600) / 60);
+  return m > 0 ? `剩余 ${h} 小时 ${m} 分` : `剩余 ${h} 小时`;
+}
+
 /** Feed byte counts as they arrive; samples closer than 500 ms are skipped. */
 export class RateMeter {
   private samples: Array<RateSample> = [];
+  private currentBps: number = 0;
 
-  push(now: number, bytes: number): string {
+  rateBps(now: number, bytes: number): number {
     const last: RateSample | undefined = this.samples[this.samples.length - 1];
     if (last === undefined || now - last.time >= 500) this.samples = addSample(this.samples, { time: now, bytes });
-    return formatRate(transferRate(this.samples, now));
+    this.currentBps = transferRate(this.samples, now);
+    return this.currentBps;
+  }
+
+  lastBps(): number {
+    return this.currentBps;
+  }
+
+  push(now: number, bytes: number): string {
+    this.currentBps = this.rateBps(now, bytes);
+    return formatRate(this.currentBps);
   }
 }

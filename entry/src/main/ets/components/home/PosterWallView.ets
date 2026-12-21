@@ -224,6 +224,12 @@ export class PosterWallDataSource implements IDataSource {
     });
   }
 
+  forEachGroup(fn: (group: PosterGroup) => void): void {
+    this.rows.forEach((row: PosterWallRow): void => {
+      if (row.group !== undefined) fn(row.group);
+    });
+  }
+
   setTiles(tiles: ReadonlyMap<string, VideoTileInfo>): void {
     this.tiles = tiles;
     if (this.frame >= 0) return;

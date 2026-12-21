@@ -229,7 +229,7 @@ console.log('verify-home-ui OK');
     && tools.includes("'排序'") && tools.includes("'切换布局'"), 'search and independent refresh/sort/layout buttons');
   assert.equal((tools.match(/this\.headerButton\(/g) ?? []).length, 4);
   assert.match(tools, /TouchLightButton\(\{\s*fixedWidth: HEADER_VP, fixedHeight: HEADER_VP, a11yLabel: '刷新'/);
-  assert.match(tools, /if \(!this\.isNetwork\)[\s\S]*?\.bindMenu\(this\.sortMenuShown/);
+  assert.match(tools, /if \(!this\.isNetwork \|\| this\.layoutNow\(\) === 'poster'\)[\s\S]*?\.bindMenu\(this\.sortMenuShown/);
   for (const name of ['FolderContent', 'PosterWallView', 'FloatingSidebar', 'NarrowHome']) {
     const source = rd('home/' + name + '.ets');
     assert.doesNotMatch(source, /MenuPreviewMode\.IMAGE/, name + ' should not duplicate pressed rows');

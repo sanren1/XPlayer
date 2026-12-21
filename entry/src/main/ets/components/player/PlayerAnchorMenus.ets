@@ -1261,6 +1261,8 @@ export struct PlayerMoreMenu {
                 ForEach([0, SLEEP_END_OF_EPISODE, 15, 30, 60], (mins: number) => {
                   Button(mins === 0 ? '关闭' : (mins === SLEEP_END_OF_EPISODE ? '本集' : `${mins}分`))
                     .layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+                    .padding({ left: 2, right: 2 })
+                    .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
                     .backgroundColor(this.sleepMinutes === mins ? Tokens.accentFill : MENU_PILL_BG)
                     .fontColor(Color.White)
                     .stateEffect(false)
@@ -1327,13 +1329,13 @@ export struct PlayerMoreMenu {
 
                   Column({ space: Tokens.space1 }) {
                     Row() {
-                      Text('应用音量').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                      Text('音量').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
                       Text(this.volumePercent === undefined ? '—' : `${Math.round(this.volumePercent)}%`).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
                     }.width('100%')
                     Slider({ value: this.volumePercent ?? DEFAULT_CONTROL_SLIDER_PERCENT, min: 0, max: this.volumeMaxPercent, step: 1 })
                       .trackColor('#3DFFFFFF')
                       .selectedColor(Tokens.accentOnDark)
-                      .accessibilityText('应用音量')
+                      .accessibilityText('音量')
                       .onChange((value: number, mode: SliderChangeMode): void => {
                         if (mode === SliderChangeMode.Moving || mode === SliderChangeMode.Click || mode === SliderChangeMode.End) this.onSetVolume(Math.round(value));
                       })

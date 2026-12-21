@@ -7,12 +7,12 @@ import { TouchLightButton } from '../GlassSurface';
 import { PosterMatchStore } from '../../data/PosterMatchStore';
 import { TmdbClient, TmdbEndpoints, TmdbMatchOutcome } from '../../media/TmdbClient';
 import { findLocalBackdropName, findLocalPosterName, parseNfoIds } from '../../media/LocalArtworkResolver';
-import { TmdbDetailInfo } from '../../media/TmdbDetailModel';
+import { TmdbDetailInfo, TmdbSeasonData } from '../../media/TmdbDetailModel';
 import { RatingLookupInput, RatingService } from '../../media/RatingService';
 import { recordPosterMetric } from '../../media/PosterMetrics';
 import { POSTER_QUEUE_CONCURRENCY, QueueResult, RequestQueue } from '../../media/PosterRequestQueue';
 import {
-  ParsedTitle, PosterMatch, PosterSource, StoredMatch, TmdbCandidate, isMissFresh, matchSource, matchTitle, needsTitle, parseMediaTitle, requiresExactPosterTitle, withTitle
+  ParsedTitle, PosterMatch, PosterSource, StoredMatch, TmdbCandidate, isMissFresh, matchSource, matchTitle, needsTitle, parseMediaTitle, requiresExactPosterTitle, withTitle, withYear
 } from '../../media/TmdbModel';
 
 /**
@@ -28,7 +28,12 @@ export class PosterSession {
   private readonly onAllFailed?: () => void;
   private readonly loaded: Promise<Map<string, StoredMatch>>;
   private readonly loadedMisses: Promise<Map<string, number>>;
+  private storedSnapshot: Map<string, StoredMatch> | undefined = undefined;
+  private readonly yearFilling: Set<string> = new Set<string>();
   private readonly files: Map<string, string> = new Map<string, string>();
+  private readonly preferredSeasons: Map<string, number> = new Map<string, number>();
+  private readonly seasonFiles: Map<string, string> = new Map<string, string>();
+  private readonly seasonAsked: Set<string> = new Set<string>();
   private readonly matches: Map<string, PosterMatch> = new Map<string, PosterMatch>();
   private readonly parsed: Map<string, ParsedTitle> = new Map<string, ParsedTitle>();
   private readonly asked: Set<string> = new Set<string>();
@@ -44,13 +49,18 @@ export class PosterSession {
   private alive: boolean = true;
 
   constructor(scope: string, context: common.UIAbilityContext, apiKey: string, language: string,
-    endpoints: TmdbEndpoints, onChange: (key: string) => void, onAllFailed?: () => void) {
+    endpoints: TmdbEndpoints, onChange: (key: string) => void, onAllFailed?: () => void,
+    onStoreLoaded?: () => void) {
     this.scope = scope;
     this.language = language;
     this.client = new TmdbClient(context.cacheDir, apiKey, language, endpoints);
     this.ratingService = new RatingService(context.cacheDir);
     this.store = new PosterMatchStore(context);
-    this.loaded = this.store.load();
+    this.loaded = this.store.load().then((map: Map<string, StoredMatch>): Map<string, StoredMatch> => {
+      this.storedSnapshot = map;
+      if (this.alive) onStoreLoaded?.();
+      return map;
+    });
     this.loadedMisses = this.store.loadMisses();
     this.onChange = onChange;
     this.onAllFailed = onAllFailed;
@@ -75,7 +85,57 @@ export class PosterSession {
   }
 
   fileOf(key: string): string | undefined {
+    const season: number | undefined = this.preferredSeasons.get(key);
+    if (season !== undefined) {
+      const seasonFile: string | undefined = this.seasonFiles.get(`${key}|${season}`);
+      if (seasonFile !== undefined) return seasonFile;
+    }
     return this.files.get(key);
+  }
+
+  setPreferredSeason(key: string, season: number | undefined): void {
+    if (!this.alive) return;
+    if (season === undefined) {
+      if (this.preferredSeasons.delete(key)) this.onChange(key);
+      return;
+    }
+    const prev: number | undefined = this.preferredSeasons.get(key);
+    this.preferredSeasons.set(key, season);
+    const sk: string = `${key}|${season}`;
+    if (this.seasonFiles.has(sk)) {
+      if (prev !== season) this.onChange(key);
+      return;
+    }
+    const match: PosterMatch | undefined = this.matches.get(key);
+    if (match !== undefined && match.kind === 'tv' && matchSource(match) === 'tmdb') {
+      void this.loadSeasonPoster(key, match, season);
+    } else if (prev !== season) {
+      this.onChange(key);
+    }
+  }
+
+  private clearSeasonArt(key: string): void {
+    const prefix: string = `${key}|`;
+    Array.from(this.seasonFiles.keys()).forEach((k: string): void => {
+      if (k.startsWith(prefix)) this.seasonFiles.delete(k);
+    });
+    Array.from(this.seasonAsked).forEach((k: string): void => {
+      if (k.startsWith(prefix)) this.seasonAsked.delete(k);
+    });
+  }
+
+  private async loadSeasonPoster(key: string, match: PosterMatch, season: number): Promise<void> {
+    if (!this.alive || match.kind !== 'tv' || matchSource(match) !== 'tmdb') return;
+    const sk: string = `${key}|${season}`;
+    if (this.seasonAsked.has(sk)) return;
+    this.seasonAsked.add(sk);
+    const data: TmdbSeasonData | undefined = await this.client.seasonData(match.id, season);
+    if (!this.alive || this.matches.get(key)?.id !== match.id) return;
+    if (data?.posterPath === undefined) return;
+    const file: string | undefined = await this.client.image(data.posterPath, 'w500');
+    if (!this.alive || file === undefined || this.matches.get(key)?.id !== match.id) return;
+    this.seasonFiles.set(sk, file);
+    if (this.preferredSeasons.get(key) === season) this.onChange(key);
   }
 
   matchOf(key: string): PosterMatch | undefined {
@@ -85,6 +145,14 @@ export class PosterSession {
   /** TMDB's title in the current language, for matched cards; undefined until known. */
   titleOf(key: string): string | undefined {
     return matchTitle(this.matches.get(key), this.language);
+  }
+
+  /** TMDB release / first-air year for matched cards; undefined until known. */
+  yearOf(key: string): number | undefined {
+    const live: PosterMatch | undefined = this.matches.get(key);
+    if (live?.year !== undefined) return live.year;
+    const saved: StoredMatch | undefined = this.storedSnapshot?.get(key);
+    return saved !== undefined && saved !== 'none' ? saved.year : undefined;
   }
 
   /** What a rematch dialog starts from. */
@@ -151,6 +219,7 @@ export class PosterSession {
           externalPosterUrl: found.externalPosterUrl,
           titleChecked: true,
           titles: found.titles,
+          year: found.year,
           ambiguous: found.ambiguous,
           ambiguitySeen: found.ambiguitySeen
         };
@@ -161,21 +230,47 @@ export class PosterSession {
       this.succeeded += 1;
     }
     await this.show(key, found);
-    if (found !== 'none' && matchSource(found) === 'tmdb' && needsTitle(found, this.language)) await this.fillTitle(key, found);
+    if (found !== 'none' && matchSource(found) === 'tmdb' &&
+      (needsTitle(found, this.language) || found.year === undefined)) {
+      await this.fillTitle(key, found);
+    }
   }
 
   /** One look-up by TMDB id for a record without a title in the current language (old record, or language switched). */
   private async fillTitle(key: string, match: PosterMatch): Promise<void> {
-    const queued: QueueResult<TmdbDetailInfo | undefined> = await this.apiQueue.run(key, (): Promise<TmdbDetailInfo | undefined> => this.client.detail(match.kind, match.id));
-    const info: TmdbDetailInfo | undefined = queued.value;
-    if (info === undefined || !this.alive) return;
-    const next: PosterMatch = withTitle(match, this.language, info.title);
-    const stored: Map<string, StoredMatch> = await this.loaded;
-    if (next === match || stored.get(key) !== match) return; // nothing new, or rematched meanwhile
-    stored.set(key, next);
-    void this.store.set(key, next);
-    this.matches.set(key, next);
-    if (this.alive) this.onChange(key);
+    if (this.yearFilling.has(key)) return;
+    this.yearFilling.add(key);
+    try {
+      const queued: QueueResult<TmdbDetailInfo | undefined> = await this.apiQueue.run(key, (): Promise<TmdbDetailInfo | undefined> => this.client.detail(match.kind, match.id));
+      const info: TmdbDetailInfo | undefined = queued.value;
+      if (info === undefined || !this.alive) return;
+      const withT: PosterMatch = withTitle(match, this.language, info.title);
+      const next: PosterMatch = withT.year === undefined ? withYear(withT, info.year) : withT;
+      const stored: Map<string, StoredMatch> = await this.loaded;
+      if (next === match || stored.get(key) !== match) return; // nothing new, or rematched meanwhile
+      stored.set(key, next);
+      this.storedSnapshot = stored;
+      void this.store.set(key, next);
+      if (this.matches.has(key)) this.matches.set(key, next);
+      if (this.alive) this.onChange(key);
+    } finally {
+      this.yearFilling.delete(key);
+    }
+  }
+
+  /** Backfills missing release years for cached TMDB records (including off-screen cards) via apiQueue. */
+  ensureYears(keys: ReadonlyArray<string>): void {
+    if (!this.alive || keys.length === 0) return;
+    void this.loaded.then((stored: Map<string, StoredMatch>): void => {
+      if (!this.alive) return;
+      for (const key of keys) {
+        if (this.yearFilling.has(key)) continue;
+        const candidate: StoredMatch | undefined = this.matches.get(key) ?? stored.get(key);
+        if (candidate === undefined || candidate === 'none') continue;
+        if (matchSource(candidate) !== 'tmdb' || candidate.year !== undefined) continue;
+        void this.fillTitle(key, candidate);
+      }
+    });
   }
 
   /** Candidates for the rematch dialog; nothing is stored until the user picks one. */
@@ -190,8 +285,10 @@ export class PosterSession {
   /** Stores the picked candidate (with its title in the current language) for `key` and every entry of this directory read as the same title. */
   async applyCandidate(key: string, candidate: TmdbCandidate): Promise<void> {
     if (!this.alive) return;
-    const match: PosterMatch = withTitle({ id: candidate.id, kind: candidate.kind, posterPath: candidate.posterPath, titleChecked: true },
-      this.language, candidate.title);
+    const base: PosterMatch = candidate.year === undefined
+      ? { id: candidate.id, kind: candidate.kind, posterPath: candidate.posterPath, titleChecked: true }
+      : { id: candidate.id, kind: candidate.kind, posterPath: candidate.posterPath, year: candidate.year, titleChecked: true };
+    const match: PosterMatch = withTitle(base, this.language, candidate.title);
     await this.apply(key, match);
   }
 
@@ -212,6 +309,7 @@ export class PosterSession {
       (await this.loadedMisses).delete(k);
       void this.store.clearMiss(k);
       this.asked.add(k);
+      this.clearSeasonArt(k);
       await this.show(k, value);
     }
   }
@@ -220,6 +318,7 @@ export class PosterSession {
     if (value === 'none') {
       this.files.delete(key);
       this.matches.delete(key);
+      this.clearSeasonArt(key);
     } else {
       this.matches.set(key, value);
       if (matchTitle(value, this.language) !== undefined && this.alive) this.onChange(key); // the title does not wait for the poster
@@ -231,6 +330,10 @@ export class PosterSession {
       const file: string | undefined = queued.value;
       if (file === undefined || !this.alive) return;
       this.files.set(key, file);
+      const prefSeason: number | undefined = this.preferredSeasons.get(key);
+      if (prefSeason !== undefined && value.kind === 'tv' && matchSource(value) === 'tmdb') {
+        void this.loadSeasonPoster(key, value, prefSeason);
+      }
       void this.schedulePreload(key, value);
     }
     if (this.alive) this.onChange(key);
@@ -250,6 +353,17 @@ export class PosterSession {
       if (src === 'tmdb') {
         info = await this.client.detail(match.kind, match.id);
         if (!this.alive) return;
+        if (info?.year !== undefined && match.year === undefined) {
+          const stored: Map<string, StoredMatch> = await this.loaded;
+          const cur: StoredMatch | undefined = stored.get(key);
+          if (cur !== undefined && cur !== 'none' && cur.id === match.id && cur.kind === match.kind && cur.year === undefined) {
+            const updated: PosterMatch = withYear(cur, info.year);
+            stored.set(key, updated);
+            void this.store.set(key, updated);
+            this.matches.set(key, updated);
+            if (this.alive) this.onChange(key);
+          }
+        }
         if (info?.backdropPath !== undefined) {
           await this.client.image(info.backdropPath, 'w1280');
           if (!this.alive) return;

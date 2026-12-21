@@ -32,6 +32,7 @@ import { PlayerEngineId } from '../player/PlayerEngine';
 import { PreferencesLoadResult, PreferencesStore } from '../data/Preferences';
 import { AppPreferences, BrowseLocation, DEFAULT_PREFERENCES, HomeLayout, PreferencesPatch, withPreferences } from '../data/PreferencesModel';
 import { NetworkProgressStore } from '../data/NetworkProgressStore';
+import type { EpisodeProgress } from '../media/TmdbDetailModel';
 import { PlaybackHistorySaveResult, PlaybackHistoryStore } from '../data/PlaybackHistory';
 import { PlaybackHistoryRecord } from '../data/PlaybackHistoryModel';
 import type { UnifiedContinueItem } from '../data/UnifiedContinueModel';
@@ -55,7 +56,7 @@ struct HomePage {
   @State @Watch('countFolders') private settings: AppPreferences = DEFAULT_PREFERENCES;
   @State private counts: Map<string, number> = new Map<string, number>();
   @State private started: boolean = false; @State private refreshing: boolean = false;
-  @State private offlinePoster: boolean = false; @State private openingVideoKey: string = '';
+  @State private offlinePoster: boolean = false; @State private openingVideoKey: string = ''; @State private historyRevision: number = 0;
   @State private location: BrowseLocation | undefined = undefined;
   @State private view: FolderView = EMPTY_VIEW;
   @State private childViews: Map<string, FolderView> = new Map<string, FolderView>();
@@ -186,7 +187,7 @@ struct HomePage {
     if (g !== this.historyGen) return;
     this.recent = result.items;
     this.historyById = new Map<string, PlaybackHistoryRecord>(result.records.map((r: PlaybackHistoryRecord): [string, PlaybackHistoryRecord] => [r.mediaId, r]));
-    this.refreshView();
+    this.historyRevision += 1; this.refreshView();
     void this.loader.withContinueThumbnails(result.records, (): boolean => g === this.historyGen, (): void => { this.recent = this.recent.slice(); });
     if (this.settings.rememberPlaybackPosition) void loadMediaServerHistory(this.context.cacheDir, this.savedServers(), result, (): boolean => g === this.historyGen, (items: Array<UnifiedContinueItem>): void => { this.recent = items; });
   }
@@ -346,6 +347,7 @@ struct HomePage {
   private localRecord(relativePath: string): PlaybackHistoryRecord | undefined {
     return this.location?.kind === 'local' ? this.recordFor(this.mediaIdFor(relativePath)) : undefined;
   }
+  private localProgressOf(p: string): EpisodeProgress | undefined { const r = this.localRecord(p); return r === undefined ? undefined : { positionMs: r.positionMs, durationMs: r.durationMs, completed: r.completed, updatedAtMs: r.lastPlayedAtMs }; }
   private refreshView(): void {
     const entries: HomeFolderEntries = homeFolderEntries(this.rawView, this.location, this.localPaths, this.settings,
       (p: string): PlaybackHistoryRecord | undefined => this.localRecord(p), this.loader.facts, (p: string): string => this.mediaIdFor(p));
@@ -451,7 +453,7 @@ struct HomePage {
       const key: string = await store.key(server.id, remotePath);
       const dur: number = (await store.load(key))?.durationMs ?? 0;
       await store.save({ serverId: server.id, sourceKind: server.protocol ?? 'webdav', path: remotePath }, watched ? dur : 0, dur, watched, Date.now());
-      if (!batch) this.openPath(this.location.path);
+      this.historyRevision += 1; if (!batch) this.openPath(this.location.path);
       return;
     }
     if (this.historyStore === undefined || this.location?.kind !== 'local') return;
@@ -540,9 +542,10 @@ struct HomePage {
         view: this.view, localChildViews: this.childViews, path: this.location.path, status: this.status, message: this.message,
         layout: this.settings.homeLayout ?? 'compact', posterWallEnabled: this.settings.posterWallEnabled ?? false, posterLanguage: this.settings.posterLanguage ?? 'zh-CN',
         tmdbApiBaseUrl: this.settings.tmdbApiBaseUrl ?? DEFAULT_TMDB_API_BASE, tmdbImageBaseUrl: this.settings.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE, posterSnapshot: this.posterSnapshot,
-        sortField: this.settings.sortField === 'recent' ? 'recent' : 'name', sortAscending: this.settings.sortAscending ?? defaultAscending(this.settings.sortField === 'recent' ? 'recent' : 'name'),
+        sortField: this.settings.sortField === 'recent' || this.settings.sortField === 'year' ? this.settings.sortField : 'name', sortAscending: this.settings.sortAscending ?? defaultAscending(this.settings.sortField === 'recent' || this.settings.sortField === 'year' ? this.settings.sortField : 'name'),
         defaultEngine: this.settings.defaultEngine, isNetwork: this.location?.kind === 'server',
-        tiles: this.tiles, rootId: this.location.rootId, serverPrefix: this.serverPrefix, localTargets: this.savedFolders(), browser: this.browser,
+        tiles: this.tiles, historyRevision: this.historyRevision, localProgressOf: (p: string): EpisodeProgress | undefined => this.localProgressOf(p),
+        rootId: this.location.rootId, serverPrefix: this.serverPrefix, localTargets: this.savedFolders(), browser: this.browser,
         onLocalPoster: (snap: PosterLayoutSnapshot): void => { this.localPoster = snap; }, refreshing: this.refreshing, offlinePoster: this.offlinePoster, openingVideoKey: this.openingVideoKey,
         onRefresh: (): Promise<void> => this.refreshCurrentLocation(), onSelectionChange: (active: boolean) => { this.selectionActive = active; },
         onDeleted: (p: string, directory: boolean) => removeDeletedHistory(this.localPaths, p, directory, (v: string): string => this.mediaIdFor(v), this.historyStore, this.location?.kind === 'local'),
@@ -550,7 +553,7 @@ struct HomePage {
         onOpenFolder: (path: string) => this.openPath(path), onOpenDetail: (group: PosterGroup, match: PosterMatch | undefined, posterFile?: string) => this.openPosterDetailPage(group, match, posterFile),
         onNavigate: (path: string) => this.openPath(path), onPlay: (p: string) => this.play(p, this.settings.defaultEngine), onPlayWith: (p: string, engine: 'avplayer' | 'mpv') => this.play(p, engine),
         onToggleWatched: (p: string, watched: boolean, batch: boolean) => this.toggleWatched(p, watched, batch), onShowInfo: (p: string) => { this.infoPath = p; },
-        onSortChange: (field: 'name' | 'recent', ascending: boolean) => { this.update({ sortField: field, sortAscending: ascending }); this.refreshView(); },
+        onSortChange: (field: 'name' | 'recent' | 'year', ascending: boolean) => { this.update({ sortField: field, sortAscending: ascending }); this.refreshView(); },
         onLayoutChange: (layout: HomeLayout) => { this.update({ homeLayout: layout }); this.refreshView(); },
         onReauthorize: () => { void this.addFolder(this.location?.kind === 'local' ? this.location.rootId : undefined); },
         onRootFallback: () => this.goRoot(), onRetry: () => { void this.refreshCurrentLocation(); },

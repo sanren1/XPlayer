@@ -79,7 +79,7 @@ export class PosterMatchStore {
       value.ambiguous === true) {
       current.set(key, {
         id: value.id, kind: value.kind, posterPath: value.posterPath,
-        titleChecked: value.titleChecked, titles: value.titles, ambiguous: true, ambiguitySeen: true
+        titleChecked: value.titleChecked, titles: value.titles, year: value.year, ambiguous: true, ambiguitySeen: true
       });
       matchesDirty = true;
       this.scheduleFlush();

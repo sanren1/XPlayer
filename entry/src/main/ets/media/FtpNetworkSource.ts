@@ -12,6 +12,7 @@ import type { FtpReply } from './FtpCore.ts';
 export const FTP_TIMEOUT_MS: number = 10000;
 const MAX_FTP_LIST_BYTES: number = 4 * 1024 * 1024;
 const MAX_FTP_READ_BYTES: number = 1024 * 1024;
+const WRITE_BUFFER_BYTES: number = 1024 * 1024;
 
 export interface FtpAddress {
   readonly address: string;
@@ -133,6 +134,17 @@ class FtpOperation {
     const data: FtpSocket = createStreamSocket();
     this.data = data;
     let total: number = 0;
+    const mergeBuffer: Uint8Array = new Uint8Array(WRITE_BUFFER_BYTES);
+    let mergeLength: number = 0;
+    const flushMerge = async (): Promise<void> => {
+      if (mergeLength <= 0) return;
+      const bytes: Uint8Array = mergeBuffer.subarray(0, mergeLength);
+      const length: number = mergeLength;
+      mergeLength = 0;
+      await writeFd(fd, bytes);
+      total += length;
+      options?.onProgress?.(length);
+    };
     try {
       await ftpDeadline(data.connect(peer, port));
       const start: FtpReply = await this.command('RETR', decodeURIComponent(path));
@@ -142,12 +154,29 @@ class FtpOperation {
         this.ensureOpen();
         if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
         if (chunk.length > 0) {
-          await writeFd(fd, chunk);
-          total += chunk.length;
-          options?.onProgress?.(chunk.length);
+          if (mergeLength === 0 && chunk.length >= WRITE_BUFFER_BYTES) {
+            await writeFd(fd, chunk);
+            total += chunk.length;
+            options?.onProgress?.(chunk.length);
+          } else {
+            let offset: number = 0;
+            while (offset < chunk.length) {
+              const space: number = WRITE_BUFFER_BYTES - mergeLength;
+              const take: number = Math.min(space, chunk.length - offset);
+              mergeBuffer.set(chunk.subarray(offset, offset + take), mergeLength);
+              mergeLength += take;
+              offset += take;
+              if (mergeLength === WRITE_BUFFER_BYTES) {
+                await flushMerge();
+              }
+            }
+          }
         }
         chunk = await ftpDeadline(data.read(), FTP_TIMEOUT_MS);
       }
+      this.ensureOpen();
+      if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
+      await flushMerge();
     } finally {
       await closeSocket(data);
       this.data = undefined;

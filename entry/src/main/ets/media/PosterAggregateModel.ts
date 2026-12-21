@@ -714,15 +714,6 @@ function processChildFolder(
       addSingleEpisode(matchedSeries, movie.video, movie.folderPath, undefined, 0);
       continue;
     }
-    const inTheatricalDir: boolean = movie.ancestors.slice(parents.length + 1)
-      .some((name: string): boolean => THEATRICAL_MOVIE_DIR.test(name.trim()));
-    if (soleFolderSeries !== undefined && (isTheatricalName || inTheatricalDir)) {
-      (soleFolderSeries as TvBucket).movies.push(makeMovieGroup(
-        sourceKind, rootId, movie.video.relativePath, movie.title, movie.parsed, movie.video,
-        { path: movie.video.relativePath, name: movie.video.name, directory: false }
-      ));
-      continue;
-    }
     remainingMovies.push(movie);
   }
 
@@ -818,7 +809,6 @@ export function aggregatePosterWall(
       buckets.delete(key);
     }
   });
-  attachRelatedMovies(buckets, others);
 
   const out: Array<PosterGroup> = [];
   buckets.forEach((bucket: TvBucket): void => {

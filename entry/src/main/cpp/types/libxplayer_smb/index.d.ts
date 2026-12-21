@@ -25,6 +25,8 @@ export function openFile(connId: number, path: string): Promise<SmbFile>;
 export function readAt(connId: number, fileId: number, offset: number, length: number): Promise<ArrayBuffer>;
 export function downloadToFd(connId: number, fileId: number, fd: number, size: number,
   onProgress?: (deltaBytes: number) => void): Promise<number>;
+export function downloadToFdMulti(connectionIds: number[], fileIds: number[], fd: number, fileSize: number,
+  onProgress?: (deltaBytes: number) => void): Promise<number>;
 export function cancelDownload(connId: number): Promise<void>;
 export function closeFile(connId: number, fileId: number): Promise<void>;
 export function disconnect(connId: number): Promise<void>;

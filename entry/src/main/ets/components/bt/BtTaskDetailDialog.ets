@@ -3,6 +3,7 @@ import { common } from '@kit.AbilityKit';
 import pasteboard from '@ohos.pasteboard';
 import type { TorrentFileInfo } from 'libxplayer_torrent.so';
 import { formatSize } from '../../data/MediaInfoModel';
+import { formatEta } from '../../media/CopyRate';
 import { BtDownloadManager, BtDownloadTaskDetail, BtDownloadTaskView, BtMoveProgress } from '../../media/BtDownloadManager';
 import { sanitizeTorrentFileName } from '../../media/BtStreamModel';
 import { Tokens } from '../../theme/Tokens';
@@ -96,6 +97,15 @@ export struct BtTaskDetailDialog {
     if (task.state === 'completed') return '已完成';
     if (task.state === 'error') return task.errorMessage ?? '下载未完成';
     return '下载中';
+  }
+
+  private etaLabel(): string {
+    const detail: BtDownloadTaskDetail | undefined = this.snapshot;
+    if (detail === undefined || detail.task.state !== 'downloading') return '--';
+    const eta: string = detail.totalBytes > detail.downloadedBytes && detail.task.downloadRate > 0
+      ? formatEta(detail.totalBytes - detail.downloadedBytes, detail.task.downloadRate)
+      : '';
+    return eta.length > 0 ? eta : '--';
   }
 
   private async copyValue(value: string | undefined): Promise<void> {
@@ -192,6 +202,8 @@ export struct BtTaskDetailDialog {
               }
               RowDivider()
               ListRow({ title: '下载速率', trailing: formatSize(this.snapshot.task.downloadRate) + '/s' })
+              RowDivider()
+              ListRow({ title: '预计剩余', trailing: this.etaLabel() })
               RowDivider()
               ListRow({ title: '上传速率', trailing: formatSize(this.snapshot.uploadRate) + '/s' })
             }

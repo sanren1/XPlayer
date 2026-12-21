@@ -109,8 +109,8 @@ const rd = (rel) => readFileSync(new URL('../entry/src/main/ets/' + rel, import.
   await art.applyArtPick(images, season, 'poster');
   assert.equal(art.posterFile, 'season');
 
-  // poster wall and recognition never use season posters
-  for (const f of ['components/home/PosterWall.ets', 'components/home/PosterWallView.ets', 'media/PosterAggregateModel.ts', 'data/PosterMatchStore.ets']) {
+  // poster wall view/aggregation/match store never fetch season art directly (PosterSession syncs active-season poster)
+  for (const f of ['components/home/PosterWallView.ets', 'media/PosterAggregateModel.ts', 'data/PosterMatchStore.ets']) {
     const src = rd(f);
     assert.ok(!/seasonData|pickSeasonArt|seasonImagesUrl|parseTmdbSeasonPoster|\.season\(/.test(src), `${f} must not use season art`);
   }

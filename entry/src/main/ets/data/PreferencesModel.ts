@@ -28,7 +28,7 @@ export type NetworkBufferOption = 0 | 16 | 32 | 64;
 export const NETWORK_BUFFER_OPTIONS: ReadonlyArray<NetworkBufferOption> = [0, 16, 32, 64];
 export const NETWORK_BUFFER_DEFAULT_MB: NetworkBufferOption = 16;
 export type HomeLayout = 'list' | 'compact' | 'grid' | 'poster';
-export type HomeSortField = 'source' | 'name' | 'type' | 'recent' | 'duration';
+export type HomeSortField = 'source' | 'name' | 'type' | 'recent' | 'duration' | 'year';
 export type AudioLanguagePreference = 'default' | 'zh' | 'ja' | 'en';
 /** 'default' is an empty slot. */
 export type SubtitleLanguagePreference = 'default' | 'zh-hans' | 'zh-hant' | 'en' | 'ja' | 'off';
@@ -237,7 +237,8 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.homeLayout === undefined || settings.homeLayout === 'list' ||
       settings.homeLayout === 'compact' || settings.homeLayout === 'grid' || settings.homeLayout === 'poster') &&
     (settings.sortField === undefined || settings.sortField === 'source' || settings.sortField === 'name' ||
-      settings.sortField === 'type' || settings.sortField === 'recent' || settings.sortField === 'duration') &&
+      settings.sortField === 'type' || settings.sortField === 'recent' || settings.sortField === 'duration' ||
+      settings.sortField === 'year') &&
     (settings.sortAscending === undefined || typeof settings.sortAscending === 'boolean') &&
     (settings.localFolders === undefined || settings.localFolders.every((folder: SavedLocalFolder): boolean =>
       folder.uri.length > 0 && folder.title.length > 0 && isSavedLocalFolderStatus(folder.status))) &&
@@ -405,7 +406,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       audioLanguagePriority: decodeLanguagePriority(data['audioLanguagePriority'], data['preferredAudioLanguage'], AUDIO_LANGUAGES),
       subtitleLanguagePriority: decodeLanguagePriority(data['subtitleLanguagePriority'], data['preferredSubtitleLanguage'], SUBTITLE_LANGUAGES),
       homeLayout: layout === 'list' || layout === 'compact' || layout === 'grid' || layout === 'poster' ? layout as HomeLayout : DEFAULT_PREFERENCES.homeLayout,
-      sortField: field === 'source' || field === 'name' || field === 'type' || field === 'recent' || field === 'duration'
+      sortField: field === 'source' || field === 'name' || field === 'type' || field === 'recent' || field === 'duration' || field === 'year'
         ? field as HomeSortField : DEFAULT_PREFERENCES.sortField,
       sortAscending: typeof data['sortAscending'] === 'boolean' ? data['sortAscending'] as boolean : DEFAULT_PREFERENCES.sortAscending,
       autoPlayNext: typeof data['autoPlayNext'] === 'boolean' ? data['autoPlayNext'] as boolean : DEFAULT_PREFERENCES.autoPlayNext,

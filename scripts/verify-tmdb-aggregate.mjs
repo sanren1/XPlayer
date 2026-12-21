@@ -551,9 +551,9 @@ function viewOf(folders = [], videos = [], exists = true) {
   );
 }
 
-// 11. 剧场版归入对应 TV 剧集 + 按 TMDB TV ID 合并同名/异名剧集
+// 11. 剧场版保持独立电影卡 + 按 TMDB TV ID 合并同名/异名剧集
 {
-  // (a) Gekijouban DanMachi 剧场版合并入 DanMachi TV 剧集，无关电影保持独立
+  // (a) Gekijouban DanMachi 剧场版独立成电影卡，与 DanMachi TV 剧集和无关电影各自展示
   const danmachiView = viewOf(
     [folder('DanMachi', '/DanMachi')],
     [
@@ -568,19 +568,18 @@ function viewOf(folders = [], videos = [], exists = true) {
     ])]
   ]);
   const danmachiGroups = aggregatePosterWall('local', 'r1', '/', danmachiView, danmachiChildren);
-  assert.equal(danmachiGroups.length, 2);
+  assert.equal(danmachiGroups.length, 3);
   const danmachiTv = danmachiGroups.find((g) => g.kind === 'tv');
-  const matrixMovie = danmachiGroups.find((g) => g.kind === 'movie');
+  const danmachiMovies = danmachiGroups.filter((g) => g.kind === 'movie');
   assert.ok(danmachiTv !== undefined);
   assert.equal(danmachiTv.title, 'DanMachi');
   assert.equal(danmachiTv.badge, '2 集');
-  assert.equal(danmachiTv.deletableTarget, undefined);
-  assert.equal(danmachiTv.movies?.length, 1);
-  assert.equal(danmachiTv.movies?.[0].kind, 'movie');
-  assert.equal(danmachiTv.movies?.[0].video?.name, 'Gekijouban.DanMachi.Arrow.of.the.Orion.2019.1080p.mkv');
-  assert.equal(matrixMovie?.title, 'The Matrix');
+  assert.equal(danmachiTv.movies, undefined);
+  assert.equal(danmachiMovies.length, 2);
+  assert.ok(danmachiMovies.some((m) => m.video?.name === 'Gekijouban.DanMachi.Arrow.of.the.Orion.2019.1080p.mkv'));
+  assert.ok(danmachiMovies.some((m) => m.title === 'The Matrix'));
 
-  // (b) 中文剧场版合并入对应中文 TV 剧集
+  // (b) 中文剧场版独立成电影卡，不归入中文 TV 剧集
   const cjkMovieGroups = aggregatePosterWall(
     'local',
     'r1',
@@ -591,11 +590,12 @@ function viewOf(folders = [], videos = [], exists = true) {
     ]),
     new Map()
   );
-  assert.equal(cjkMovieGroups.length, 1);
-  assert.equal(cjkMovieGroups[0].kind, 'tv');
-  assert.equal(cjkMovieGroups[0].movies?.length, 1);
-  assert.equal(cjkMovieGroups[0].movies?.[0].video?.name, '鬼灭之刃 剧场版 无限列车篇 2020.mkv');
-  assert.equal(cjkMovieGroups[0].deletableTarget, undefined);
+  assert.equal(cjkMovieGroups.length, 2);
+  const cjkTv = cjkMovieGroups.find((g) => g.kind === 'tv');
+  const cjkMovie = cjkMovieGroups.find((g) => g.kind === 'movie');
+  assert.ok(cjkTv !== undefined);
+  assert.equal(cjkTv.movies, undefined);
+  assert.equal(cjkMovie?.video?.name, '鬼灭之刃 剧场版 无限列车篇 2020.mkv');
 
   // (c) mergeGroupsByTmdbId: Claymore (19 eps, S01E02..E20) + 大剑 (1 ep, S01E01) 合并为 20 集
   const claymoreVideos = [];
@@ -862,7 +862,7 @@ function viewOf(folders = [], videos = [], exists = true) {
     evaRebuildVideos.map((v) => v.name).sort()
   );
 
-  // 同目录并存 TV 剧集与新剧场版时，4 部新剧场版全部挂入 EVA TV 剧集的 movies，不丢失
+  // 同目录并存 TV 剧集与新剧场版时，TV 剧集与 4 部新剧场版各自独立出卡，不互覆盖、不丢失
   const evaTvAndRebuild = aggregatePosterWall(
     'local',
     'r1',
@@ -880,13 +880,16 @@ function viewOf(folders = [], videos = [], exists = true) {
       ['/EVA新世纪福音战士/新剧场版', viewOf([], evaRebuildVideos)]
     ])
   );
-  assert.equal(evaTvAndRebuild.length, 1);
-  assert.equal(evaTvAndRebuild[0].kind, 'tv');
-  assert.equal(evaTvAndRebuild[0].title, 'EVA新世纪福音战士');
-  assert.equal(evaTvAndRebuild[0].badge, '2 集');
-  assert.equal(evaTvAndRebuild[0].movies?.length, 4);
+  assert.equal(evaTvAndRebuild.length, 5);
+  const evaTvGroup = evaTvAndRebuild.find((g) => g.kind === 'tv');
+  const evaMovieGroups = evaTvAndRebuild.filter((g) => g.kind === 'movie');
+  assert.ok(evaTvGroup !== undefined);
+  assert.equal(evaTvGroup.title, 'EVA新世纪福音战士');
+  assert.equal(evaTvGroup.badge, '2 集');
+  assert.equal(evaTvGroup.movies, undefined);
+  assert.equal(evaMovieGroups.length, 4);
   assert.deepEqual(
-    evaTvAndRebuild[0].movies?.map((m) => m.video?.name).sort(),
+    evaMovieGroups.map((m) => m.video?.name).sort(),
     evaRebuildVideos.map((v) => v.name).sort()
   );
 
