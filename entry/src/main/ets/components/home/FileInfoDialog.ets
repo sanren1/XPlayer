@@ -96,7 +96,7 @@ export struct FileInfoDialog {
           .padding(Tokens.space5)
         }
         }
-        .width('80%')
+        .width('92%')
         .constraintSize({ maxWidth: 420, maxHeight: '85%' })
         .transition(dialogTransition(true, this.compactPanel))
       }

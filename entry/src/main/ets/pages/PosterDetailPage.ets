@@ -2207,7 +2207,7 @@ struct PosterDetailPage {
               }
             }
           } else if (this.canCopyToLocal()) {
-            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2) } }) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2), cross: LengthMetrics.vp(Tokens.space2) } }) {
               Button(this.isAllCurrentTabSelected(group) ? '取消全选' : '全选本页')
                 .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .height(Tokens.touchMin)
@@ -2522,7 +2522,7 @@ struct PosterDetailPage {
               .enabled(!this.copyBusy)
               .onClick((): void => { this.enterSelectMode(); })
             } else if (this.selectMode && this.canCopyToLocal()) {
-              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2) } }) {
+              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2), cross: LengthMetrics.vp(Tokens.space2) } }) {
                 Button(this.isAllMsEpisodesSelected() ? '取消全选' : '全选本页')
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .height(Tokens.touchMin)

@@ -33,6 +33,7 @@ constexpr uint64_t MAX_JS_INTEGER = 9007199254740991;
 constexpr uint32_t MAX_READ = 4 * 1024 * 1024;
 constexpr size_t PIPELINE_DEPTH = 6;
 constexpr int TIMEOUT_SECONDS = 10;
+constexpr int DOWNLOAD_TIMEOUT_SECONDS = 30;
 constexpr auto INVALID_CREDENTIALS = "INVALID_CREDENTIALS";
 constexpr auto NOT_FOUND = "NOT_FOUND";
 constexpr auto UNREACHABLE = "UNREACHABLE";
@@ -844,7 +845,7 @@ void DownloadToFd(Request& req, Connection& connection, smb2fh* file)
             ++inFlight;
         }
         if (inFlight > 0 && !slots[head].pending.done) {
-            if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(TIMEOUT_SECONDS)) {
+            if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(DOWNLOAD_TIMEOUT_SECONDS)) {
                 connection.context.reset();
                 throw UNREACHABLE;
             }
@@ -1159,7 +1160,7 @@ void DownloadToFdMulti(Request& req)
                         ++inFlight;
                     }
                     if (inFlight > 0 && !slots[head].pending.done) {
-                        if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(TIMEOUT_SECONDS)) {
+                        if (std::chrono::steady_clock::now() - lastActivity >= std::chrono::seconds(DOWNLOAD_TIMEOUT_SECONDS)) {
                             connection.context.reset();
                             inFlight = 0;
                             throw UNREACHABLE;

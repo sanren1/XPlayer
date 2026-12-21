@@ -33,7 +33,7 @@ assert.doesNotMatch(player.slice(player.indexOf('build() {')), /GridRow|GridCol|
 assert.doesNotMatch(player, /Text\('播放器控制'\)/);
 assert.doesNotMatch(player, /窗口亮度、方向和全屏已接入/);
 assert.match(menus, /Scroll\(\)/);
-assert.match(menus, /constraintSize\(\{ maxHeight: MENU_LIST_MAX_HEIGHT_VP \}\)/);
+assert.match(menus, /constraintSize\(\{ maxHeight: menuBodyMaxHeight\(MENU_LIST_MAX_HEIGHT_VP, this\.viewportHeightVp\) \}\)/);
 assert.match(player, /@State private menuState: PlayerMenuState = CLOSED_MENU/);
 assert.match(player, /void this\.presenter\.setFullscreen\(true\)/);
 assert.doesNotMatch(home, /FloatingHomeNavigation|PREVIEW_ITEMS|preview:\/\/development/);

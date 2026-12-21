@@ -11,6 +11,7 @@ const CANCEL_EVENT: string = 'dev.xplayer.ohos.COPY_CANCEL'; // app-internal: on
 const BT_NOTIFICATION_ID: number = 7002;
 const BT_CANCEL_EVENT: string = 'dev.xplayer.ohos.BT_CANCEL';
 const UPDATE_INTERVAL_MS: number = 500;
+const CONTINUOUS_UPDATE_INTERVAL_MS: number = 1000;
 const RESULT_LIFETIME_MS: number = 5000;
 
 // System progress notification for a server-to-local copy; names are shown to the user only, never logged.
@@ -22,7 +23,9 @@ export class CopyNotifier {
   private readonly title: string;
   private subscriber: commonEventManager.CommonEventSubscriber | undefined = undefined;
   private action: WantAgent | undefined = undefined;
+  private reopenAgent: WantAgent | undefined = undefined;
   private lastUpdate: number = 0;
+  private lastContinuousUpdate: number = 0;
   private resultTimer: number = -1;
   private meter: RateMeter = new RateMeter();
   private taskId: number | undefined = undefined;
@@ -73,16 +76,18 @@ export class CopyNotifier {
       });
       const info: backgroundTaskManager.ContinuousTaskNotification =
         await backgroundTaskManager.startBackgroundRunning(this.context, ['dataTransfer'], reopen);
+      this.reopenAgent = reopen;
       this.taskId = info.continuousTaskId;
       this.continuousNotificationId = info.notificationId;
       this.continuousSlotType = info.slotType;
       this.continuousContentType = info.contentType;
+      this.lastContinuousUpdate = Date.now();
       void this.publishContinuousProgress(this.activeName || this.title, 0, 0, '', '').catch((): void => {});
     } catch (error) { /* copy still runs while the app is in the foreground */ }
     return this.taskId !== undefined;
   }
 
-  /** Throttled to one system update per 500 ms. Always updates the DATA_TRANSFER live-view notification to prevent screen-off suspension. */
+  /** Normal notification throttled to 500 ms; DATA_TRANSFER live-view throttled to 1000 ms to avoid system rate limits. */
   update(progress: NetworkCopyProgress): void {
     const now: number = Date.now();
     if (now - this.lastUpdate < UPDATE_INTERVAL_MS) return;
@@ -93,7 +98,8 @@ export class CopyNotifier {
     if (this.action !== undefined) {
       void this.publish(progress.name, progress.bytes, progress.total, rate, eta).catch((): void => {});
     }
-    if (this.continuousNotificationId !== undefined) {
+    if (this.continuousNotificationId !== undefined && now - this.lastContinuousUpdate >= CONTINUOUS_UPDATE_INTERVAL_MS) {
+      this.lastContinuousUpdate = now;
       void this.publishContinuousProgress(progress.name, progress.bytes, progress.total, rate, eta).catch((): void => {});
     }
   }
@@ -102,6 +108,8 @@ export class CopyNotifier {
   async finish(text: string): Promise<void> {
     const taskId: number | undefined = this.taskId;
     this.taskId = undefined;
+    this.reopenAgent = undefined;
+    this.lastContinuousUpdate = 0;
     this.continuousNotificationId = undefined;
     this.continuousSlotType = undefined;
     this.continuousContentType = undefined;
@@ -149,6 +157,7 @@ export class CopyNotifier {
       notificationSlotType: this.continuousSlotType ?? notificationManager.SlotType.LIVE_VIEW,
       isOngoing: true,
       isAlertOnce: true,
+      wantAgent: this.reopenAgent,
       content: {
         notificationContentType: this.continuousContentType ?? notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
         systemLiveView: {

@@ -26,7 +26,7 @@ assert.equal(rootPackageProfile.devDependencies['@ohos/hvigor-ohos-plugin'], '6.
 assert.equal(hvigorConfig.modelVersion, '26.0.0');
 assert.deepEqual(hvigorConfig.dependencies, {});
 assert.equal(entryBuildProfile.apiType, 'stageMode');
-assert.deepEqual(moduleProfile.module.deviceTypes, ['tablet']);
+assert.deepEqual(moduleProfile.module.deviceTypes, ['tablet', 'phone']);
 assert.equal(packageProfile.dependencies['@mpv-ohos/mpv-arkts'], '1.0.0');
 assert.equal(packageProfile.version, '1.0.0');
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),

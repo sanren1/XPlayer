@@ -64,20 +64,21 @@ struct OverlayIconButton {
   a11yLabel: string = '';
   @Prop active: boolean = false;
   @Prop isEnabled: boolean = true;
+  @Prop buttonSize: number = CONTROL_TARGET_VP;
   @State private hovered: boolean = false;
   action: () => void = () => {};
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
       SymbolGlyph(this.symbol)
-        .fontSize(26)
+        .fontSize(this.buttonSize <= 42 ? 22 : 26)
         .fontWeight(FontWeight.Bold)
         .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE), this.active ? 1 : -1)
         .fontColor([!this.isEnabled ? '#4DFFFFFF' : (this.active ? Tokens.accentOnDark : Color.White)])
     }
-    .width(CONTROL_TARGET_VP)
-    .height(CONTROL_TARGET_VP)
-    .borderRadius(CONTROL_TARGET_VP / 2)
+    .width(this.buttonSize)
+    .height(this.buttonSize)
+    .borderRadius(this.buttonSize / 2)
     .backgroundColor(this.hovered && this.isEnabled ? '#26FFFFFF' : Color.Transparent)
     .focusable(this.isEnabled)
     .enabled(this.isEnabled)
@@ -185,6 +186,8 @@ export struct PlayerOverlay {
   @Prop bottomInsetVp: number = 0;
   @Prop leftInsetVp: number = 0;
   @Prop rightInsetVp: number = 0;
+  @Prop viewportWidthVp: number = 0;
+  @Prop viewportHeightVp: number = 0;
   @Prop osdText: string = '';
   @Prop osdMeterKind: '' | 'brightness' | 'volume' = '';
   @Prop osdMeterPercent: number = 0;
@@ -273,6 +276,24 @@ export struct PlayerOverlay {
     return this.snapshot?.phase === 'playing';
   }
 
+  private effectiveWidthVp(): number {
+    return this.widthVp > 0 ? this.widthVp : this.viewportWidthVp;
+  }
+
+  private effectiveHeightVp(): number {
+    return this.heightVp > 0 ? this.heightVp : this.viewportHeightVp;
+  }
+
+  private isNarrowPhone(): boolean {
+    const w: number = this.effectiveWidthVp();
+    return w > 0 && w < 500;
+  }
+
+  private isTightLandscape(): boolean {
+    const w: number = this.effectiveWidthVp();
+    return !compactBottomBar(w) && (w - this.leftInsetVp - this.rightInsetVp) < 700;
+  }
+
   private isLocked(): boolean {
     return this.snapshot?.locked === true;
   }
@@ -319,20 +340,20 @@ export struct PlayerOverlay {
     Stack({ alignContent: Alignment.Center }) {
       if (this.isPlaying()) {
         SymbolGlyph($r('sys.symbol.pause_fill'))
-          .fontSize(34)
+          .fontSize(this.isNarrowPhone() ? 30 : 34)
           .fontWeight(FontWeight.Bold)
           .fontColor([Color.White])
       } else {
         SymbolGlyph($r('sys.symbol.play_fill'))
-          .fontSize(34)
+          .fontSize(this.isNarrowPhone() ? 30 : 34)
           .fontWeight(FontWeight.Bold)
           .fontColor([Color.White])
           .margin({ left: 3 })
       }
     }
-    .width(56)
-    .height(56)
-    .borderRadius(28)
+    .width(this.isNarrowPhone() ? 48 : 56)
+    .height(this.isNarrowPhone() ? 48 : 56)
+    .borderRadius(this.isNarrowPhone() ? 24 : 28)
     .focusable(true)
     .hoverEffect(HoverEffect.Highlight)
     .backgroundColor(Color.Transparent)
@@ -345,6 +366,8 @@ export struct PlayerOverlay {
   private subtitlePopupBuilder() {
     PlayerSubtitleMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       subPage: this.menuSubPage,
       trackSnapshot: this.trackSnapshot,
       mpvCommandsEnabled: this.mpvCommandsEnabled,
@@ -373,6 +396,8 @@ export struct PlayerOverlay {
   private audioPopupBuilder() {
     PlayerAudioMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       trackSnapshot: this.trackSnapshot,
       audioBadge: this.audioBadge,
       audioDelayMs: this.audioDelayMs,
@@ -389,6 +414,8 @@ export struct PlayerOverlay {
   private enginePopupBuilder() {
     PlayerEngineMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       engineId: this.snapshot?.engineId ?? '',
       switchable: this.phase !== 'error' && this.phase !== 'ended' && this.snapshot?.previewOnly !== true,
       decodeText: this.decodeText,
@@ -402,6 +429,8 @@ export struct PlayerOverlay {
   private speedPopupBuilder() {
     PlayerSpeedMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       currentRate: this.snapshot?.playbackRate ?? 1,
       onSelectRate: (r: number) => this.onSelectRate(r)
     })
@@ -411,6 +440,8 @@ export struct PlayerOverlay {
   private orientationPopupBuilder() {
     PlayerOrientationMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       currentOrientation: this.snapshot?.orientation ?? 'automatic',
       onSelectOrientation: (o: PlayerDisplayOrientation) => {
         this.onSetOrientation(o);
@@ -421,14 +452,23 @@ export struct PlayerOverlay {
 
   @Builder
   private playlistPopupBuilder() {
-    PlayerPlaylistMenu({ inSheet: this.usesBottomSheet(), items: this.playlist, currentIndex: this.playlistIndex,
-      busy: !this.canPrev && !this.canNext, onSelectIndex: (index: number) => this.onSelectPlaylistIndex(index) })
+    PlayerPlaylistMenu({
+      inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
+      items: this.playlist,
+      currentIndex: this.playlistIndex,
+      busy: !this.canPrev && !this.canNext,
+      onSelectIndex: (index: number) => this.onSelectPlaylistIndex(index)
+    })
   }
 
   @Builder
   private enhancePopupBuilder() {
     PlayerEnhanceMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       showBack: this.activeMenuRoot === 'more',
       mpvActive: this.snapshot?.engineId === 'mpv',
       anime4kPreset: this.anime4kPreset,
@@ -458,6 +498,8 @@ export struct PlayerOverlay {
   private moreMenu() {
     PlayerMoreMenu({
       inSheet: this.usesBottomSheet(),
+      viewportWidthVp: this.effectiveWidthVp(),
+      viewportHeightVp: this.effectiveHeightVp(),
       subPage: this.menuSubPage,
       brightnessPercent: this.snapshot?.brightnessPercent,
       volumePercent: boostedSliderValue(this.snapshot?.volumePercent, this.mpvToolsEnabled ? this.mpvAudio.gainPercent : 100),
@@ -899,7 +941,7 @@ export struct PlayerOverlay {
             }) {
               Text('下一集 · ' + this.autoNextLeft + ' 秒后播放')
                 .fontSize(Tokens.fontBody).fontWeight(FontWeight.Medium).fontColor(Color.White)
-                .padding({ left: Tokens.space6, right: Tokens.space6 })
+                .padding({ left: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6, right: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6 })
             }
             ImmersivePressSurface({
               bgColor: '#44FFFFFF',
@@ -908,7 +950,7 @@ export struct PlayerOverlay {
               onTap: (): void => this.onCancelAutoNext()
             }) {
               Text('取消').fontSize(Tokens.fontBody).fontColor(Color.White)
-                .padding({ left: Tokens.space6, right: Tokens.space6 })
+                .padding({ left: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6, right: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6 })
             }
           } else {
             ImmersivePressSurface({
@@ -918,7 +960,7 @@ export struct PlayerOverlay {
               onTap: (): void => this.onReplay()
             }) {
               Text('重播').fontSize(Tokens.fontBody).fontWeight(FontWeight.Medium).fontColor(Color.White)
-                .padding({ left: Tokens.space6, right: Tokens.space6 })
+                .padding({ left: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6, right: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6 })
             }
             if (this.canNext) {
               ImmersivePressSurface({
@@ -928,7 +970,7 @@ export struct PlayerOverlay {
                 onTap: (): void => this.onNext()
               }) {
                 Text('下一集').fontSize(Tokens.fontBody).fontColor(Color.White)
-                  .padding({ left: Tokens.space6, right: Tokens.space6 })
+                  .padding({ left: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6, right: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6 })
               }
             }
             ImmersivePressSurface({
@@ -938,7 +980,7 @@ export struct PlayerOverlay {
               onTap: (): void => this.onBack()
             }) {
               Text('返回').fontSize(Tokens.fontBody).fontColor(Color.White)
-                .padding({ left: Tokens.space6, right: Tokens.space6 })
+                .padding({ left: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6, right: this.isNarrowPhone() ? Tokens.space4 : Tokens.space6 })
             }
           }
         }
@@ -980,7 +1022,7 @@ export struct PlayerOverlay {
       if (!this.isLocked()) {
         // Top gradient bar
         Column() {
-          Row({ space: Tokens.space2 }) {
+          Row({ space: this.isNarrowPhone() ? Tokens.space1 : Tokens.space2 }) {
             this.iconAction($r('sys.symbol.chevron_left'), '返回', false, true, () => this.onBack())
 
             Column({ space: 3 }) {
@@ -991,8 +1033,8 @@ export struct PlayerOverlay {
                   .fontColor(Color.White)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: this.snapshot?.mediaFileName ? '72%' : '100%' })
-                if (this.snapshot?.mediaFileName) {
+                  .constraintSize({ maxWidth: (this.snapshot?.mediaFileName && !this.isNarrowPhone()) ? '72%' : '100%' })
+                if (this.snapshot?.mediaFileName && !this.isNarrowPhone()) {
                   Text(this.snapshot.mediaFileName)
                     .fontSize(Tokens.fontCaption)
                     .fontColor('#CCFFFFFF')
@@ -1025,7 +1067,7 @@ export struct PlayerOverlay {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Row({ space: Tokens.space2 }) {
+            Row({ space: this.isNarrowPhone() ? 0 : Tokens.space2 }) {
               Column() {
                 this.iconAction($r('sys.symbol.text_dot_rectangle_fill'), '字幕', this.activeMenuRoot === 'subtitle', true,
                   () => this.onToggleMenu('subtitle'))
@@ -1119,8 +1161,8 @@ export struct PlayerOverlay {
           }
           .width('100%')
           .padding({
-            left: Math.max(Tokens.space4, this.leftInsetVp + Tokens.space2),
-            right: Math.max(Tokens.space4, this.rightInsetVp + Tokens.space2),
+            left: Math.max(this.isNarrowPhone() ? Tokens.space2 : Tokens.space4, this.leftInsetVp + Tokens.space2),
+            right: Math.max(this.isNarrowPhone() ? Tokens.space2 : Tokens.space4, this.rightInsetVp + Tokens.space2),
             top: Math.max(Tokens.space3, this.topInsetVp),
             bottom: Tokens.space2
           })
@@ -1153,13 +1195,13 @@ export struct PlayerOverlay {
             .hitTestBehavior(HitTestMode.None)
 
           Column({ space: Tokens.space2 }) {
-            Row({ space: Tokens.space3 }) {
+            Row({ space: this.isNarrowPhone() ? Tokens.space2 : Tokens.space3 }) {
               Text(formatPlaybackTime(this.currentPositionMs()))
                 .fontSize(Tokens.fontCaption)
                 .fontColor(Color.White)
                 .fontFeature("'tnum' 1")
                 .maxLines(1)
-                .width(56)
+                .constraintSize({ minWidth: this.isNarrowPhone() ? 42 : 56 })
               Stack({ alignContent: Alignment.Center }) {
                 if (this.durationMs() > 0 && this.bufferedMs > this.currentPositionMs()) {
                   Stack({ alignContent: Alignment.Start }) {
@@ -1240,24 +1282,27 @@ export struct PlayerOverlay {
                 .fontColor(Color.White)
                 .fontFeature("'tnum' 1")
                 .maxLines(1)
-                .width(56)
+                .constraintSize({ minWidth: this.isNarrowPhone() ? 42 : 56 })
                 .textAlign(TextAlign.End)
             }
             .width('100%')
 
             Row() {
               // Left tools: Speed (always visible) + Orientation (wide) + Playlist
-              Row({ space: compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space3 }) {
+              Row({ space: this.isNarrowPhone() ? 2 : (this.isTightLandscape() ? Tokens.space1 : (compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space3)) }) {
                 Stack({ alignContent: Alignment.Center }) {
                   Text(this.rateText())
-                    .fontSize(15)
+                    .fontSize(this.isNarrowPhone() ? 13 : 15)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(this.activeMenuRoot === 'speed' ? Tokens.accentOnDark : Color.White)
                 }
-                .constraintSize({ minWidth: CONTROL_TARGET_VP, minHeight: CONTROL_TARGET_VP })
+                .constraintSize({
+                  minWidth: this.isNarrowPhone() ? 40 : CONTROL_TARGET_VP,
+                  minHeight: this.isNarrowPhone() ? 40 : CONTROL_TARGET_VP
+                })
                 .padding({
-                  left: compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space2,
-                  right: compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space2
+                  left: this.isNarrowPhone() ? 2 : (compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space2),
+                  right: this.isNarrowPhone() ? 2 : (compactBottomBar(this.widthVp) ? Tokens.space1 : Tokens.space2)
                 })
                 .borderRadius(CONTROL_TARGET_VP / 2)
                 .focusable(true)
@@ -1308,6 +1353,7 @@ export struct PlayerOverlay {
                       a11yLabel: '选集',
                       active: this.activeMenuRoot === 'playlist',
                       isEnabled: this.playlist.length > 1,
+                      buttonSize: this.isNarrowPhone() ? 40 : CONTROL_TARGET_VP,
                       action: () => this.onToggleMenu('playlist')
                     })
                   }
@@ -1326,13 +1372,14 @@ export struct PlayerOverlay {
               .alignItems(VerticalAlign.Center)
 
               // Center transport: Prev / Play-Pause / Next (hide dead Prev/Next on single videos)
-              Row({ space: Tokens.space4 }) {
+              Row({ space: this.isNarrowPhone() ? Tokens.space1 : Tokens.space4 }) {
                 if (this.playlist.length > 1) {
                   OverlayIconButton({
                     symbol: $r('sys.symbol.backward_end_fill'),
                     a11yLabel: '上一集',
                     active: false,
                     isEnabled: this.canPrev,
+                    buttonSize: this.isNarrowPhone() ? 42 : CONTROL_TARGET_VP,
                     action: () => this.onPrev()
                   })
                 }
@@ -1343,6 +1390,7 @@ export struct PlayerOverlay {
                     a11yLabel: '下一集',
                     active: false,
                     isEnabled: this.canNext,
+                    buttonSize: this.isNarrowPhone() ? 42 : CONTROL_TARGET_VP,
                     action: () => this.onNext()
                   })
                 }
@@ -1350,7 +1398,7 @@ export struct PlayerOverlay {
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
 
-              Row({ space: Tokens.space3 }) {
+              Row({ space: this.isTightLandscape() ? Tokens.space1 : Tokens.space3 }) {
                 if (showsEnhanceButton(this.widthVp, this.pipSupported)) {
                   Column() {
                     OverlayIconButton({
@@ -1382,7 +1430,14 @@ export struct PlayerOverlay {
                   this.iconAction($r('sys.symbol.aspect_ratio'), '画面比例',
                     this.aspectMode !== 'fit', true, () => this.onCycleAspectMode())
                 }
-                this.iconAction($r('sys.symbol.lock_open_fill'), '锁定', false, true, () => this.onToggleLock())
+                OverlayIconButton({
+                  symbol: $r('sys.symbol.lock_open_fill'),
+                  a11yLabel: '锁定',
+                  active: false,
+                  isEnabled: true,
+                  buttonSize: this.isNarrowPhone() ? 42 : CONTROL_TARGET_VP,
+                  action: () => this.onToggleLock()
+                })
               }
               .layoutWeight(1)
               .justifyContent(FlexAlign.End)
@@ -1393,8 +1448,8 @@ export struct PlayerOverlay {
           }
           .width('100%')
           .padding({
-            left: Math.max(Tokens.space4, this.leftInsetVp + Tokens.space2),
-            right: Math.max(Tokens.space4, this.rightInsetVp + Tokens.space2),
+            left: Math.max(this.isNarrowPhone() ? Tokens.space2 : Tokens.space4, this.leftInsetVp + Tokens.space2),
+            right: Math.max(this.isNarrowPhone() ? Tokens.space2 : Tokens.space4, this.rightInsetVp + Tokens.space2),
             top: Tokens.space1,
             bottom: Math.max(Tokens.space3, this.bottomInsetVp)
           })

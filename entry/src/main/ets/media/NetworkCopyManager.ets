@@ -7,6 +7,7 @@ import { CopyNotifier } from './CopyNotifier';
 import { formatEta, RateMeter } from './CopyRate';
 import { CopyTransferView, EMPTY_COPY_TRANSFER } from './TransferCenterModel';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
+import { setTransferKeepScreenOn } from '../player/WindowSystemControls';
 import { networkDeletePlan, ReadOnlyNetworkEntry, ReadOnlyNetworkError, ReadOnlyNetworkSession, ReadOnlyNetworkSource } from './ReadOnlyNetworkSource';
 
 export interface NetworkCopyProgress {
@@ -96,6 +97,7 @@ export class NetworkCopyManager {
     });
     NetworkCopyManager.active = task;
     NetworkCopyManager.publish({ active: true, name, index: 0, count: 0, bytes: 0, total: 0, rateText: '', etaText: '', cancelling: false });
+    setTransferKeepScreenOn(true);
     task.ready = notifier.start(name).then((): Promise<boolean> => notifier.keepAlive());
     let result: string = '复制未完成';
     try {
@@ -106,6 +108,7 @@ export class NetworkCopyManager {
       if ((error as Error).message === 'NETWORK_COPY_CANCELLED') result = '已取消';
       throw error as Error;
     } finally {
+      setTransferKeepScreenOn(false);
       await task.ready;
       await notifier.finish(result);
       NetworkCopyManager.active = undefined;

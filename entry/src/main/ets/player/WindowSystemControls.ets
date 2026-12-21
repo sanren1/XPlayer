@@ -90,6 +90,11 @@ export function installWindowSystemControls(controls: WindowSystemControls): voi
   installedControls = controls;
 }
 
+/** Keeps the screen on while a server-to-local transfer is running; no-op if no window adapter is installed. */
+export function setTransferKeepScreenOn(enabled: boolean): void {
+  if (installedControls !== undefined) installedControls.setTransferKeepScreenOn(enabled);
+}
+
 /** The installed adapter, or an explicit unavailable stub when there is none. */
 export function systemControlsForPage(): SystemControls {
   return installedControls !== undefined ? installedControls : new UnavailableSystemControls();
@@ -217,7 +222,7 @@ export class WindowSystemControls implements SystemControls {
       try {
         await new Promise<void>((resolve, reject): void => {
           this.targetWindow.setPreferredOrientation(mapped, (error?: BusinessError): void => {
-            if (error === undefined) resolve();
+            if (error === undefined || error === null || error.code === 0) resolve();
             else reject(error);
           });
         });
@@ -330,13 +335,26 @@ export class WindowSystemControls implements SystemControls {
     });
   }
 
-  private keepingScreenOn: boolean = false;
+  private playerKeepScreenOn: boolean = false;
+  private transferKeepScreenOn: boolean = false;
+  private appliedKeepScreenOn: boolean = false;
 
   setKeepScreenOn(enabled: boolean): void {
-    if (this.keepingScreenOn === enabled) return;
-    this.keepingScreenOn = enabled;
-    this.targetWindow.setWindowKeepScreenOn(enabled).catch((): void => {
-      if (this.keepingScreenOn === enabled) this.keepingScreenOn = !enabled;
+    this.playerKeepScreenOn = enabled;
+    this.syncKeepScreenOn();
+  }
+
+  setTransferKeepScreenOn(enabled: boolean): void {
+    this.transferKeepScreenOn = enabled;
+    this.syncKeepScreenOn();
+  }
+
+  private syncKeepScreenOn(): void {
+    const desired: boolean = this.playerKeepScreenOn || this.transferKeepScreenOn;
+    if (this.appliedKeepScreenOn === desired) return;
+    this.appliedKeepScreenOn = desired;
+    this.targetWindow.setWindowKeepScreenOn(desired).catch((): void => {
+      if (this.appliedKeepScreenOn === desired) this.appliedKeepScreenOn = !desired;
       recordDiagnostic({ level: 'warn', category: 'window', eventCode: 'WINDOW_ERROR', state: 'error',
         reasonCode: 'player-state' });
     });
@@ -350,7 +368,7 @@ export class WindowSystemControls implements SystemControls {
         await this.applyHomeWindowStateInternal();
         await new Promise<void>((resolve, reject): void => {
           this.targetWindow.setPreferredOrientation(window.Orientation.AUTO_ROTATION_RESTRICTED, (error?: BusinessError): void => {
-            if (error === undefined) resolve();
+            if (error === undefined || error === null || error.code === 0) resolve();
             else reject(error);
           });
         });

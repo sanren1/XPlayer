@@ -3,7 +3,7 @@ import router from '@ohos.router';
 import { Motion } from '../theme/Motion';
 import { common } from '@kit.AbilityKit';
 import { audio, AVVolumePanel } from '@kit.AudioKit';
-import { settings } from '@kit.BasicServicesKit';
+import { deviceInfo, settings } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { Player } from '@mpv-ohos/mpv-arkts';
@@ -167,6 +167,8 @@ struct PlayerPage {
   @State private chapters: Array<PlayerChapter> = [];
   private chapterGeneration: number = -1;
   private visualGeneration: number = -1;
+  private autoOrientedForMedia: boolean = false;
+  private userChangedOrientation: boolean = false;
   private enhancementsGeneration: number = -1;
   @State private decodeText: string = '';
   @State private decodeMode: DecodeMode = 'auto';
@@ -316,8 +318,8 @@ struct PlayerPage {
   private lastMetaKey: string = '';
   private lastPipKey: string = '';
   private wasPlayingBeforeSeek: boolean = false;
-  private canvasWidthVp: number = 0;
-  private canvasHeightVp: number = 0;
+  @State private canvasWidthVp: number = 0;
+  @State private canvasHeightVp: number = 0;
 
   aboutToAppear(): void {
     beginDiagnosticSession();
@@ -457,6 +459,7 @@ struct PlayerPage {
       this.syncScreenAwake(state);
       if (state.generation !== this.visualGeneration) {
         this.visualGeneration = state.generation;
+        this.autoOrientedForMedia = false;
         this.zoomScale = 1;
         this.panX = 0;
         this.panY = 0;
@@ -487,6 +490,11 @@ struct PlayerPage {
         this.audioBadge = formatAudioBadge(state);
         this.decodeText = decodeLabel(state.outputInfo.hardwareDecodeEnabled);
         this.recomputeVideoScale(state);
+        const vw: number | 'unknown' = state.mediaPlaybackInfo.videoWidthPx;
+        const vh: number | 'unknown' = state.mediaPlaybackInfo.videoHeightPx;
+        if (vw !== 'unknown' && vh !== 'unknown') {
+          this.maybeAutoLandscape(vw, vh);
+        }
       }
       this.syncTrackSession(state);
       if (this.btStream && state.positionMs > 0 && this.routeMedia !== undefined) {
@@ -2122,7 +2130,19 @@ struct PlayerPage {
     }
   }
 
+  private maybeAutoLandscape(width: number, height: number): void {
+    if (deviceInfo.deviceType !== 'phone') return;
+    if (this.userChangedOrientation || this.autoOrientedForMedia) return;
+    if (this.presentation.orientation !== 'automatic') return;
+    if (width <= 0 || height <= 0) return;
+    this.autoOrientedForMedia = true;
+    if (width > height) {
+      void this.presenter.setOrientation('landscape');
+    }
+  }
+
   private cycleOrientation(): void {
+    this.userChangedOrientation = true;
     const current: number = ORIENTATION_OPTIONS.indexOf(this.presentation.orientation);
     const next: PlayerDisplayOrientation = ORIENTATION_OPTIONS[(current + 1) % ORIENTATION_OPTIONS.length];
     void this.presenter.setOrientation(next);
@@ -2424,6 +2444,8 @@ struct PlayerPage {
         bottomInsetVp: this.playerBottomInsetVp,
         leftInsetVp: this.playerLeftInsetVp,
         rightInsetVp: this.playerRightInsetVp,
+        viewportWidthVp: this.canvasWidthVp,
+        viewportHeightVp: this.canvasHeightVp,
         osdText: this.osdText,
         osdMeterKind: this.osdMeterKind,
         osdMeterPercent: this.osdMeterPercent,
@@ -2569,6 +2591,7 @@ struct PlayerPage {
         onSetBrightness: (pct: number) => { void this.presenter.setBrightness(pct); },
         onSetVolume: (pct: number) => { this.setVolumeFromUi(pct); },
         onSetOrientation: (o: PlayerDisplayOrientation) => {
+          this.userChangedOrientation = true;
           void this.presenter.setOrientation(o);
           const label: string = o === 'landscape' ? '横屏' : (o === 'portrait' ? '竖屏' : '自动');
           this.showTransientOsd(`画面方向：${label}`);
