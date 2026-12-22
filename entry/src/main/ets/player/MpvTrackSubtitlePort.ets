@@ -1,8 +1,14 @@
 import { display } from '@kit.ArkUI';
 import { fileIo } from '@kit.CoreFileKit';
 import { AudioTrack, Player, SubtitleTrack, VideoTrack } from '@mpv-ohos/mpv-arkts';
-import { AppPreferences, DecodeMode, InterpolationMode, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT } from '../data/PreferencesModel';
-import { audioDelaySeconds, clampAudioDelayMs, formatBitrate, formatMpvFps, formatScreenRefreshRate, MpvRenderStats, PlayerChapter } from './PlayerUiModel';
+import {
+  AppPreferences, AudioChannelMode, AudioEffectPreset, DebandMode, DecodeMode, DeinterlaceMode,
+  InterpolationMode, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode
+} from '../data/PreferencesModel';
+import {
+  audioDelaySeconds, clampAudioDelayMs, DEFAULT_MPV_VIDEO_COLOR, formatBitrate, formatMpvFps,
+  formatScreenRefreshRate, MpvRenderStats, MpvVideoColor, PlayerChapter, VideoMirrorMode, VideoRotateDeg
+} from './PlayerUiModel';
 import { DEFAULT_MPV_PLAYBACK_AUDIO, MpvPlaybackAudio, mpvVolumeGain } from './PlayerUiModel';
 import {
   TrackDescriptor,
@@ -33,6 +39,29 @@ export interface MpvTrackSnapshot {
 
 export type MpvTrackSnapshotListener = (snapshot: MpvTrackSnapshot | undefined) => void;
 
+export function buildAudioFilterChain(nightMode: boolean, effectPreset: AudioEffectPreset): string {
+  const parts: Array<string> = [];
+  if (nightMode) parts.push('dynaudnorm');
+  if (effectPreset === 'vocal') {
+    parts.push('lavfi=[equalizer=f=300:t=q:w=1:g=-2,equalizer=f=1200:t=q:w=1.2:g=4,equalizer=f=3200:t=q:w=1.2:g=3]');
+  } else if (effectPreset === 'cinema') {
+    parts.push('lavfi=[equalizer=f=80:t=q:w=1:g=3,equalizer=f=1200:t=q:w=1.2:g=2,equalizer=f=8000:t=q:w=1:g=2]');
+  } else if (effectPreset === 'bass') {
+    parts.push('lavfi=[equalizer=f=70:t=q:w=1:g=5,equalizer=f=150:t=q:w=1:g=3]');
+  }
+  return parts.join(',');
+}
+
+export function buildVideoFilterChain(mirror: VideoMirrorMode): string {
+  if (mirror === 'horizontal') return 'hflip';
+  if (mirror === 'vertical') return 'vflip';
+  return '';
+}
+
+function clampVideoColorValue(value: number): number {
+  return Math.max(-50, Math.min(50, Math.round(value)));
+}
+
 /**
  * Adapter for the verified mpv-arkts track API. The page sees opaque IDs and
  * never receives the Player object or calls the engine directly.
@@ -53,6 +82,12 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private subtitleStylePrefs: AppPreferences | undefined = undefined;
   private pendingShaderPaths: Array<string> = [];
   private pendingInterpolation: InterpolationMode = 'off';
+  private pendingDeband: DebandMode = 'off';
+  private pendingToneMapping: ToneMappingMode = 'auto';
+  private pendingDeinterlace: DeinterlaceMode = 'auto';
+  private videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
+  private videoRotate: VideoRotateDeg = 0;
+  private videoMirror: VideoMirrorMode = 'none';
   private playbackAudio: MpvPlaybackAudio = DEFAULT_MPV_PLAYBACK_AUDIO;
   private displayListening: boolean = false;
   private readonly onDisplayChange: Callback<number> = (_id: number): void => this.applyDisplayFpsOverride();
@@ -82,14 +117,27 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   }
 
   resetPlaybackAudio(prefs: AppPreferences): MpvPlaybackAudio {
-    this.playbackAudio = { boostPercent: prefs.volumeBoostPercent ?? 100, gainPercent: 100, nightMode: prefs.nightMode ?? false };
+    this.playbackAudio = {
+      boostPercent: prefs.volumeBoostPercent ?? 100,
+      gainPercent: 100,
+      nightMode: prefs.nightMode ?? false,
+      effectPreset: prefs.audioEffectPreset ?? 'off',
+      channelMode: prefs.audioChannelMode ?? 'auto',
+      pitchCorrection: prefs.audioPitchCorrection ?? true
+    };
     this.applyPlaybackAudio();
     return this.playbackAudio;
   }
 
   setVolumeBoost(boostPercent: number): MpvPlaybackAudio {
-    this.playbackAudio = { boostPercent, gainPercent: mpvVolumeGain(this.playbackAudio.gainPercent, boostPercent),
-      nightMode: this.playbackAudio.nightMode };
+    this.playbackAudio = {
+      boostPercent,
+      gainPercent: mpvVolumeGain(this.playbackAudio.gainPercent, boostPercent),
+      nightMode: this.playbackAudio.nightMode,
+      effectPreset: this.playbackAudio.effectPreset,
+      channelMode: this.playbackAudio.channelMode,
+      pitchCorrection: this.playbackAudio.pitchCorrection
+    };
     this.applyVolumeGain(true);
     return this.playbackAudio;
   }
@@ -97,14 +145,67 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   setVolumeGain(sliderPercent: number): MpvPlaybackAudio {
     const gainPercent: number = mpvVolumeGain(sliderPercent, this.playbackAudio.boostPercent);
     if (gainPercent === this.playbackAudio.gainPercent) return this.playbackAudio;
-    this.playbackAudio = { boostPercent: this.playbackAudio.boostPercent, gainPercent, nightMode: this.playbackAudio.nightMode };
+    this.playbackAudio = {
+      boostPercent: this.playbackAudio.boostPercent,
+      gainPercent,
+      nightMode: this.playbackAudio.nightMode,
+      effectPreset: this.playbackAudio.effectPreset,
+      channelMode: this.playbackAudio.channelMode,
+      pitchCorrection: this.playbackAudio.pitchCorrection
+    };
     this.applyVolumeGain(false);
     return this.playbackAudio;
   }
 
   setNightMode(nightMode: boolean): MpvPlaybackAudio {
-    this.playbackAudio = { boostPercent: this.playbackAudio.boostPercent, gainPercent: this.playbackAudio.gainPercent, nightMode };
-    this.applyNightMode();
+    this.playbackAudio = {
+      boostPercent: this.playbackAudio.boostPercent,
+      gainPercent: this.playbackAudio.gainPercent,
+      nightMode,
+      effectPreset: this.playbackAudio.effectPreset,
+      channelMode: this.playbackAudio.channelMode,
+      pitchCorrection: this.playbackAudio.pitchCorrection
+    };
+    this.applyAudioFilters();
+    return this.playbackAudio;
+  }
+
+  setAudioEffectPreset(preset: AudioEffectPreset): MpvPlaybackAudio {
+    this.playbackAudio = {
+      boostPercent: this.playbackAudio.boostPercent,
+      gainPercent: this.playbackAudio.gainPercent,
+      nightMode: this.playbackAudio.nightMode,
+      effectPreset: preset,
+      channelMode: this.playbackAudio.channelMode,
+      pitchCorrection: this.playbackAudio.pitchCorrection
+    };
+    this.applyAudioFilters();
+    return this.playbackAudio;
+  }
+
+  setAudioChannelMode(mode: AudioChannelMode): MpvPlaybackAudio {
+    this.playbackAudio = {
+      boostPercent: this.playbackAudio.boostPercent,
+      gainPercent: this.playbackAudio.gainPercent,
+      nightMode: this.playbackAudio.nightMode,
+      effectPreset: this.playbackAudio.effectPreset,
+      channelMode: mode,
+      pitchCorrection: this.playbackAudio.pitchCorrection
+    };
+    this.applyAudioChannels();
+    return this.playbackAudio;
+  }
+
+  setAudioPitchCorrection(enabled: boolean): MpvPlaybackAudio {
+    this.playbackAudio = {
+      boostPercent: this.playbackAudio.boostPercent,
+      gainPercent: this.playbackAudio.gainPercent,
+      nightMode: this.playbackAudio.nightMode,
+      effectPreset: this.playbackAudio.effectPreset,
+      channelMode: this.playbackAudio.channelMode,
+      pitchCorrection: enabled
+    };
+    this.applyAudioPitchCorrection();
     return this.playbackAudio;
   }
 
@@ -119,9 +220,29 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     }
   }
 
-  private applyNightMode(): void {
+  private applyAudioFilters(): void {
     try {
-      this.player?.native.setProperty('af', this.playbackAudio.nightMode ? 'dynaudnorm' : '');
+      this.player?.native.setProperty('af', buildAudioFilterChain(this.playbackAudio.nightMode, this.playbackAudio.effectPreset));
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  private applyAudioChannels(): void {
+    const player: Player | undefined = this.player;
+    if (player === undefined) return;
+    const stereo: boolean = this.playbackAudio.channelMode === 'stereo';
+    try {
+      player.native.setProperty('audio-channels', stereo ? 'stereo' : 'auto-safe');
+      player.native.setProperty('audio-normalize-downmix', stereo ? 'yes' : 'no');
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  private applyAudioPitchCorrection(): void {
+    try {
+      this.player?.native.setProperty('audio-pitch-correction', this.playbackAudio.pitchCorrection ? 'yes' : 'no');
     } catch (_) {
       // MPV can reject writes during attachment; file-ready reapplies these settings.
     }
@@ -129,13 +250,137 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
 
   private applyPlaybackAudio(): void {
     this.applyVolumeGain(true);
-    this.applyNightMode();
+    this.applyAudioFilters();
+    this.applyAudioChannels();
+    this.applyAudioPitchCorrection();
+  }
+
+  setDeband(mode: DebandMode): void {
+    this.pendingDeband = mode;
+    this.applyDeband();
+  }
+
+  private applyDeband(): void {
+    const player: Player | undefined = this.player;
+    if (player === undefined) return;
+    try {
+      if (this.pendingDeband === 'off') {
+        player.native.setProperty('deband', 'no');
+        return;
+      }
+      const high: boolean = this.pendingDeband === 'high';
+      player.native.setProperty('deband', 'yes');
+      player.native.setProperty('deband-iterations', high ? 2 : 1);
+      player.native.setProperty('deband-threshold', high ? 48 : 32);
+      player.native.setProperty('deband-range', 16);
+      player.native.setProperty('deband-grain', high ? 24 : 16);
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  setToneMapping(mode: ToneMappingMode): void {
+    this.pendingToneMapping = mode;
+    this.applyToneMapping();
+  }
+
+  private applyToneMapping(): void {
+    try {
+      this.player?.native.setProperty('tone-mapping', this.pendingToneMapping);
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  setDeinterlace(mode: DeinterlaceMode): void {
+    this.pendingDeinterlace = mode;
+    this.applyDeinterlace();
+  }
+
+  private applyDeinterlace(): void {
+    try {
+      this.player?.native.setProperty('deinterlace', this.pendingDeinterlace);
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  setVideoColor(color: MpvVideoColor): void {
+    this.videoColor = {
+      brightness: clampVideoColorValue(color.brightness),
+      contrast: clampVideoColorValue(color.contrast),
+      saturation: clampVideoColorValue(color.saturation),
+      gamma: clampVideoColorValue(color.gamma)
+    };
+    this.applyVideoColor();
+  }
+
+  resetVideoColor(): MpvVideoColor {
+    this.videoColor = DEFAULT_MPV_VIDEO_COLOR;
+    this.applyVideoColor();
+    return this.videoColor;
+  }
+
+  private applyVideoColor(): void {
+    const player: Player | undefined = this.player;
+    if (player === undefined) return;
+    try {
+      player.native.setProperty('brightness', this.videoColor.brightness);
+      player.native.setProperty('contrast', this.videoColor.contrast);
+      player.native.setProperty('saturation', this.videoColor.saturation);
+      player.native.setProperty('gamma', this.videoColor.gamma);
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  setVideoRotate(deg: VideoRotateDeg): void {
+    this.videoRotate = deg;
+    this.applyVideoRotate();
+  }
+
+  private applyVideoRotate(): void {
+    try {
+      this.player?.native.setProperty('video-rotate', this.videoRotate);
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  setVideoMirror(mode: VideoMirrorMode): void {
+    this.videoMirror = mode;
+    this.applyVideoFilters();
+  }
+
+  private applyVideoFilters(): void {
+    try {
+      this.player?.native.setProperty('vf', buildVideoFilterChain(this.videoMirror));
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
+  resetSessionVideoTransforms(): void {
+    this.videoRotate = 0;
+    this.videoMirror = 'none';
+    this.videoColor = DEFAULT_MPV_VIDEO_COLOR;
+    this.applyVideoTransforms();
+  }
+
+  private applyVideoTransforms(): void {
+    this.applyVideoColor();
+    this.applyVideoRotate();
+    this.applyVideoFilters();
   }
 
   reapplyEnhancements(): void {
     this.applyPlaybackAudio();
     if (this.pendingShaderPaths.length > 0) this.setGlslShaders(this.pendingShaderPaths);
     if (this.pendingInterpolation !== 'off') this.setInterpolation(this.pendingInterpolation);
+    this.applyDeband();
+    this.applyToneMapping();
+    this.applyDeinterlace();
+    this.applyVideoTransforms();
   }
 
   private screenRefreshRates(): ScreenRefreshRates {
@@ -410,7 +655,8 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       return;
     }
     const attached: Player = player;
-    for (const option of ['tone-mapping', 'hdr-compute-peak', 'audio-spdif']) {
+    this.applyToneMapping();
+    for (const option of ['hdr-compute-peak', 'audio-spdif']) {
       try {
         attached.native.setProperty(option, option === 'audio-spdif' ? '' : 'auto');
       } catch (_) {
@@ -431,6 +677,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     if (this.pendingInterpolation !== 'off') {
       this.setInterpolation(this.pendingInterpolation);
     }
+    this.applyDeband();
+    this.applyDeinterlace();
+    this.applyVideoTransforms();
     this.applyPlaybackAudio();
     attached.stream.tracks.listen((): void => {
       if (this.player === attached) {
@@ -589,9 +838,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     } catch (_) { return false; }
   }
 
-  captureScreenshot(tempPath: string): boolean {
+  captureScreenshot(tempPath: string, includeSubtitles: boolean = false): boolean {
     if (this.player === undefined) return false;
-    try { this.player.native.command(['screenshot-to-file', tempPath, 'video']); return true; }
+    try { this.player.native.command(['screenshot-to-file', tempPath, includeSubtitles ? 'subtitles' : 'video']); return true; }
     catch (_) { return false; }
   }
 

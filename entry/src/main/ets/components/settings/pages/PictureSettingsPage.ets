@@ -11,7 +11,12 @@ import {
 import { VOLUME_BOOST_OPTIONS } from '../../../data/PreferencesModel';
 
 const ANIME4K_LABELS: string[] = ['关闭', '标准', '高画质'];
+const DEBAND_LABELS: string[] = ['关闭', '轻度', '强力'];
+const TONE_MAPPING_LABELS: string[] = ['自动', 'Spline', 'BT.2446a', 'BT.2390', 'Reinhard'];
+const DEINTERLACE_LABELS: string[] = ['自动', '开启', '关闭'];
 const BOOST_LABELS: string[] = VOLUME_BOOST_OPTIONS.map((p: number): string => p === 100 ? '100%（关闭）' : `${p}%`);
+const AUDIO_EFFECT_LABELS: string[] = ['原声', '人声', '影院', '低音'];
+const AUDIO_CHANNEL_LABELS: string[] = ['自动', '立体声'];
 const AUDIO_LANG_LABELS: string[] = ['不自动选', '中文', '日语', '英语'];
 const AUDIO_FALLBACK_LABELS: string[] = ['不设置', '中文', '日语', '英语'];
 
@@ -20,10 +25,16 @@ export struct PictureSettingsPage {
   @Prop isAvPlayer: boolean = false;
   @Link anime4kIndex: number;
   @Link interpolationOn: boolean;
+  @Link debandIndex: number;
+  @Link toneMappingIndex: number;
+  @Link deinterlaceIndex: number;
   @Link enhanceSessionOnly: boolean;
   @Link showStatsOverlay: boolean;
   @Link boostIndex: number;
   @Link nightMode: boolean;
+  @Link audioEffectIndex: number;
+  @Link audioChannelIndex: number;
+  @Link audioPitchCorrection: boolean;
   @Link audioLang0: number;
   @Link audioLang1: number;
   @Link audioLang2: number;
@@ -60,6 +71,9 @@ export struct PictureSettingsPage {
         settingsGroupHeader('画质增强（MPV）')
         ListItemGroup() {
           ListItem() { SelectRow({ title: 'Anime4K 超分', options: ANIME4K_LABELS, selectedIndex: this.anime4kIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          ListItem() { SelectRow({ title: '去色带', options: DEBAND_LABELS, selectedIndex: this.debandIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          ListItem() { SelectRow({ title: 'HDR 色调映射', options: TONE_MAPPING_LABELS, selectedIndex: this.toneMappingIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          ListItem() { SelectRow({ title: '去交错', options: DEINTERLACE_LABELS, selectedIndex: this.deinterlaceIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
           ListItem() { SwitchRow({ title: '补帧', on: this.interpolationOn, isEnabled: !this.isAvPlayer }) }
           ListItem() { SwitchRow({ title: '显示渲染性能浮层', on: this.showStatsOverlay, isEnabled: !this.isAvPlayer }) }
           ListItem() { SwitchRow({ title: '播放页调节仅对当前生效', detail: '关闭时播放页切换同步更新全局默认', on: this.enhanceSessionOnly, isEnabled: !this.isAvPlayer }) }
@@ -70,6 +84,9 @@ export struct PictureSettingsPage {
         ListItemGroup() {
           ListItem() { ListRow({ title: '首选音轨', trailing: this.audioPrioritySummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onSection('audio') }) }
           ListItem() { SwitchRow({ title: '音频夜间模式', detail: '平衡人声与大动态音量', on: this.nightMode, isEnabled: !this.isAvPlayer }) }
+          ListItem() { SelectRow({ title: '音效模式', options: AUDIO_EFFECT_LABELS, selectedIndex: this.audioEffectIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          ListItem() { SelectRow({ title: '声道输出', options: AUDIO_CHANNEL_LABELS, selectedIndex: this.audioChannelIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          ListItem() { SwitchRow({ title: '倍速保持音调', on: this.audioPitchCorrection, isEnabled: !this.isAvPlayer }) }
           ListItem() { SelectRow({ title: '音量增强', options: BOOST_LABELS, selectedIndex: this.boostIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)

@@ -11,15 +11,48 @@ import {
 import { GlassSurface } from '../GlassSurface';
 import {
   ANIME4K_PRESETS,
+  AUDIO_CHANNEL_MODES,
+  AUDIO_EFFECT_PRESETS,
+  DEBAND_MODES,
+  DEINTERLACE_MODES,
   SUBTITLE_FONT_SIZE_DEFAULT,
   SUBTITLE_FONT_SIZE_MAX,
   SUBTITLE_FONT_SIZE_MIN,
   SUBTITLE_FONT_SIZE_STEP,
   VOLUME_BOOST_OPTIONS
 } from '../../data/PreferencesModel';
-import type { Anime4kPreset, DecodeMode, InterpolationMode } from '../../data/PreferencesModel';
+import type {
+  Anime4kPreset,
+  AudioChannelMode,
+  AudioEffectPreset,
+  DebandMode,
+  DecodeMode,
+  DeinterlaceMode,
+  InterpolationMode,
+  ToneMappingMode
+} from '../../data/PreferencesModel';
 import { anime4kLabel } from '../../player/Anime4kShaderManager';
-import { AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS, DEFAULT_CONTROL_SLIDER_PERCENT, EXTENDED_PLAYBACK_SPEEDS, PlayerChapter, SLEEP_END_OF_EPISODE, aspectLabel, formatAudioCodecBadge, formatSpeed, playlistEpisodeLabel, PLAYBACK_SPEEDS, PlayerMenuSubPage, VideoAspectMode } from '../../player/PlayerUiModel';
+import {
+  AUDIO_DELAY_MAX_MS,
+  AUDIO_DELAY_MIN_MS,
+  AUDIO_DELAY_STEP_MS,
+  DEFAULT_CONTROL_SLIDER_PERCENT,
+  DEFAULT_MPV_VIDEO_COLOR,
+  EXTENDED_PLAYBACK_SPEEDS,
+  isDefaultMpvVideoColor,
+  MpvVideoColor,
+  PlayerChapter,
+  SLEEP_END_OF_EPISODE,
+  VideoMirrorMode,
+  VideoRotateDeg,
+  aspectLabel,
+  formatAudioCodecBadge,
+  formatSpeed,
+  playlistEpisodeLabel,
+  PLAYBACK_SPEEDS,
+  PlayerMenuSubPage,
+  VideoAspectMode
+} from '../../player/PlayerUiModel';
 import { formatPlaybackTime } from '../../player/PlayerControlsModel';
 import type { IntroOutro } from '../../data/IntroOutroModel';
 import { PlayerDisplayOrientation } from '../../player/PlayerControlsPresenter';
@@ -52,6 +85,46 @@ function menuBodyMaxHeight(baseMax: number, viewportHeightVp: number): number {
 }
 const ORIENTATION_OPTIONS: Array<PlayerDisplayOrientation> = ['automatic', 'landscape', 'portrait'];
 const ASPECT_OPTIONS: Array<VideoAspectMode> = ['fit', 'fill', 'wide'];
+const MIRROR_OPTIONS: Array<VideoMirrorMode> = ['none', 'horizontal', 'vertical'];
+const TONE_MAPPING_ROW1: Array<ToneMappingMode> = ['auto', 'spline', 'bt.2446a'];
+const TONE_MAPPING_ROW2: Array<ToneMappingMode> = ['bt.2390', 'reinhard'];
+
+function debandLabel(mode: DebandMode): string {
+  if (mode === 'high') return '强力';
+  if (mode === 'low') return '轻度';
+  return '关闭';
+}
+
+function toneMappingLabel(mode: ToneMappingMode): string {
+  if (mode === 'spline') return 'Spline';
+  if (mode === 'bt.2446a') return 'BT.2446a';
+  if (mode === 'bt.2390') return 'BT.2390';
+  if (mode === 'reinhard') return 'Reinhard';
+  return '自动';
+}
+
+function deinterlaceLabel(mode: DeinterlaceMode): string {
+  if (mode === 'yes') return '开启';
+  if (mode === 'no') return '关闭';
+  return '自动';
+}
+
+function mirrorLabel(mode: VideoMirrorMode): string {
+  if (mode === 'horizontal') return '水平';
+  if (mode === 'vertical') return '垂直';
+  return '无';
+}
+
+function audioEffectLabel(preset: AudioEffectPreset): string {
+  if (preset === 'vocal') return '人声';
+  if (preset === 'cinema') return '影院';
+  if (preset === 'bass') return '低音';
+  return '原声';
+}
+
+function audioChannelLabel(mode: AudioChannelMode): string {
+  return mode === 'stereo' ? '立体声' : '自动';
+}
 
 const MENU_TEXT: ResourceColor = Color.White;
 const MENU_TEXT_SEC: ResourceColor = '#B8FFFFFF';
@@ -974,6 +1047,35 @@ struct EnhanceOption {
 }
 
 @Component
+struct ColorSliderRow {
+  label: string = '';
+  @Prop value: number = 0;
+  onValue: (next: number) => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space1 }) {
+      Row() {
+        Text(this.label).fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+        Text(this.value > 0 ? `+${this.value}` : `${this.value}`)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(this.value === 0 ? MENU_TEXT_SEC : Tokens.accentOnDark)
+          .fontFeature("'tnum' 1")
+      }.width('100%')
+      Slider({ value: this.value, min: -50, max: 50, step: 1 })
+        .width('100%')
+        .trackColor('#3DFFFFFF')
+        .selectedColor(Tokens.accentOnDark)
+        .accessibilityText(this.label)
+        .onChange((next: number, mode: SliderChangeMode): void => {
+          if (mode === SliderChangeMode.Moving || mode === SliderChangeMode.Click || mode === SliderChangeMode.End) {
+            this.onValue(Math.round(next));
+          }
+        })
+    }.width('100%')
+  }
+}
+
+@Component
 export struct PlayerEnhanceMenu {
   @Prop inSheet: boolean = false;
   @Prop viewportWidthVp: number = 0;
@@ -981,9 +1083,11 @@ export struct PlayerEnhanceMenu {
   @Prop showBack: boolean = false;
   @Prop mpvActive: boolean = false;
   @Prop anime4kPreset: Anime4kPreset = 'off';
+  @Prop debandMode: DebandMode = 'off';
   @Prop interpolationMode: InterpolationMode = 'off';
   @Prop showStatsOverlay: boolean = false;
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
+  onSelectDeband: (mode: DebandMode) => void = () => {};
   onSelectInterpolation: (mode: InterpolationMode) => void = () => {};
   onToggleStatsOverlay: (enabled: boolean) => void = () => {};
   onStepBack: () => void = () => {};
@@ -1011,6 +1115,19 @@ export struct PlayerEnhanceMenu {
                       onSelect: () => this.onSelectAnime4k(preset)
                     })
                   }, (preset: Anime4kPreset) => preset)
+                }.width('100%')
+              }.width('100%')
+
+              Column({ space: Tokens.space1 }) {
+                Text('去色带').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  ForEach(DEBAND_MODES.slice(), (mode: DebandMode) => {
+                    EnhanceOption({
+                      label: debandLabel(mode),
+                      selected: this.debandMode === mode,
+                      onSelect: () => this.onSelectDeband(mode)
+                    })
+                  }, (mode: DebandMode) => mode)
                 }.width('100%')
               }.width('100%')
 
@@ -1056,8 +1173,25 @@ export struct PlayerMoreMenu {
   @Prop boostEnabled: boolean = false;
   @Prop boostPercent: number = 100;
   @Prop nightMode: boolean = false;
+  @Prop audioEffectPreset: AudioEffectPreset = 'off';
+  @Prop audioChannelMode: AudioChannelMode = 'auto';
+  @Prop toneMappingMode: ToneMappingMode = 'auto';
+  @Prop deinterlaceMode: DeinterlaceMode = 'auto';
+  @Prop videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
+  @Prop videoRotate: VideoRotateDeg = 0;
+  @Prop videoMirror: VideoMirrorMode = 'none';
+  @Prop screenshotIncludeSubtitles: boolean = false;
   onSelectBoost: (percent: number) => void = () => {};
   onToggleNight: (on: boolean) => void = () => {};
+  onSelectAudioEffectPreset: (preset: AudioEffectPreset) => void = () => {};
+  onSelectAudioChannelMode: (mode: AudioChannelMode) => void = () => {};
+  onSelectToneMapping: (mode: ToneMappingMode) => void = () => {};
+  onSelectDeinterlace: (mode: DeinterlaceMode) => void = () => {};
+  onUpdateVideoColor: (color: MpvVideoColor) => void = () => {};
+  onResetVideoColor: () => void = () => {};
+  onRotateVideo: () => void = () => {};
+  onSelectVideoMirror: (mode: VideoMirrorMode) => void = () => {};
+  onToggleScreenshotIncludeSubtitles: (enabled: boolean) => void = () => {};
   @Prop orientation: PlayerDisplayOrientation = 'automatic';
   @Prop aspectMode: VideoAspectMode = 'fit';
   @Prop colorTag: string = '';
@@ -1258,7 +1392,119 @@ export struct PlayerMoreMenu {
                 }
                 .width('100%').constraintSize({ minHeight: Tokens.touchMin })
                 .padding({ left: Tokens.space4, right: Tokens.space4 })
+                if (this.mpvToolsEnabled) {
+                  menuDivider()
+                  Column({ space: Tokens.space1 }) {
+                    Text('音效模式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                    Row({ space: Tokens.space2 }) {
+                      ForEach(AUDIO_EFFECT_PRESETS.slice(), (preset: AudioEffectPreset) => {
+                        Button(audioEffectLabel(preset))
+                          .layoutWeight(1)
+                          .height(Tokens.touchMin)
+                          .fontSize(Tokens.fontCaption)
+                          .padding({ left: 4, right: 4 })
+                          .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+                          .backgroundColor(this.audioEffectPreset === preset ? Tokens.accentFill : MENU_PILL_BG)
+                          .fontColor(Color.White)
+                          .accessibilitySelected(this.audioEffectPreset === preset)
+                          .stateEffect(false)
+                          .attributeModifier(new TouchFeedback(this.getUIContext()))
+                          .onClick(() => this.onSelectAudioEffectPreset(preset))
+                      }, (preset: AudioEffectPreset) => preset)
+                    }.width('100%')
+                  }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space1 })
+                  Column({ space: Tokens.space1 }) {
+                    Text('声道输出').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                    Row({ space: Tokens.space2 }) {
+                      ForEach(AUDIO_CHANNEL_MODES.slice(), (mode: AudioChannelMode) => {
+                        Button(audioChannelLabel(mode))
+                          .layoutWeight(1)
+                          .height(Tokens.touchMin)
+                          .fontSize(Tokens.fontCaption)
+                          .backgroundColor(this.audioChannelMode === mode ? Tokens.accentFill : MENU_PILL_BG)
+                          .fontColor(Color.White)
+                          .accessibilitySelected(this.audioChannelMode === mode)
+                          .stateEffect(false)
+                          .attributeModifier(new TouchFeedback(this.getUIContext()))
+                          .onClick(() => this.onSelectAudioChannelMode(mode))
+                      }, (mode: AudioChannelMode) => mode)
+                    }.width('100%')
+                  }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space2 })
+                }
               }.width('100%')
+            }
+            .width('100%')
+            .constraintSize(this.inSheet ? {} : { maxHeight: menuBodyMaxHeight(MENU_LIST_MAX_HEIGHT_VP, this.viewportHeightVp) })
+            .scrollBar(BarState.Auto)
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(subPageTransition())
+        } else if (this.subPage === 'more-color') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('色彩调节', true, () => this.onStepBack(), this.getUIContext())
+            menuDivider()
+            Scroll() {
+              Column({ space: Tokens.space3 }) {
+                ColorSliderRow({
+                  label: '亮度',
+                  value: this.videoColor.brightness,
+                  onValue: (next: number): void => {
+                    this.onUpdateVideoColor({
+                      brightness: next,
+                      contrast: this.videoColor.contrast,
+                      saturation: this.videoColor.saturation,
+                      gamma: this.videoColor.gamma
+                    });
+                  }
+                })
+                ColorSliderRow({
+                  label: '对比度',
+                  value: this.videoColor.contrast,
+                  onValue: (next: number): void => {
+                    this.onUpdateVideoColor({
+                      brightness: this.videoColor.brightness,
+                      contrast: next,
+                      saturation: this.videoColor.saturation,
+                      gamma: this.videoColor.gamma
+                    });
+                  }
+                })
+                ColorSliderRow({
+                  label: '饱和度',
+                  value: this.videoColor.saturation,
+                  onValue: (next: number): void => {
+                    this.onUpdateVideoColor({
+                      brightness: this.videoColor.brightness,
+                      contrast: this.videoColor.contrast,
+                      saturation: next,
+                      gamma: this.videoColor.gamma
+                    });
+                  }
+                })
+                ColorSliderRow({
+                  label: '伽马',
+                  value: this.videoColor.gamma,
+                  onValue: (next: number): void => {
+                    this.onUpdateVideoColor({
+                      brightness: this.videoColor.brightness,
+                      contrast: this.videoColor.contrast,
+                      saturation: this.videoColor.saturation,
+                      gamma: next
+                    });
+                  }
+                })
+                Button('重置')
+                  .width('100%')
+                  .height(Tokens.touchMin)
+                  .enabled(!isDefaultMpvVideoColor(this.videoColor))
+                  .backgroundColor(MENU_PILL_BG)
+                  .fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .onClick(() => this.onResetVideoColor())
+              }
+              .width('100%')
+              .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
             }
             .width('100%')
             .constraintSize(this.inSheet ? {} : { maxHeight: menuBodyMaxHeight(MENU_LIST_MAX_HEIGHT_VP, this.viewportHeightVp) })
@@ -1330,6 +1576,96 @@ export struct PlayerMoreMenu {
                   .stateEffect(false)
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onResetZoom())
+              }
+              if (this.mpvToolsEnabled) {
+                Column({ space: Tokens.space2 }) {
+                  Text('色调映射').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(TONE_MAPPING_ROW1, (mode: ToneMappingMode) => {
+                      Button(toneMappingLabel(mode))
+                        .layoutWeight(1)
+                        .height(Tokens.touchMin)
+                        .fontSize(Tokens.fontCaption)
+                        .padding({ left: 4, right: 4 })
+                        .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+                        .backgroundColor(this.toneMappingMode === mode ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .accessibilitySelected(this.toneMappingMode === mode)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
+                        .onClick(() => this.onSelectToneMapping(mode))
+                    }, (mode: ToneMappingMode) => mode)
+                  }.width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(TONE_MAPPING_ROW2, (mode: ToneMappingMode) => {
+                      Button(toneMappingLabel(mode))
+                        .layoutWeight(1)
+                        .height(Tokens.touchMin)
+                        .fontSize(Tokens.fontCaption)
+                        .padding({ left: 4, right: 4 })
+                        .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+                        .backgroundColor(this.toneMappingMode === mode ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .accessibilitySelected(this.toneMappingMode === mode)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
+                        .onClick(() => this.onSelectToneMapping(mode))
+                    }, (mode: ToneMappingMode) => mode)
+                  }.width('100%')
+                }.width('100%')
+
+                Column({ space: Tokens.space1 }) {
+                  Text('去交错').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(DEINTERLACE_MODES.slice(), (mode: DeinterlaceMode) => {
+                      Button(deinterlaceLabel(mode))
+                        .layoutWeight(1)
+                        .height(Tokens.touchMin)
+                        .fontSize(Tokens.fontCaption)
+                        .backgroundColor(this.deinterlaceMode === mode ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .accessibilitySelected(this.deinterlaceMode === mode)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
+                        .onClick(() => this.onSelectDeinterlace(mode))
+                    }, (mode: DeinterlaceMode) => mode)
+                  }.width('100%')
+                }.width('100%')
+
+                Row({ space: Tokens.space2 }) {
+                  Text('旋转').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                  Button(`${this.videoRotate}°`)
+                    .height(Tokens.touchMin)
+                    .constraintSize({ minWidth: 88 })
+                    .fontSize(Tokens.fontCaption)
+                    .backgroundColor(this.videoRotate !== 0 ? Tokens.accentFill : MENU_PILL_BG)
+                    .fontColor(Color.White)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onRotateVideo())
+                }.width('100%')
+
+                Column({ space: Tokens.space1 }) {
+                  Text('镜像').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(MIRROR_OPTIONS, (mode: VideoMirrorMode) => {
+                      Button(mirrorLabel(mode))
+                        .layoutWeight(1)
+                        .height(Tokens.touchMin)
+                        .fontSize(Tokens.fontCaption)
+                        .backgroundColor(this.videoMirror === mode ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .accessibilitySelected(this.videoMirror === mode)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
+                        .onClick(() => this.onSelectVideoMirror(mode))
+                    }, (mode: VideoMirrorMode) => mode)
+                  }.width('100%')
+                }.width('100%')
+
+                menuDivider()
+                subPageEntry('色彩调节', isDefaultMpvVideoColor(this.videoColor) ? '' : '已调',
+                  () => this.onOpenSubPage('more-color'), this.getUIContext())
               }
             }
             .width('100%')
@@ -1436,6 +1772,14 @@ export struct PlayerMoreMenu {
                     .onClick(() => this.onFrameStep(true))
                 }.width('100%')
               }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+              Row() {
+                Text('截图含字幕').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.screenshotIncludeSubtitles })
+                  .selectedColor(Tokens.accentOnDark)
+                  .accessibilityText('截图含字幕')
+                  .onChange((on: boolean): void => this.onToggleScreenshotIncludeSubtitles(on))
+              }.width('100%').constraintSize({ minHeight: Tokens.touchMin })
+                .padding({ left: Tokens.space4, right: Tokens.space4 })
               toolRow($r('sys.symbol.camera_fill'), '截图', () => this.onCaptureScreenshot(), this.getUIContext())
             }
             }.width('100%')

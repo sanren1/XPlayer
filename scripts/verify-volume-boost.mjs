@@ -38,6 +38,7 @@ assert.match(page, /mpvToolsEnabled: this\.presentation\.engineId === 'mpv'/);
 assert.match(page, /resetPlaybackAudio\(this\.prefs\);\s*await this\.openWithIntro\(media, this\.routeEngineId, target\)/,
   'starting another playlist item restores the global audio defaults');
 const port = readFileSync(new URL('../entry/src/main/ets/player/MpvTrackSubtitlePort.ets', import.meta.url), 'utf8');
-assert.match(port, /'af', this\.playbackAudio\.nightMode \? 'dynaudnorm' : ''/);
+assert.match(port, /export function buildAudioFilterChain\(nightMode: boolean, effectPreset: AudioEffectPreset\): string[\s\S]*?if \(nightMode\) parts\.push\('dynaudnorm'\);/);
+assert.match(port, /'af', buildAudioFilterChain\(this\.playbackAudio\.nightMode, this\.playbackAudio\.effectPreset\)/);
 assert.equal((port.match(/'af'/g) ?? []).length, 1); // nothing else owns the af chain
 console.log('volume boost ok');

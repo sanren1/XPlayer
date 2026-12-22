@@ -37,8 +37,12 @@ import { fetchLatestRelease, openExternalUrl } from '../../media/AppUpdateServic
 import { clearDiagnosticEvents, currentDiagnosticCorrelationId } from '../../diagnostics/DiagnosticLog';
 import {
   ANIME4K_PRESETS,
+  AUDIO_CHANNEL_MODES,
+  AUDIO_EFFECT_PRESETS,
   AUDIO_LANGUAGES,
+  DEBAND_MODES,
   DEFAULT_PREFERENCES,
+  DEINTERLACE_MODES,
   POSTER_DETAIL_BACKDROPS,
   POSTER_LANGUAGES,
   DECODE_MODES,
@@ -47,11 +51,26 @@ import {
   NETWORK_BUFFER_OPTIONS,
   SUBTITLE_FONT_SIZE_DEFAULT,
   SUBTITLE_LANGUAGES,
+  TONE_MAPPING_MODES,
   VOLUME_BOOST_OPTIONS,
   withPreferences
 } from '../../data/PreferencesModel';
 import { PLAYBACK_SPEEDS } from '../../player/PlayerUiModel';
-import type { Anime4kPreset, AppPreferences, AudioLanguagePreference, DecodeMode, DefaultEngine, NetworkBufferOption, PreferencesPatch, SubtitleLanguagePreference } from '../../data/PreferencesModel';
+import type {
+  Anime4kPreset,
+  AppPreferences,
+  AudioChannelMode,
+  AudioEffectPreset,
+  AudioLanguagePreference,
+  DebandMode,
+  DecodeMode,
+  DefaultEngine,
+  DeinterlaceMode,
+  NetworkBufferOption,
+  PreferencesPatch,
+  SubtitleLanguagePreference,
+  ToneMappingMode
+} from '../../data/PreferencesModel';
 
 const ENGINES: DefaultEngine[] = ['avplayer', 'mpv'];
 const SEEK_STEPS: number[] = [5, 10, 15, 30];
@@ -118,10 +137,17 @@ export struct SettingsContent {
   @State @Watch('emit') decodeModeIndex: number = 0;
   @State @Watch('emit') anime4kIndex: number = 0;
   @State @Watch('emit') interpolationOn: boolean = false;
+  @State @Watch('emit') debandIndex: number = 0;
+  @State @Watch('emit') toneMappingIndex: number = 0;
+  @State @Watch('emit') deinterlaceIndex: number = 0;
   @State @Watch('emit') enhanceSessionOnly: boolean = true;
   @State @Watch('emit') showStatsOverlay: boolean = false;
   @State @Watch('emit') boostIndex: number = 0;
   @State @Watch('emit') nightMode: boolean = false;
+  @State @Watch('emit') audioEffectIndex: number = 0;
+  @State @Watch('emit') audioChannelIndex: number = 0;
+  @State @Watch('emit') audioPitchCorrection: boolean = true;
+  @State @Watch('emit') screenshotIncludeSubtitles: boolean = false;
   @State @Watch('emit') remember: boolean = true;
   @State @Watch('emit') autoPlayNext: boolean = false;
   @State @Watch('emit') backgroundPlayback: boolean = false;
@@ -450,11 +476,23 @@ export struct SettingsContent {
     const a4kIdx: number = ANIME4K_PRESETS.indexOf(this.settings.anime4kPreset ?? 'off');
     this.anime4kIndex = a4kIdx >= 0 ? a4kIdx : 0;
     this.interpolationOn = (this.settings.interpolationMode ?? 'off') === 'on';
+    const dbIdx: number = DEBAND_MODES.indexOf(this.settings.debandMode ?? 'off');
+    this.debandIndex = dbIdx >= 0 ? dbIdx : 0;
+    const tmIdx: number = TONE_MAPPING_MODES.indexOf(this.settings.toneMappingMode ?? 'auto');
+    this.toneMappingIndex = tmIdx >= 0 ? tmIdx : 0;
+    const diIdx: number = DEINTERLACE_MODES.indexOf(this.settings.deinterlaceMode ?? 'auto');
+    this.deinterlaceIndex = diIdx >= 0 ? diIdx : 0;
     this.enhanceSessionOnly = this.settings.enhanceSessionOnly ?? true;
     this.showStatsOverlay = this.settings.showStatsOverlay ?? false;
     const bIdx: number = VOLUME_BOOST_OPTIONS.indexOf(this.settings.volumeBoostPercent ?? 100);
     this.boostIndex = bIdx >= 0 ? bIdx : 0;
     this.nightMode = this.settings.nightMode ?? false;
+    const aeIdx: number = AUDIO_EFFECT_PRESETS.indexOf(this.settings.audioEffectPreset ?? 'off');
+    this.audioEffectIndex = aeIdx >= 0 ? aeIdx : 0;
+    const acIdx: number = AUDIO_CHANNEL_MODES.indexOf(this.settings.audioChannelMode ?? 'auto');
+    this.audioChannelIndex = acIdx >= 0 ? acIdx : 0;
+    this.audioPitchCorrection = this.settings.audioPitchCorrection ?? true;
+    this.screenshotIncludeSubtitles = this.settings.screenshotIncludeSubtitles ?? false;
     this.remember = this.settings.rememberPlaybackPosition;
     this.autoPlayNext = this.settings.autoPlayNext ?? false;
     this.backgroundPlayback = this.settings.backgroundPlayback ?? false;
@@ -526,6 +564,11 @@ export struct SettingsContent {
     const engine: DefaultEngine = ENGINES[this.engineIndex] ?? 'avplayer';
     const decodeMode: DecodeMode = DECODE_MODES[this.decodeModeIndex] ?? 'auto';
     const anime4kPreset: Anime4kPreset = ANIME4K_PRESETS[this.anime4kIndex] ?? 'off';
+    const debandMode: DebandMode = DEBAND_MODES[this.debandIndex] ?? 'off';
+    const toneMappingMode: ToneMappingMode = TONE_MAPPING_MODES[this.toneMappingIndex] ?? 'auto';
+    const deinterlaceMode: DeinterlaceMode = DEINTERLACE_MODES[this.deinterlaceIndex] ?? 'auto';
+    const audioEffectPreset: AudioEffectPreset = AUDIO_EFFECT_PRESETS[this.audioEffectIndex] ?? 'off';
+    const audioChannelMode: AudioChannelMode = AUDIO_CHANNEL_MODES[this.audioChannelIndex] ?? 'auto';
     const defaultSpeed: number = PLAYBACK_SPEEDS[this.speedIndex] ?? 1.0;
     const longPressSpeed: number = LONG_PRESS_SPEEDS[this.longPressIndex] ?? 2;
     const networkBufferMb: NetworkBufferOption = NETWORK_BUFFER_OPTIONS[this.networkBufferIndex] ?? NETWORK_BUFFER_DEFAULT_MB;
@@ -539,10 +582,17 @@ export struct SettingsContent {
       decodeMode === (this.settings.decodeMode ?? 'auto') &&
       anime4kPreset === (this.settings.anime4kPreset ?? 'off') &&
       this.interpolationOn === ((this.settings.interpolationMode ?? 'off') === 'on') &&
+      debandMode === (this.settings.debandMode ?? 'off') &&
+      toneMappingMode === (this.settings.toneMappingMode ?? 'auto') &&
+      deinterlaceMode === (this.settings.deinterlaceMode ?? 'auto') &&
       this.enhanceSessionOnly === (this.settings.enhanceSessionOnly ?? true) &&
       this.showStatsOverlay === (this.settings.showStatsOverlay ?? false) &&
       volumeBoostPercent === (this.settings.volumeBoostPercent ?? 100) &&
       this.nightMode === (this.settings.nightMode ?? false) &&
+      audioEffectPreset === (this.settings.audioEffectPreset ?? 'off') &&
+      audioChannelMode === (this.settings.audioChannelMode ?? 'auto') &&
+      this.audioPitchCorrection === (this.settings.audioPitchCorrection ?? true) &&
+      this.screenshotIncludeSubtitles === (this.settings.screenshotIncludeSubtitles ?? false) &&
       this.remember === this.settings.rememberPlaybackPosition &&
       this.autoPlayNext === (this.settings.autoPlayNext ?? false) &&
       this.backgroundPlayback === (this.settings.backgroundPlayback ?? false) &&
@@ -570,10 +620,17 @@ export struct SettingsContent {
       decodeMode,
       anime4kPreset,
       interpolationMode: this.interpolationOn ? 'on' : 'off',
+      debandMode,
+      toneMappingMode,
+      deinterlaceMode,
       enhanceSessionOnly: this.enhanceSessionOnly,
       showStatsOverlay: this.showStatsOverlay,
       volumeBoostPercent,
       nightMode: this.nightMode,
+      audioEffectPreset,
+      audioChannelMode,
+      audioPitchCorrection: this.audioPitchCorrection,
+      screenshotIncludeSubtitles: this.screenshotIncludeSubtitles,
       rememberPlaybackPosition: this.remember,
       autoPlayNext: this.autoPlayNext,
       backgroundPlayback: this.backgroundPlayback,
@@ -715,10 +772,16 @@ export struct SettingsContent {
         isAvPlayer: this.engineIndex === 0,
         anime4kIndex: this.anime4kIndex,
         interpolationOn: this.interpolationOn,
+        debandIndex: this.debandIndex,
+        toneMappingIndex: this.toneMappingIndex,
+        deinterlaceIndex: this.deinterlaceIndex,
         enhanceSessionOnly: this.enhanceSessionOnly,
         showStatsOverlay: this.showStatsOverlay,
         boostIndex: this.boostIndex,
         nightMode: this.nightMode,
+        audioEffectIndex: this.audioEffectIndex,
+        audioChannelIndex: this.audioChannelIndex,
+        audioPitchCorrection: this.audioPitchCorrection,
         audioLang0: this.audioLang0,
         audioLang1: this.audioLang1,
         audioLang2: this.audioLang2,

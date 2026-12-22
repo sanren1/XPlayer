@@ -1,4 +1,6 @@
 
+import type { AudioChannelMode, AudioEffectPreset } from '../data/PreferencesModel.ts';
+
 export const DEFAULT_CONTROL_SLIDER_PERCENT: number = 50;
 
 export function supportsBackgroundPlayback(engineId: string | undefined): boolean {
@@ -38,13 +40,44 @@ export function audioDelaySeconds(delayMs: number): number {
   return clampAudioDelayMs(delayMs) / 1000;
 }
 
+export type VideoMirrorMode = 'none' | 'horizontal' | 'vertical';
+export type VideoRotateDeg = 0 | 90 | 180 | 270;
+
+export interface MpvVideoColor {
+  readonly brightness: number;
+  readonly contrast: number;
+  readonly saturation: number;
+  readonly gamma: number;
+}
+
+export const DEFAULT_MPV_VIDEO_COLOR: MpvVideoColor = {
+  brightness: 0,
+  contrast: 0,
+  saturation: 0,
+  gamma: 0
+};
+
+export function isDefaultMpvVideoColor(c: MpvVideoColor): boolean {
+  return c.brightness === 0 && c.contrast === 0 && c.saturation === 0 && c.gamma === 0;
+}
+
 export interface MpvPlaybackAudio {
   readonly boostPercent: number;
   readonly gainPercent: number;
   readonly nightMode: boolean;
+  readonly effectPreset: AudioEffectPreset;
+  readonly channelMode: AudioChannelMode;
+  readonly pitchCorrection: boolean;
 }
 
-export const DEFAULT_MPV_PLAYBACK_AUDIO: MpvPlaybackAudio = { boostPercent: 100, gainPercent: 100, nightMode: false };
+export const DEFAULT_MPV_PLAYBACK_AUDIO: MpvPlaybackAudio = {
+  boostPercent: 100,
+  gainPercent: 100,
+  nightMode: false,
+  effectPreset: 'off',
+  channelMode: 'auto',
+  pitchCorrection: true
+};
 
 /** The app volume handles 0..100; MPV applies software gain above 100. */
 export function mpvVolumeGain(sliderPercent: number, maxPercent: number): number {
@@ -248,7 +281,7 @@ export function decodeLabel(hw: boolean | 'unknown'): string {
   if (hw === 'unknown') return '未知';
   return hw ? '硬解' : '软解';
 }
-export type PlayerMenuSubPage = 'none' | 'subtitle-external' | 'subtitle-style' | 'subtitle-secondary' | 'more-info' | 'more-enhance' | 'more-chapters' | 'more-intro-outro' | 'more-sound' | 'more-picture' | 'more-tools' | 'more-quality';
+export type PlayerMenuSubPage = 'none' | 'subtitle-external' | 'subtitle-style' | 'subtitle-secondary' | 'more-info' | 'more-enhance' | 'more-chapters' | 'more-intro-outro' | 'more-sound' | 'more-picture' | 'more-color' | 'more-tools' | 'more-quality';
 
 export interface PlayerChapter {
   readonly index: number;
@@ -336,6 +369,9 @@ export function openMenuSubPage(current: PlayerMenuState, subPage: PlayerMenuSub
 }
 
 export function stepBackMenu(current: PlayerMenuState): MenuBackResult {
+  if (current.subPage === 'more-color') {
+    return { next: { root: current.root, subPage: 'more-picture' }, consumed: true };
+  }
   if (current.subPage !== 'none') {
     return { next: { root: current.root, subPage: 'none' }, consumed: true };
   }

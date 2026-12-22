@@ -11,11 +11,21 @@ import {
 } from '../GlassSurface';
 import { MediaItem } from '../../media/MediaItem';
 import type { MediaServerQuality } from '../../media/MediaServerCore';
-import type { Anime4kPreset, DecodeMode, InterpolationMode, MaterialLevelOption } from '../../data/PreferencesModel';
+import type {
+  Anime4kPreset,
+  AudioChannelMode,
+  AudioEffectPreset,
+  DebandMode,
+  DecodeMode,
+  DeinterlaceMode,
+  InterpolationMode,
+  MaterialLevelOption,
+  ToneMappingMode
+} from '../../data/PreferencesModel';
 import { anime4kLabel } from '../../player/Anime4kShaderManager';
 import { AUTO_NEXT_SECONDS, formatPlaybackTime } from '../../player/PlayerControlsModel';
 import { PlayerControlsSnapshot, PlayerDisplayOrientation } from '../../player/PlayerControlsPresenter';
-import { abLoopRange, activeChapterIndex, MpvRenderStats, PlaybackTapFeedback, PlayerChapter, PlayerMenuRoot, PlayerMenuSubPage, VideoAspectMode, compactBottomBar, formatSpeed, showsEnhanceButton, showsLoading } from '../../player/PlayerUiModel';
+import { abLoopRange, activeChapterIndex, DEFAULT_MPV_VIDEO_COLOR, MpvRenderStats, MpvVideoColor, PlaybackTapFeedback, PlayerChapter, PlayerMenuRoot, PlayerMenuSubPage, VideoAspectMode, VideoMirrorMode, VideoRotateDeg, compactBottomBar, formatSpeed, showsEnhanceButton, showsLoading } from '../../player/PlayerUiModel';
 import { boostedSliderValue, DEFAULT_MPV_PLAYBACK_AUDIO, MpvPlaybackAudio } from '../../player/PlayerUiModel';
 import { TrackSubtitleSnapshot } from '../../player/TrackSubtitleModel';
 import type { IntroOutro } from '../../data/IntroOutroModel';
@@ -169,6 +179,8 @@ export struct PlayerOverlay {
   @Prop mpvAudio: MpvPlaybackAudio = DEFAULT_MPV_PLAYBACK_AUDIO;
   onSelectBoost: (percent: number) => void = () => {};
   onToggleNight: (on: boolean) => void = () => {};
+  onSelectAudioEffectPreset: (preset: AudioEffectPreset) => void = () => {};
+  onSelectAudioChannelMode: (mode: AudioChannelMode) => void = () => {};
   @Prop abLoopA: number = -1;
   @Prop abLoopB: number = -1;
   @Prop repeatOne: boolean = false;
@@ -206,6 +218,13 @@ export struct PlayerOverlay {
   @Prop decodeMode: DecodeMode = 'auto';
   @Prop mediaServerQuality: MediaServerQuality | undefined = undefined;
   @Prop anime4kPreset: Anime4kPreset = 'off';
+  @Prop debandMode: DebandMode = 'off';
+  @Prop toneMappingMode: ToneMappingMode = 'auto';
+  @Prop deinterlaceMode: DeinterlaceMode = 'auto';
+  @Prop videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
+  @Prop videoRotate: VideoRotateDeg = 0;
+  @Prop videoMirror: VideoMirrorMode = 'none';
+  @Prop screenshotIncludeSubtitles: boolean = false;
   @Prop interpolationMode: InterpolationMode = 'off';
   @Prop showStatsOverlay: boolean = false;
   @Prop renderStats: MpvRenderStats | undefined = undefined;
@@ -240,6 +259,14 @@ export struct PlayerOverlay {
   onSelectDecodeMode: (mode: DecodeMode) => void = () => {};
   onSelectMediaServerQuality: (quality: MediaServerQuality) => void = () => {};
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
+  onSelectDeband: (mode: DebandMode) => void = () => {};
+  onSelectToneMapping: (mode: ToneMappingMode) => void = () => {};
+  onSelectDeinterlace: (mode: DeinterlaceMode) => void = () => {};
+  onUpdateVideoColor: (color: MpvVideoColor) => void = () => {};
+  onResetVideoColor: () => void = () => {};
+  onRotateVideo: () => void = () => {};
+  onSelectVideoMirror: (mode: VideoMirrorMode) => void = () => {};
+  onToggleScreenshotIncludeSubtitles: (enabled: boolean) => void = () => {};
   onSelectInterpolation: (mode: InterpolationMode) => void = () => {};
   onToggleStatsOverlay: (enabled: boolean) => void = () => {};
   onOpenSubPage: (page: PlayerMenuSubPage) => void = () => {};
@@ -472,9 +499,11 @@ export struct PlayerOverlay {
       showBack: this.activeMenuRoot === 'more',
       mpvActive: this.snapshot?.engineId === 'mpv',
       anime4kPreset: this.anime4kPreset,
+      debandMode: this.debandMode,
       interpolationMode: this.interpolationMode,
       showStatsOverlay: this.showStatsOverlay,
       onSelectAnime4k: (p: Anime4kPreset) => this.onSelectAnime4k(p),
+      onSelectDeband: (m: DebandMode) => this.onSelectDeband(m),
       onSelectInterpolation: (mode: InterpolationMode) => this.onSelectInterpolation(mode),
       onToggleStatsOverlay: (on: boolean) => this.onToggleStatsOverlay(on),
       onStepBack: () => this.onStepBackMenu()
@@ -507,8 +536,25 @@ export struct PlayerOverlay {
       boostEnabled: this.mpvToolsEnabled,
       boostPercent: this.mpvAudio.boostPercent,
       nightMode: this.mpvAudio.nightMode,
+      audioEffectPreset: this.mpvAudio.effectPreset,
+      audioChannelMode: this.mpvAudio.channelMode,
+      toneMappingMode: this.toneMappingMode,
+      deinterlaceMode: this.deinterlaceMode,
+      videoColor: this.videoColor,
+      videoRotate: this.videoRotate,
+      videoMirror: this.videoMirror,
+      screenshotIncludeSubtitles: this.screenshotIncludeSubtitles,
       onSelectBoost: (p: number) => this.onSelectBoost(p),
       onToggleNight: (on: boolean) => this.onToggleNight(on),
+      onSelectAudioEffectPreset: (preset: AudioEffectPreset) => this.onSelectAudioEffectPreset(preset),
+      onSelectAudioChannelMode: (mode: AudioChannelMode) => this.onSelectAudioChannelMode(mode),
+      onSelectToneMapping: (mode: ToneMappingMode) => this.onSelectToneMapping(mode),
+      onSelectDeinterlace: (mode: DeinterlaceMode) => this.onSelectDeinterlace(mode),
+      onUpdateVideoColor: (color: MpvVideoColor) => this.onUpdateVideoColor(color),
+      onResetVideoColor: () => this.onResetVideoColor(),
+      onRotateVideo: () => this.onRotateVideo(),
+      onSelectVideoMirror: (mode: VideoMirrorMode) => this.onSelectVideoMirror(mode),
+      onToggleScreenshotIncludeSubtitles: (enabled: boolean) => this.onToggleScreenshotIncludeSubtitles(enabled),
       orientation: this.snapshot?.orientation ?? 'automatic',
       aspectMode: this.aspectMode,
       colorTag: this.colorTag,

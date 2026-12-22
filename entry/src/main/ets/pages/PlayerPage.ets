@@ -86,7 +86,11 @@ import {
   clampPan,
   zoomAnchorPan,
   DEFAULT_MPV_PLAYBACK_AUDIO,
+  DEFAULT_MPV_VIDEO_COLOR,
   MpvPlaybackAudio,
+  MpvVideoColor,
+  VideoMirrorMode,
+  VideoRotateDeg,
   boostedSliderValue
 } from '../player/PlayerUiModel';
 import { DocumentViewSubtitlePicker } from '../media/DocumentViewSubtitlePicker';
@@ -105,7 +109,21 @@ import { FolderTrackEntry, TrackChoice, choiceOf, parentFolderKey, pickTrack } f
 import { saveFolderChoice } from '../data/FolderTracks';
 import { IntroOutroEntry, IntroOutroStep, introOutroOf, introOutroStep, introSkipTarget, noticeDue } from '../data/IntroOutroModel';
 import { saveIntroOutro } from '../data/IntroOutros';
-import { AppPreferences, Anime4kPreset, DecodeMode, DEFAULT_PREFERENCES, InterpolationMode, NETWORK_BUFFER_DEFAULT_MB, SUBTITLE_FONT_SIZE_DEFAULT, withPreferences } from '../data/PreferencesModel';
+import {
+  AppPreferences,
+  Anime4kPreset,
+  AudioChannelMode,
+  AudioEffectPreset,
+  DebandMode,
+  DecodeMode,
+  DEFAULT_PREFERENCES,
+  DeinterlaceMode,
+  InterpolationMode,
+  NETWORK_BUFFER_DEFAULT_MB,
+  SUBTITLE_FONT_SIZE_DEFAULT,
+  ToneMappingMode,
+  withPreferences
+} from '../data/PreferencesModel';
 import { beginDiagnosticSession, currentDiagnosticCorrelationId, recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import { PlayerOverlay } from '../components/player/PlayerOverlay';
 import { PlayerErrorCard } from '../components/player/PlayerErrorCard';
@@ -175,6 +193,13 @@ struct PlayerPage {
   @State private mediaServerQuality: MediaServerQuality | undefined = undefined;
   @State private anime4kPreset: Anime4kPreset = 'off';
   @State private interpolationMode: InterpolationMode = 'off';
+  @State private debandMode: DebandMode = 'off';
+  @State private toneMappingMode: ToneMappingMode = 'auto';
+  @State private deinterlaceMode: DeinterlaceMode = 'auto';
+  @State private videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
+  @State private videoRotate: VideoRotateDeg = 0;
+  @State private videoMirror: VideoMirrorMode = 'none';
+  @State private screenshotIncludeSubtitles: boolean = false;
   @State private showStatsOverlay: boolean = false;
   @State private renderStats: MpvRenderStats | undefined = undefined;
   @State private subtitleFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
@@ -380,11 +405,18 @@ struct PlayerPage {
         this.decodeMode = loaded.settings.decodeMode ?? 'auto';
         this.anime4kPreset = loaded.settings.anime4kPreset ?? 'off';
         this.interpolationMode = loaded.settings.interpolationMode ?? 'off';
+        this.debandMode = loaded.settings.debandMode ?? 'off';
+        this.toneMappingMode = loaded.settings.toneMappingMode ?? 'auto';
+        this.deinterlaceMode = loaded.settings.deinterlaceMode ?? 'auto';
+        this.screenshotIncludeSubtitles = loaded.settings.screenshotIncludeSubtitles ?? false;
         this.showStatsOverlay = loaded.settings.showStatsOverlay ?? false;
         this.subtitleFontSize = loaded.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
         this.trackCommandPort.setPreferredDecodeMode(this.decodeMode);
         this.trackCommandPort.applySubtitleStyle(loaded.settings);
         this.trackCommandPort.setInterpolation(this.interpolationMode);
+        this.trackCommandPort.setDeband(this.debandMode);
+        this.trackCommandPort.setToneMapping(this.toneMappingMode);
+        this.trackCommandPort.setDeinterlace(this.deinterlaceMode);
         this.mpvAudio = this.trackCommandPort.resetPlaybackAudio(loaded.settings);
         void this.applyAnime4kPreset(this.anime4kPreset);
         if (this.mpvSurfaceReady) this.trackCommandPort.setDecodeMode(this.decodeMode);
@@ -466,6 +498,10 @@ struct PlayerPage {
         this.abLoopA = -1;
         this.abLoopB = -1;
         this.trackCommandPort.clearAbLoop();
+        this.videoColor = DEFAULT_MPV_VIDEO_COLOR;
+        this.videoRotate = 0;
+        this.videoMirror = 'none';
+        this.trackCommandPort.resetSessionVideoTransforms();
         if (this.routeMedia !== undefined) {
           WebDavPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
           MediaServerPlaybackLeaseRegistry.clearCachedSubtitles(this.routeMedia.uri);
@@ -1831,6 +1867,102 @@ struct PlayerPage {
     }
   }
 
+  private selectAudioEffectPreset(preset: AudioEffectPreset): void {
+    this.mpvAudio = this.trackCommandPort.setAudioEffectPreset(preset);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { audioEffectPreset: preset });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    this.refreshAutoHide(true);
+  }
+
+  private selectAudioChannelMode(mode: AudioChannelMode): void {
+    this.mpvAudio = this.trackCommandPort.setAudioChannelMode(mode);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { audioChannelMode: mode });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    this.refreshAutoHide(true);
+  }
+
+  private selectDeband(mode: DebandMode): void {
+    this.debandMode = mode;
+    this.trackCommandPort.setDeband(mode);
+    const sessionOnly: boolean = this.prefs.enhanceSessionOnly ?? true;
+    if (!sessionOnly) {
+      const nextPrefs: AppPreferences = withPreferences(this.prefs, { debandMode: mode });
+      this.prefs = nextPrefs;
+      const hostContext = this.getUIContext().getHostContext();
+      if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    const label: string = mode === 'high' ? '强力' : (mode === 'low' ? '轻度' : '关闭');
+    this.showTransientOsd(sessionOnly ? `去色带：${label}（仅本次播放）` : `去色带：${label}`);
+    this.refreshAutoHide(true);
+  }
+
+  private selectToneMapping(mode: ToneMappingMode): void {
+    this.toneMappingMode = mode;
+    this.trackCommandPort.setToneMapping(mode);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { toneMappingMode: mode });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    this.refreshAutoHide(true);
+  }
+
+  private selectDeinterlace(mode: DeinterlaceMode): void {
+    this.deinterlaceMode = mode;
+    this.trackCommandPort.setDeinterlace(mode);
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { deinterlaceMode: mode });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    this.refreshAutoHide(true);
+  }
+
+  private updateVideoColor(color: MpvVideoColor): void {
+    this.videoColor = {
+      brightness: color.brightness,
+      contrast: color.contrast,
+      saturation: color.saturation,
+      gamma: color.gamma
+    };
+    this.trackCommandPort.setVideoColor(this.videoColor);
+  }
+
+  private resetVideoColor(): void {
+    this.videoColor = this.trackCommandPort.resetVideoColor();
+    this.showTransientOsd('色彩已重置');
+    this.refreshAutoHide(true);
+  }
+
+  private rotateVideo(): void {
+    const next: VideoRotateDeg = this.videoRotate === 0 ? 90 : (this.videoRotate === 90 ? 180 : (this.videoRotate === 180 ? 270 : 0));
+    this.videoRotate = next;
+    this.trackCommandPort.setVideoRotate(next);
+    this.showTransientOsd(`旋转 ${next}°`);
+    this.refreshAutoHide(true);
+  }
+
+  private selectVideoMirror(mode: VideoMirrorMode): void {
+    this.videoMirror = mode;
+    this.trackCommandPort.setVideoMirror(mode);
+    this.refreshAutoHide(true);
+  }
+
+  private toggleScreenshotIncludeSubtitles(enabled: boolean): void {
+    this.screenshotIncludeSubtitles = enabled;
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { screenshotIncludeSubtitles: enabled });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    this.refreshAutoHide(true);
+  }
+
   private selectDecodeMode(mode: DecodeMode): void {
     this.menuState = CLOSED_MENU;
     this.decodeMode = mode;
@@ -2206,7 +2338,7 @@ struct PlayerPage {
     if (wasPlaying) void this.controller.pause().catch((): void => {});
     this.subtitlePickerInFlight = true;
     try {
-      if (!this.trackCommandPort.captureScreenshot(tempPath)) throw new Error('SCREENSHOT_FAILED');
+      if (!this.trackCommandPort.captureScreenshot(tempPath, this.screenshotIncludeSubtitles)) throw new Error('SCREENSHOT_FAILED');
       const rawTitle: string = (this.routeMedia?.title ?? 'XPlayer').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
       const timeTag: string = formatPlaybackTime(this.presentation.positionMs).replace(/:/g, '-');
       const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
@@ -2407,6 +2539,13 @@ struct PlayerPage {
         decodeMode: this.decodeMode,
         mediaServerQuality: this.mediaServerQuality,
         anime4kPreset: this.anime4kPreset,
+        debandMode: this.debandMode,
+        toneMappingMode: this.toneMappingMode,
+        deinterlaceMode: this.deinterlaceMode,
+        videoColor: this.videoColor,
+        videoRotate: this.videoRotate,
+        videoMirror: this.videoMirror,
+        screenshotIncludeSubtitles: this.screenshotIncludeSubtitles,
         interpolationMode: this.interpolationMode,
         showStatsOverlay: this.showStatsOverlay,
         renderStats: this.renderStats,
@@ -2424,6 +2563,8 @@ struct PlayerPage {
         mpvAudio: this.mpvAudio,
         onSelectBoost: (p: number) => { this.selectVolumeBoost(p); },
         onToggleNight: (on: boolean) => { this.toggleNightMode(on); },
+        onSelectAudioEffectPreset: (preset: AudioEffectPreset) => { this.selectAudioEffectPreset(preset); },
+        onSelectAudioChannelMode: (mode: AudioChannelMode) => { this.selectAudioChannelMode(mode); },
         mpvToolsEnabled: this.presentation.engineId === 'mpv',
         abLoopA: this.abLoopA,
         abLoopB: this.abLoopB,
@@ -2480,6 +2621,14 @@ struct PlayerPage {
         onSelectDecodeMode: (mode: DecodeMode) => { this.selectDecodeMode(mode); },
         onSelectMediaServerQuality: (quality: MediaServerQuality) => { void this.switchMediaServerQuality(quality); },
         onSelectAnime4k: (preset: Anime4kPreset) => { this.selectAnime4k(preset); },
+        onSelectDeband: (mode: DebandMode) => { this.selectDeband(mode); },
+        onSelectToneMapping: (mode: ToneMappingMode) => { this.selectToneMapping(mode); },
+        onSelectDeinterlace: (mode: DeinterlaceMode) => { this.selectDeinterlace(mode); },
+        onUpdateVideoColor: (color: MpvVideoColor) => { this.updateVideoColor(color); },
+        onResetVideoColor: () => { this.resetVideoColor(); },
+        onRotateVideo: () => { this.rotateVideo(); },
+        onSelectVideoMirror: (mode: VideoMirrorMode) => { this.selectVideoMirror(mode); },
+        onToggleScreenshotIncludeSubtitles: (enabled: boolean) => { this.toggleScreenshotIncludeSubtitles(enabled); },
         onSelectInterpolation: (mode: InterpolationMode) => { this.selectInterpolation(mode); },
         onToggleStatsOverlay: (enabled: boolean) => { this.toggleStatsOverlay(enabled); },
         onCloseMenu: () => {

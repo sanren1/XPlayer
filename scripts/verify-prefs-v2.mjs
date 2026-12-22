@@ -148,8 +148,12 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
 {
   const full = {
     schemaVersion: 2, defaultEngine: 'avplayer', decodeMode: 'hw',
-    anime4kPreset: 'fast', interpolationMode: 'on', enhanceSessionOnly: false, showStatsOverlay: true,
+    anime4kPreset: 'fast', interpolationMode: 'on',
+    debandMode: 'low', toneMappingMode: 'bt.2390', deinterlaceMode: 'yes',
+    enhanceSessionOnly: false, showStatsOverlay: true,
     volumeBoostPercent: 150, nightMode: true,
+    audioEffectPreset: 'cinema', audioChannelMode: 'stereo', audioPitchCorrection: false,
+    screenshotIncludeSubtitles: true,
     rememberPlaybackPosition: true,
     homeLayout: 'grid', sortField: 'recent', sortAscending: false,
     localFolders: [{ uri: 'file://docs/x', title: 'X', status: 'ready' }],

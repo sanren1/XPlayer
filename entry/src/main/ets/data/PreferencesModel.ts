@@ -23,6 +23,16 @@ export type Anime4kPreset = 'off' | 'fast' | 'quality';
 export const ANIME4K_PRESETS: ReadonlyArray<Anime4kPreset> = ['off', 'fast', 'quality'];
 export type InterpolationMode = 'off' | 'on';
 export const INTERPOLATION_MODES: ReadonlyArray<InterpolationMode> = ['off', 'on'];
+export type DebandMode = 'off' | 'low' | 'high';
+export const DEBAND_MODES: ReadonlyArray<DebandMode> = ['off', 'low', 'high'];
+export type ToneMappingMode = 'auto' | 'spline' | 'bt.2446a' | 'bt.2390' | 'reinhard';
+export const TONE_MAPPING_MODES: ReadonlyArray<ToneMappingMode> = ['auto', 'spline', 'bt.2446a', 'bt.2390', 'reinhard'];
+export type DeinterlaceMode = 'auto' | 'yes' | 'no';
+export const DEINTERLACE_MODES: ReadonlyArray<DeinterlaceMode> = ['auto', 'yes', 'no'];
+export type AudioEffectPreset = 'off' | 'vocal' | 'cinema' | 'bass';
+export const AUDIO_EFFECT_PRESETS: ReadonlyArray<AudioEffectPreset> = ['off', 'vocal', 'cinema', 'bass'];
+export type AudioChannelMode = 'auto' | 'stereo';
+export const AUDIO_CHANNEL_MODES: ReadonlyArray<AudioChannelMode> = ['auto', 'stereo'];
 export const VOLUME_BOOST_OPTIONS: ReadonlyArray<number> = [100, 125, 150, 175, 200];
 export type NetworkBufferOption = 0 | 16 | 32 | 64;
 export const NETWORK_BUFFER_OPTIONS: ReadonlyArray<NetworkBufferOption> = [0, 16, 32, 64];
@@ -69,12 +79,19 @@ export interface AppPreferences {
   readonly decodeMode?: DecodeMode;
   readonly anime4kPreset?: Anime4kPreset;
   readonly interpolationMode?: InterpolationMode;
+  readonly debandMode?: DebandMode;
+  readonly toneMappingMode?: ToneMappingMode;
+  readonly deinterlaceMode?: DeinterlaceMode;
   readonly enhanceSessionOnly?: boolean;
   readonly showStatsOverlay?: boolean;
   /** MPV only: slider ceiling in percent (100 = no boost). */
   readonly volumeBoostPercent?: number;
   /** MPV only: dynaudnorm. */
   readonly nightMode?: boolean;
+  readonly audioEffectPreset?: AudioEffectPreset;
+  readonly audioChannelMode?: AudioChannelMode;
+  readonly audioPitchCorrection?: boolean;
+  readonly screenshotIncludeSubtitles?: boolean;
   readonly rememberPlaybackPosition: boolean;
   /** Up to three levels, first wins; 'default' entries are empty slots. */
   readonly audioLanguagePriority?: Array<AudioLanguagePreference>;
@@ -146,10 +163,17 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   decodeMode: 'auto',
   anime4kPreset: 'off',
   interpolationMode: 'off',
+  debandMode: 'off',
+  toneMappingMode: 'auto',
+  deinterlaceMode: 'auto',
   enhanceSessionOnly: true,
   showStatsOverlay: false,
   volumeBoostPercent: 100,
   nightMode: false,
+  audioEffectPreset: 'off',
+  audioChannelMode: 'auto',
+  audioPitchCorrection: true,
+  screenshotIncludeSubtitles: false,
   rememberPlaybackPosition: true,
   audioLanguagePriority: [],
   subtitleLanguagePriority: [],
@@ -227,10 +251,17 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.decodeMode === undefined || DECODE_MODES.includes(settings.decodeMode)) &&
     (settings.anime4kPreset === undefined || ANIME4K_PRESETS.includes(settings.anime4kPreset)) &&
     (settings.interpolationMode === undefined || INTERPOLATION_MODES.includes(settings.interpolationMode)) &&
+    (settings.debandMode === undefined || DEBAND_MODES.includes(settings.debandMode)) &&
+    (settings.toneMappingMode === undefined || TONE_MAPPING_MODES.includes(settings.toneMappingMode)) &&
+    (settings.deinterlaceMode === undefined || DEINTERLACE_MODES.includes(settings.deinterlaceMode)) &&
     (settings.enhanceSessionOnly === undefined || typeof settings.enhanceSessionOnly === 'boolean') &&
     (settings.showStatsOverlay === undefined || typeof settings.showStatsOverlay === 'boolean') &&
     (settings.volumeBoostPercent === undefined || VOLUME_BOOST_OPTIONS.indexOf(settings.volumeBoostPercent) >= 0) &&
     (settings.nightMode === undefined || typeof settings.nightMode === 'boolean') &&
+    (settings.audioEffectPreset === undefined || AUDIO_EFFECT_PRESETS.includes(settings.audioEffectPreset)) &&
+    (settings.audioChannelMode === undefined || AUDIO_CHANNEL_MODES.includes(settings.audioChannelMode)) &&
+    (settings.audioPitchCorrection === undefined || typeof settings.audioPitchCorrection === 'boolean') &&
+    (settings.screenshotIncludeSubtitles === undefined || typeof settings.screenshotIncludeSubtitles === 'boolean') &&
     typeof settings.rememberPlaybackPosition === 'boolean' &&
     (settings.audioLanguagePriority === undefined || isLanguagePriority(settings.audioLanguagePriority, AUDIO_LANGUAGES)) &&
     (settings.subtitleLanguagePriority === undefined || isLanguagePriority(settings.subtitleLanguagePriority, SUBTITLE_LANGUAGES)) &&
@@ -308,10 +339,17 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     decodeMode: settings.decodeMode ?? 'auto',
     anime4kPreset: settings.anime4kPreset ?? 'off',
     interpolationMode: settings.interpolationMode ?? 'off',
+    debandMode: settings.debandMode ?? 'off',
+    toneMappingMode: settings.toneMappingMode ?? 'auto',
+    deinterlaceMode: settings.deinterlaceMode ?? 'auto',
     enhanceSessionOnly: settings.enhanceSessionOnly ?? true,
     showStatsOverlay: settings.showStatsOverlay ?? false,
     volumeBoostPercent: settings.volumeBoostPercent ?? 100,
     nightMode: settings.nightMode ?? false,
+    audioEffectPreset: settings.audioEffectPreset ?? 'off',
+    audioChannelMode: settings.audioChannelMode ?? 'auto',
+    audioPitchCorrection: settings.audioPitchCorrection ?? true,
+    screenshotIncludeSubtitles: settings.screenshotIncludeSubtitles ?? false,
     rememberPlaybackPosition: settings.rememberPlaybackPosition,
     audioLanguagePriority: settings.audioLanguagePriority ?? [],
     subtitleLanguagePriority: settings.subtitleLanguagePriority ?? [],
@@ -390,6 +428,11 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
     const decodeMode: DecodeMode = data['decodeMode'] as DecodeMode;
     const anime4kPreset: Anime4kPreset = data['anime4kPreset'] as Anime4kPreset;
     const interpolationMode: string | undefined = data['interpolationMode'] as string | undefined;
+    const debandMode: DebandMode = data['debandMode'] as DebandMode;
+    const toneMappingMode: ToneMappingMode = data['toneMappingMode'] as ToneMappingMode;
+    const deinterlaceMode: DeinterlaceMode = data['deinterlaceMode'] as DeinterlaceMode;
+    const audioEffectPreset: AudioEffectPreset = data['audioEffectPreset'] as AudioEffectPreset;
+    const audioChannelMode: AudioChannelMode = data['audioChannelMode'] as AudioChannelMode;
     const settings: AppPreferences = {
       schemaVersion: PREFERENCES_SCHEMA_VERSION,
       defaultEngine: data['defaultEngine'] as DefaultEngine,
@@ -398,10 +441,17 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       interpolationMode: interpolationMode === undefined ? (data['interpolationEnabled'] === true ? 'on' : 'off') :
         // Old tiers (x2/x4/unlimited) all mean on.
         (['on', 'x2', 'x4', 'unlimited'].includes(interpolationMode) ? 'on' : 'off'),
+      debandMode: DEBAND_MODES.includes(debandMode) ? debandMode : 'off',
+      toneMappingMode: TONE_MAPPING_MODES.includes(toneMappingMode) ? toneMappingMode : 'auto',
+      deinterlaceMode: DEINTERLACE_MODES.includes(deinterlaceMode) ? deinterlaceMode : 'auto',
       enhanceSessionOnly: typeof data['enhanceSessionOnly'] === 'boolean' ? data['enhanceSessionOnly'] as boolean : true,
       showStatsOverlay: typeof data['showStatsOverlay'] === 'boolean' ? data['showStatsOverlay'] as boolean : false,
       volumeBoostPercent: pick(data['volumeBoostPercent'], VOLUME_BOOST_OPTIONS, 100),
       nightMode: typeof data['nightMode'] === 'boolean' ? data['nightMode'] as boolean : false,
+      audioEffectPreset: AUDIO_EFFECT_PRESETS.includes(audioEffectPreset) ? audioEffectPreset : 'off',
+      audioChannelMode: AUDIO_CHANNEL_MODES.includes(audioChannelMode) ? audioChannelMode : 'auto',
+      audioPitchCorrection: typeof data['audioPitchCorrection'] === 'boolean' ? data['audioPitchCorrection'] as boolean : true,
+      screenshotIncludeSubtitles: typeof data['screenshotIncludeSubtitles'] === 'boolean' ? data['screenshotIncludeSubtitles'] as boolean : false,
       rememberPlaybackPosition: data['rememberPlaybackPosition'] as boolean,
       audioLanguagePriority: decodeLanguagePriority(data['audioLanguagePriority'], data['preferredAudioLanguage'], AUDIO_LANGUAGES),
       subtitleLanguagePriority: decodeLanguagePriority(data['subtitleLanguagePriority'], data['preferredSubtitleLanguage'], SUBTITLE_LANGUAGES),
@@ -521,10 +571,17 @@ export interface PreferencesPatch {
   readonly decodeMode?: DecodeMode;
   readonly anime4kPreset?: Anime4kPreset;
   readonly interpolationMode?: InterpolationMode;
+  readonly debandMode?: DebandMode;
+  readonly toneMappingMode?: ToneMappingMode;
+  readonly deinterlaceMode?: DeinterlaceMode;
   readonly enhanceSessionOnly?: boolean;
   readonly showStatsOverlay?: boolean;
   readonly volumeBoostPercent?: number;
   readonly nightMode?: boolean;
+  readonly audioEffectPreset?: AudioEffectPreset;
+  readonly audioChannelMode?: AudioChannelMode;
+  readonly audioPitchCorrection?: boolean;
+  readonly screenshotIncludeSubtitles?: boolean;
   readonly rememberPlaybackPosition?: boolean;
   readonly audioLanguagePriority?: Array<AudioLanguagePreference>;
   readonly subtitleLanguagePriority?: Array<SubtitleLanguagePreference>;
@@ -584,10 +641,17 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     decodeMode: patch.decodeMode ?? s.decodeMode,
     anime4kPreset: patch.anime4kPreset ?? s.anime4kPreset,
     interpolationMode: patch.interpolationMode ?? s.interpolationMode,
+    debandMode: patch.debandMode ?? s.debandMode,
+    toneMappingMode: patch.toneMappingMode ?? s.toneMappingMode,
+    deinterlaceMode: patch.deinterlaceMode ?? s.deinterlaceMode,
     enhanceSessionOnly: patch.enhanceSessionOnly !== undefined ? patch.enhanceSessionOnly : s.enhanceSessionOnly,
     showStatsOverlay: patch.showStatsOverlay !== undefined ? patch.showStatsOverlay : s.showStatsOverlay,
     volumeBoostPercent: patch.volumeBoostPercent ?? s.volumeBoostPercent,
     nightMode: patch.nightMode !== undefined ? patch.nightMode : s.nightMode,
+    audioEffectPreset: patch.audioEffectPreset ?? s.audioEffectPreset,
+    audioChannelMode: patch.audioChannelMode ?? s.audioChannelMode,
+    audioPitchCorrection: patch.audioPitchCorrection !== undefined ? patch.audioPitchCorrection : s.audioPitchCorrection,
+    screenshotIncludeSubtitles: patch.screenshotIncludeSubtitles !== undefined ? patch.screenshotIncludeSubtitles : s.screenshotIncludeSubtitles,
     rememberPlaybackPosition: patch.rememberPlaybackPosition !== undefined ? patch.rememberPlaybackPosition : s.rememberPlaybackPosition,
     audioLanguagePriority: patch.audioLanguagePriority ?? s.audioLanguagePriority,
     subtitleLanguagePriority: patch.subtitleLanguagePriority ?? s.subtitleLanguagePriority,
