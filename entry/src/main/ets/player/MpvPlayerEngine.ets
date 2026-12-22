@@ -97,6 +97,10 @@ export class MpvPlayerEngine implements PlayerEngine {
   private readonly player: SurfaceAwareMpvPlayer;
   private readonly eventObserver: EventObserver;
   private source: OpenedMediaSource | undefined = undefined;
+  private retiringSource: OpenedMediaSource | undefined = undefined;
+  private awaitingNewStartFile: boolean = false;
+  private lastPosPublishAt: number = 0;
+  private lastPosMs: number = -1;
   private subscribers: Array<(update: EngineStateUpdate) => void> = [];
   private inputFacts: MediaPlaybackInfo = createUnknownMediaPlaybackInfo();
   private currentUpdate: EngineStateUpdate = { phase: 'opening' };
@@ -121,28 +125,44 @@ export class MpvPlayerEngine implements PlayerEngine {
   private lastMpvErrorPhase: string | undefined = undefined;
   private readonly onRelease: (() => void) | undefined;
   private networkBufferMb: number | undefined = undefined;
+  private readonly gpuContext: 'ohos' | 'ohosvk';
+  private backgroundAudioOnly: boolean;
+  private pendingRestoreVideo: boolean = false;
 
-  constructor(surfaceControllerSink?: MpvSurfaceControllerSink, onRelease?: () => void, networkBufferMb?: number) {
+  constructor(surfaceControllerSink?: MpvSurfaceControllerSink, onRelease?: () => void, networkBufferMb?: number,
+    gpuContext: 'ohos' | 'ohosvk' = 'ohos', initialBackgroundAudioOnly: boolean = false, configDir?: string) {
     this.surfaceControllerSink = surfaceControllerSink;
     this.onRelease = onRelease;
     this.networkBufferMb = networkBufferMb;
-    const config: PlayerConfig = new PlayerConfig({
-      vo: 'gpu-next',
-      gpuContext: 'ohos',
-      hwdec: true,
-      logLevel: MpvLogLevel.Error,
-      onReady: (): void => {
-        this.mpvReady = true;
-        if (this.networkBufferMb !== undefined) this.applyNetworkBuffer(this.networkBufferMb);
-        recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
-          engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration,
-          reasonCode: 'mpv-ready' });
-        this.tryOpen();
-      }
-    });
+    this.gpuContext = gpuContext;
+    this.backgroundAudioOnly = initialBackgroundAudioOnly;
+    const config: PlayerConfig = (configDir !== undefined && configDir.length > 0)
+      ? new PlayerConfig({
+        configDir,
+        vo: 'gpu-next',
+        gpuContext: this.gpuContext,
+        hwdec: true,
+        logLevel: MpvLogLevel.Error,
+        onReady: (): void => this.markMpvReady()
+      })
+      : new PlayerConfig({
+        vo: 'gpu-next',
+        gpuContext: this.gpuContext,
+        hwdec: true,
+        logLevel: MpvLogLevel.Error,
+        onReady: (): void => this.markMpvReady()
+      });
     this.player = new SurfaceAwareMpvPlayer(config);
-    this.player.setSurfaceAttachedListener((): void => this.tryOpen());
+    this.player.setSurfaceAttachedListener((): void => {
+      if (!this.backgroundAudioOnly && this.pendingRestoreVideo) {
+        this.restoreVideoOutput();
+      }
+      this.tryOpen();
+    });
     this.notifySurfaceController(this.player);
+    if (this.backgroundAudioOnly) {
+      this.markMpvReady();
+    }
     this.eventObserver = {
       onPropertyChanged: (_property: string, _value?: number | boolean | string): void => {},
       onEvent: (id: number, _name: string): void => this.onNativeEvent(id)
@@ -152,15 +172,13 @@ export class MpvPlayerEngine implements PlayerEngine {
       if (this.released || !this.fileLoaded || playing !== this.playIntent) return;
       this.publish({ phase: playing ? 'playing' : 'paused' });
     });
-    let lastPosPublishAt: number = 0;
-    let lastPosMs: number = -1;
     this.player.stream.position.listen((position: number): void => {
       if (!this.released && Number.isFinite(position) && position >= 0) {
         const now: number = Date.now();
         const posMs: number = Math.round(position * 1000);
-        if (now - lastPosPublishAt >= 250 || lastPosMs < 0 || Math.abs(posMs - lastPosMs) >= 1500) {
-          lastPosPublishAt = now;
-          lastPosMs = posMs;
+        if (now - this.lastPosPublishAt >= 250 || this.lastPosMs < 0 || Math.abs(posMs - this.lastPosMs) >= 1500) {
+          this.lastPosPublishAt = now;
+          this.lastPosMs = posMs;
           this.publish({ positionMs: posMs });
         }
       }
@@ -208,6 +226,56 @@ export class MpvPlayerEngine implements PlayerEngine {
     return this.player;
   }
 
+  getGpuContext(): 'ohos' | 'ohosvk' {
+    return this.gpuContext;
+  }
+
+  canReuseForOpen(): boolean {
+    return !this.released && this.backgroundAudioOnly && this.mpvReady;
+  }
+
+  setBackgroundAudioOnly(enabled: boolean): void {
+    if (this.released) return;
+    if (enabled) {
+      this.backgroundAudioOnly = true;
+      this.pendingRestoreVideo = false;
+      if (!this.mpvReady) {
+        this.markMpvReady();
+        return;
+      }
+      this.applyVideoTrackMode(false);
+      if (!this.mediaOpenRequested) this.tryOpen();
+      return;
+    }
+    this.backgroundAudioOnly = false;
+    if (this.mpvReady && this.player.hasNativeSurfaceAttached()) {
+      this.restoreVideoOutput();
+    } else {
+      this.pendingRestoreVideo = true;
+    }
+  }
+
+  private markMpvReady(): void {
+    if (this.mpvReady || this.released) return;
+    this.mpvReady = true;
+    if (this.networkBufferMb !== undefined) this.applyNetworkBuffer(this.networkBufferMb);
+    if (this.backgroundAudioOnly) this.applyVideoTrackMode(false);
+    recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
+      engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration,
+      reasonCode: 'mpv-ready' });
+    this.tryOpen();
+  }
+
+  private applyVideoTrackMode(enabled: boolean): void {
+    this.setMpvProperty('vid', enabled ? 'auto' : 'no');
+  }
+
+  private restoreVideoOutput(): void {
+    this.pendingRestoreVideo = false;
+    if (this.released || !this.mpvReady) return;
+    this.applyVideoTrackMode(true);
+  }
+
   setNetworkBufferMb(mb: number): void {
     this.networkBufferMb = mb;
     if (this.mpvReady && !this.released) this.applyNetworkBuffer(mb);
@@ -241,8 +309,16 @@ export class MpvPlayerEngine implements PlayerEngine {
 
   async open(source: OpenedMediaSource): Promise<void> {
     if (this.released) throw new Error('MPV engine has been released');
-    if (this.source !== undefined) throw new Error('MPV engine already has an open session');
-    this.source = source;
+    const isReopen: boolean = this.source !== undefined;
+    if (isReopen) {
+      this.closeRetiringSource();
+      this.retiringSource = this.source;
+      this.source = source;
+      this.awaitingNewStartFile = this.fileLoaded || this.mediaOpenRequested;
+    } else {
+      this.source = source;
+      this.awaitingNewStartFile = false;
+    }
     this.sessionGeneration += 1;
     recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_OPEN',
       engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration });
@@ -252,6 +328,19 @@ export class MpvPlayerEngine implements PlayerEngine {
     // The page expects a freshly opened local file to start playing; a resume
     // session that must stay paused issues an explicit pause() afterwards.
     this.playIntent = true;
+    this.lastPosMs = -1;
+    this.lastPosPublishAt = 0;
+    this.inputFacts = createUnknownMediaPlaybackInfo();
+    if (isReopen) {
+      this.currentUpdate = {
+        phase: 'opening',
+        positionMs: 0,
+        durationMs: undefined,
+        mediaPlaybackInfo: createUnknownMediaPlaybackInfo(),
+        outputInfo: undefined,
+        error: undefined
+      };
+    }
     this.publish({ phase: 'opening' });
     await new Promise<void>((resolve: () => void, reject: (error: Error) => void): void => {
       this.pendingOpenResolve = resolve;
@@ -357,13 +446,16 @@ export class MpvPlayerEngine implements PlayerEngine {
       // Keep release idempotent.
     }
     this.onRelease?.();
+    this.closeRetiringSource();
     this.closeOwnedSource();
     this.publish({ phase: 'stopped' });
   }
 
   private tryOpen(): void {
-    if (!this.mpvReady || this.player === undefined || !this.player.hasNativeSurfaceAttached() || this.released ||
+    if (!this.mpvReady || this.player === undefined || this.released ||
       this.source === undefined || this.pendingOpenResolve === undefined || this.mediaOpenRequested) return;
+    const surfaceReady: boolean = this.player.hasNativeSurfaceAttached() || this.backgroundAudioOnly;
+    if (!surfaceReady) return;
     this.mediaOpenRequested = true;
     recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
       engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration,
@@ -379,6 +471,8 @@ export class MpvPlayerEngine implements PlayerEngine {
   private onNativeEvent(id: number): void {
     if (this.released) return;
     if (id === MpvEvent.MPV_EVENT_START_FILE) {
+      this.awaitingNewStartFile = false;
+      this.closeRetiringSource();
       recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
         engine: 'mpv', state: this.currentUpdate.phase, controllerGeneration: this.sessionGeneration,
         reasonCode: 'mpv-start-file' });
@@ -416,6 +510,11 @@ export class MpvPlayerEngine implements PlayerEngine {
           reasonCode: this.mediaOpenRequested ? 'mpv-end-file-after-open' : !this.mpvReady
             ? 'mpv-end-file-not-ready' : !this.player.hasNativeSurfaceAttached()
               ? 'mpv-end-file-no-surface' : 'mpv-end-file-open-unsubmitted' });
+      }
+      if (this.awaitingNewStartFile) {
+        this.awaitingNewStartFile = false;
+        this.closeRetiringSource();
+        return;
       }
       if (this.pendingOpenReject !== undefined && this.mediaOpenRequested) {
         this.fail('MPV_OPEN_FAILED', 'open');
@@ -512,6 +611,12 @@ export class MpvPlayerEngine implements PlayerEngine {
         // Observers are isolated from the engine.
       }
     }
+  }
+
+  private closeRetiringSource(): void {
+    const source: OpenedMediaSource | undefined = this.retiringSource;
+    this.retiringSource = undefined;
+    if (source !== undefined && source.closeFd && source.close !== undefined) source.close();
   }
 
   private closeOwnedSource(): void {

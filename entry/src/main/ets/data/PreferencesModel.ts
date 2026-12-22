@@ -19,6 +19,8 @@ export const LONG_PRESS_SPEEDS: ReadonlyArray<number> = [1.5, 2.0, 3.0];
 export type DefaultEngine = 'avplayer' | 'mpv';
 export type DecodeMode = 'auto' | 'hw' | 'sw';
 export const DECODE_MODES: ReadonlyArray<DecodeMode> = ['auto', 'hw', 'sw'];
+export type MpvGpuBackend = 'opengl' | 'vulkan';
+export const MPV_GPU_BACKENDS: ReadonlyArray<MpvGpuBackend> = ['opengl', 'vulkan'];
 export type Anime4kPreset = 'off' | 'fast' | 'quality';
 export const ANIME4K_PRESETS: ReadonlyArray<Anime4kPreset> = ['off', 'fast', 'quality'];
 export type InterpolationMode = 'off' | 'on';
@@ -63,6 +65,10 @@ export function mpvHwdecValue(mode: DecodeMode | undefined): string {
   return 'auto-safe';
 }
 
+export function mpvGpuContextValue(backend?: MpvGpuBackend): 'ohos' | 'ohosvk' {
+  return backend === 'vulkan' ? 'ohosvk' : 'ohos';
+}
+
 export type MaterialLevelOption = 'adaptive' | 'smooth' | 'gentle' | 'exquisite';
 const MATERIAL_LEVELS: ReadonlyArray<MaterialLevelOption> = ['adaptive', 'smooth', 'gentle', 'exquisite'];
 
@@ -77,6 +83,7 @@ export interface AppPreferences {
   readonly schemaVersion: number;
   readonly defaultEngine: DefaultEngine;
   readonly decodeMode?: DecodeMode;
+  readonly mpvGpuBackend?: MpvGpuBackend;
   readonly anime4kPreset?: Anime4kPreset;
   readonly interpolationMode?: InterpolationMode;
   readonly debandMode?: DebandMode;
@@ -161,6 +168,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   schemaVersion: PREFERENCES_SCHEMA_VERSION,
   defaultEngine: 'avplayer',
   decodeMode: 'auto',
+  mpvGpuBackend: 'opengl',
   anime4kPreset: 'off',
   interpolationMode: 'off',
   debandMode: 'off',
@@ -249,6 +257,7 @@ export function isValidPreferences(settings: AppPreferences): boolean {
   return (settings.schemaVersion === 1 || settings.schemaVersion === PREFERENCES_SCHEMA_VERSION) &&
     (settings.defaultEngine === 'avplayer' || settings.defaultEngine === 'mpv') &&
     (settings.decodeMode === undefined || DECODE_MODES.includes(settings.decodeMode)) &&
+    (settings.mpvGpuBackend === undefined || MPV_GPU_BACKENDS.includes(settings.mpvGpuBackend)) &&
     (settings.anime4kPreset === undefined || ANIME4K_PRESETS.includes(settings.anime4kPreset)) &&
     (settings.interpolationMode === undefined || INTERPOLATION_MODES.includes(settings.interpolationMode)) &&
     (settings.debandMode === undefined || DEBAND_MODES.includes(settings.debandMode)) &&
@@ -337,6 +346,7 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     schemaVersion: PREFERENCES_SCHEMA_VERSION,
     defaultEngine: settings.defaultEngine,
     decodeMode: settings.decodeMode ?? 'auto',
+    mpvGpuBackend: settings.mpvGpuBackend ?? 'opengl',
     anime4kPreset: settings.anime4kPreset ?? 'off',
     interpolationMode: settings.interpolationMode ?? 'off',
     debandMode: settings.debandMode ?? 'off',
@@ -426,6 +436,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
     const layout: Object = data['homeLayout'];
     const field: Object = data['sortField'];
     const decodeMode: DecodeMode = data['decodeMode'] as DecodeMode;
+    const mpvGpuBackend: MpvGpuBackend = data['mpvGpuBackend'] as MpvGpuBackend;
     const anime4kPreset: Anime4kPreset = data['anime4kPreset'] as Anime4kPreset;
     const interpolationMode: string | undefined = data['interpolationMode'] as string | undefined;
     const debandMode: DebandMode = data['debandMode'] as DebandMode;
@@ -437,6 +448,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       schemaVersion: PREFERENCES_SCHEMA_VERSION,
       defaultEngine: data['defaultEngine'] as DefaultEngine,
       decodeMode: DECODE_MODES.includes(decodeMode) ? decodeMode : 'auto',
+      mpvGpuBackend: MPV_GPU_BACKENDS.includes(mpvGpuBackend) ? mpvGpuBackend : 'opengl',
       anime4kPreset: ANIME4K_PRESETS.includes(anime4kPreset) ? anime4kPreset : 'off',
       interpolationMode: interpolationMode === undefined ? (data['interpolationEnabled'] === true ? 'on' : 'off') :
         // Old tiers (x2/x4/unlimited) all mean on.
@@ -569,6 +581,7 @@ function isBrowseShape(value: Object): boolean {
 export interface PreferencesPatch {
   readonly defaultEngine?: DefaultEngine;
   readonly decodeMode?: DecodeMode;
+  readonly mpvGpuBackend?: MpvGpuBackend;
   readonly anime4kPreset?: Anime4kPreset;
   readonly interpolationMode?: InterpolationMode;
   readonly debandMode?: DebandMode;
@@ -639,6 +652,7 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     schemaVersion: s.schemaVersion,
     defaultEngine: patch.defaultEngine !== undefined ? patch.defaultEngine : s.defaultEngine,
     decodeMode: patch.decodeMode ?? s.decodeMode,
+    mpvGpuBackend: patch.mpvGpuBackend ?? s.mpvGpuBackend,
     anime4kPreset: patch.anime4kPreset ?? s.anime4kPreset,
     interpolationMode: patch.interpolationMode ?? s.interpolationMode,
     debandMode: patch.debandMode ?? s.debandMode,

@@ -50,7 +50,7 @@ assert.match(overlay, /@Prop bufferedMs:\s*number\s*=\s*0/);
 assert.match(overlay, /@Prop bufferSpeedText:\s*string\s*=\s*''/);
 assert.match(overlay, /@Prop openingBoot:\s*boolean\s*=\s*false/);
 assert.match(overlay, /showsLoading\(this\.phase\) \|\| this\.openingBoot/);
-assert.match(overlay, /constraintSize\(\{ minWidth:\s*220/, 'renderStatsHud has >= 220vp minWidth');
+assert.match(overlay, /constraintSize\(\{ maxWidth:\s*'38%',\s*maxHeight:\s*this\.hudHeight\(this\.capsuleTop\(\)\)/, 'renderStatsHud caps width at 38% and adapts to content');
 
 const gesture = read('components/player/PlayerGestureLayer.ets');
 assert.match(gesture, /fingers:\s*2[\s\S]*?onPan\(/, 'zoom pan uses 2 fingers so 1-finger brightness/volume/seek still work');

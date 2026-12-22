@@ -194,9 +194,9 @@ assert.deepEqual(rootPackage.dependencies, {});
 assert.deepEqual(Object.keys(rootPackage.devDependencies).sort(), ['@ohos/hvigor-ohos-plugin']);
 assert.deepEqual(rootPackage.devDependencies['@ohos/hvigor-ohos-plugin'], '6.26.4');
 const protectedHashes = new Map([
-  ['../entry/src/main/ets/player/PlayerController.ets', 'D0E305335A1ACE79ACECFC6B68641FB20C33230A00053FD455CAF166F589FDB7'],
+  ['../entry/src/main/ets/player/PlayerController.ets', '2EC9FDBCE08F926B1E6F490ADDA0E49F273A401F4884D9AF54129E7AFC9BBFB6'],
   ['../entry/src/main/ets/player/PlayerState.ets', '8969BC4599C2C587BBAD06E38FAB3BCBB717A6741C7B143A7B63DA6545314CEE'],
-  ['../entry/src/main/ets/player/PlayerEngine.ets', '2FD1978FA7EF4F7E9E4CC4A9C6430D6ED6637C8757FC05453DECD4A818852D3E'],
+  ['../entry/src/main/ets/player/PlayerEngine.ets', '73CA64DEBDA8CA6D4ACB73862D5852B5E675C527A71904788F5F3A0B79E12C00'],
   ['../entry/src/main/module.json5', '907C1BB1916BA72AC125DD1F4F85C2BED8B97ABF39F5B5D0F8A9FD13319476F0'],
   ['../entry/oh-package.json5', '44124D795F523B1B981B3543C541859F0E4048AB9FE9856229B2232058C6E228'],
   ['../build-profile.example.json5', '00443DE569B172478CF9C5E00678EA221875070AA1E6393446334385C849CF74'],

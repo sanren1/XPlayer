@@ -25,7 +25,7 @@ import type {
 import { anime4kLabel } from '../../player/Anime4kShaderManager';
 import { AUTO_NEXT_SECONDS, formatPlaybackTime } from '../../player/PlayerControlsModel';
 import { PlayerControlsSnapshot, PlayerDisplayOrientation } from '../../player/PlayerControlsPresenter';
-import { abLoopRange, activeChapterIndex, DEFAULT_MPV_VIDEO_COLOR, MpvRenderStats, MpvVideoColor, PlaybackTapFeedback, PlayerChapter, PlayerMenuRoot, PlayerMenuSubPage, VideoAspectMode, VideoMirrorMode, VideoRotateDeg, compactBottomBar, formatSpeed, showsEnhanceButton, showsLoading } from '../../player/PlayerUiModel';
+import { abLoopRange, activeChapterIndex, DEFAULT_MPV_VIDEO_COLOR, formatSystemPerfCpuLine, formatSystemPerfMemLine, MpvRenderStats, MpvVideoColor, PlaybackTapFeedback, PlayerChapter, PlayerMenuRoot, PlayerMenuSubPage, SystemPerfStats, VideoAspectMode, VideoMirrorMode, VideoRotateDeg, compactBottomBar, formatSpeed, showsEnhanceButton, showsLoading } from '../../player/PlayerUiModel';
 import { boostedSliderValue, DEFAULT_MPV_PLAYBACK_AUDIO, MpvPlaybackAudio } from '../../player/PlayerUiModel';
 import { TrackSubtitleSnapshot } from '../../player/TrackSubtitleModel';
 import type { IntroOutro } from '../../data/IntroOutroModel';
@@ -228,6 +228,7 @@ export struct PlayerOverlay {
   @Prop interpolationMode: InterpolationMode = 'off';
   @Prop showStatsOverlay: boolean = false;
   @Prop renderStats: MpvRenderStats | undefined = undefined;
+  @Prop systemPerf: SystemPerfStats | undefined = undefined;
   @Prop subtitleFontSize: number = 48;
   @Prop subtitlePos: number = 100;
   @Prop subtitleAssOverride: boolean = false;
@@ -821,37 +822,69 @@ export struct PlayerOverlay {
       PlayerHudSurface({ radius: Tokens.radiusS }) {
         Column({ space: 2 }) {
           if (this.snapshot?.engineId === 'mpv') {
-            Text(`MPV · 分辨率 ${this.renderStats?.sourceRes ?? '--'} → ${this.renderStats?.outputRes ?? '--'} · 解码 ${this.renderStats?.hwdecCurrent ?? '--'}`)
+            Text(`MPV · ${this.renderStats?.hwdecCurrent ?? '--'}${this.renderStats?.gpuBackend !== undefined && this.renderStats.gpuBackend.length > 0 ? ` · ${this.renderStats.gpuBackend}` : ''}  ·  ${this.renderStats?.sourceRes ?? '--'} → ${this.renderStats?.outputRes ?? '--'}`)
               .fontSize(11)
+              .lineHeight(13)
+              .fontWeight(FontWeight.Medium)
               .fontColor(Color.White)
-            Text(`片源 ${this.renderStats?.sourceFps ?? '--'} · 滤镜输出 ${this.renderStats?.filterFps ?? '--'}`)
-              .fontSize(11)
-              .fontColor('#E6FFFFFF')
-            Text(`屏幕 ${this.renderStats?.displayFps ?? '--'} · 显示估算 ${this.renderStats?.estimatedDisplayFps ?? '--'}`)
-              .fontSize(11)
-              .fontColor('#E6FFFFFF')
-            Text(`视频码率 ${this.renderStats?.videoBitrate ?? '--'} · 音频码率 ${this.renderStats?.audioBitrate ?? '--'} · 丢帧 ${this.renderStats?.droppedFrames ?? 0}`)
-              .fontSize(11)
-              .fontColor('#E6FFFFFF')
-            Text(`Anime4K ${anime4kLabel(this.anime4kPreset)} (着色器 ${this.renderStats?.activeShaderCount ?? 0}) · 补帧${this.renderStats?.interpolationActive ? '已激活' : (this.interpolationMode !== 'off' ? '已开启' : '关闭')}`)
-              .fontSize(11)
-              .fontColor('#CCFFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`帧率  源 ${this.renderStats?.sourceFps ?? '--'} · 输出 ${this.renderStats?.filterFps ?? '--'}  ·  显示  屏 ${this.renderStats?.displayFps ?? '--'} · 估 ${this.renderStats?.estimatedDisplayFps ?? '--'}`)
+              .fontSize(10.5)
+              .lineHeight(13)
+              .fontColor('#EBFFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`视 ${this.renderStats?.videoBitrate ?? '--'} · 音 ${this.renderStats?.audioBitrate ?? '--'} · 丢 ${this.renderStats?.droppedFrames ?? 0}  ·  A4K ${anime4kLabel(this.anime4kPreset)}(${this.renderStats?.activeShaderCount ?? 0}) · 补帧${this.renderStats?.interpolationActive ? '已激活' : (this.interpolationMode !== 'off' ? '已开启' : '关闭')}`)
+              .fontSize(10.5)
+              .lineHeight(13)
+              .fontColor('#D9FFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           } else {
             Text(`${this.snapshot?.engineId === 'avplayer' ? 'AVPlayer' : '引擎'} · ${this.decodeText}`)
               .fontSize(11)
+              .lineHeight(13)
+              .fontWeight(FontWeight.Medium)
               .fontColor(Color.White)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text('性能统计仅 MPV 引擎提供')
-              .fontSize(11)
-              .fontColor('#CCFFFFFF')
+              .fontSize(10.5)
+              .lineHeight(13)
+              .fontColor('#D9FFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          if (this.systemPerf !== undefined) {
+            Row({ space: 8 }) {
+              Text(formatSystemPerfCpuLine(this.systemPerf))
+                .fontSize(10)
+                .lineHeight(13)
+                .fontColor('#EBFFFFFF')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(formatSystemPerfMemLine(this.systemPerf))
+                .fontSize(10)
+                .lineHeight(13)
+                .fontColor('#EBFFFFFF')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .padding({ top: 3 })
+            .margin({ top: 1 })
+            .border({ width: { top: 0.5 }, color: '#29FFFFFF' })
           }
         }
         .alignItems(HorizontalAlign.Start)
-        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .borderRadius(Tokens.radiusS)
+        .backgroundColor('#AD0B0F17')
       }
     }
     .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
       .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }).animation({ curve: Motion.springQuick })))
-    .layoutWeight(1)
+    .flexShrink(1)
     .hitTestBehavior(HitTestMode.None)
   }
 
@@ -897,8 +930,7 @@ export struct PlayerOverlay {
         Row() {
           this.renderStatsHud()
         }
-        .width('25%')
-        .constraintSize({ minWidth: 220, maxHeight: this.hudHeight(this.capsuleTop()) })
+        .constraintSize({ maxWidth: '38%', maxHeight: this.hudHeight(this.capsuleTop()) })
         .padding({ left: this.leftInsetVp + Tokens.space4, right: Tokens.space2 })
         .position({ left: 0, top: this.capsuleTop() })
         .clip(true)

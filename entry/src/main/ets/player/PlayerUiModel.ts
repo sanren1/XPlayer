@@ -4,7 +4,7 @@ import type { AudioChannelMode, AudioEffectPreset } from '../data/PreferencesMod
 export const DEFAULT_CONTROL_SLIDER_PERCENT: number = 50;
 
 export function supportsBackgroundPlayback(engineId: string | undefined): boolean {
-  return engineId === 'avplayer';
+  return engineId === 'avplayer' || engineId === 'mpv';
 }
 
 export function clampZoomScale(scale: number): number {
@@ -344,6 +344,28 @@ export interface MpvRenderStats {
   readonly hwdecCurrent: string;
   readonly activeShaderCount: number;
   readonly interpolationActive: boolean;
+  readonly gpuBackend?: string;
+}
+
+export interface SystemPerfStats {
+  readonly appCpuPercent: number;
+  readonly systemCpuPercent: number;
+  readonly gpuMemoryMb: number;
+  readonly rssMemoryMb: number;
+}
+
+function formatPerfMetric(value: number, unit: string): string {
+  return Number.isFinite(value) && value >= 0 ? `${Math.round(value)}${unit}` : '--';
+}
+
+export function formatSystemPerfCpuLine(perf: SystemPerfStats | undefined): string {
+  if (perf === undefined) return 'CPU 应用 -- · 系统 --';
+  return `CPU 应用 ${formatPerfMetric(perf.appCpuPercent, '%')} · 系统 ${formatPerfMetric(perf.systemCpuPercent, '%')}`;
+}
+
+export function formatSystemPerfMemLine(perf: SystemPerfStats | undefined): string {
+  if (perf === undefined) return '显存 -- · 内存 --';
+  return `显存 ${formatPerfMetric(perf.gpuMemoryMb, ' MB')} · 内存 ${formatPerfMetric(perf.rssMemoryMb, ' MB')}`;
 }
 
 export interface PlayerMenuState {

@@ -14,7 +14,8 @@ const enabled = withPreferences(DEFAULT_PREFERENCES, { backgroundPlayback: true 
 assert.equal(decodePreferences(encodePreferences(enabled)).settings.backgroundPlayback, true);
 assert.equal(withPreferences(enabled, { autoPlayNext: true }).backgroundPlayback, true);
 assert.equal(supportsBackgroundPlayback('avplayer'), true);
-assert.equal(supportsBackgroundPlayback('mpv'), false);
+assert.equal(supportsBackgroundPlayback('mpv'), true);
+assert.equal(supportsBackgroundPlayback('other'), false);
 
 const adapter = read('ets/player/PlayerAvSessionAdapter.ets');
 const ability = read('ets/entryability/EntryAbility.ets');
@@ -31,7 +32,8 @@ assert.match(adapter, /abilityBackground && this\.backgroundPlaying/);
 assert.match(adapter, /backgroundTaskId = \(await backgroundTaskManager\.startBackgroundRunning\(context, \['audioPlayback'\], this\.backgroundReopen\)\)\.continuousTaskId/);
 assert.match(adapter, /stopBackgroundRunning\(context, taskId\)/);
 assert.match(adapter, /async release\(\): Promise<void>[\s\S]*?await this\.stopBackgroundTask\(\)/);
-assert.match(settings, /SwitchRow\(\{ title: '后台继续播放', on: this\.backgroundPlayback,\s*isEnabled: supportsBackgroundPlayback\(ENGINES\[this\.engineIndex\]\),/);
+assert.match(settings, /SwitchRow\(\{ title: '后台继续播放', on: this\.backgroundPlayback,\s*isEnabled: supportsBackgroundPlayback\(ENGINES\[this\.engineIndex\]\) \}\)/);
+assert.doesNotMatch(settings, /仅 AVPlayer 支持/);
 assert.match(read('module.json5'), /"backgroundModes": \["dataTransfer", "audioPlayback"\]/);
 
 console.log('Background playback contracts passed.');

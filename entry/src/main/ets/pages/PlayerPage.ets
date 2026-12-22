@@ -49,6 +49,8 @@ import {
 } from '../player/TrackSubtitleModel';
 import { MpvTrackSnapshot, MpvTrackSubtitlePort } from '../player/MpvTrackSubtitlePort';
 import { Anime4kShaderFiles } from '../player/Anime4kShaderFiles';
+import { prepareMpvConfigDir } from '../player/MpvConfigFiles';
+import { sampleSystemPerf } from '../player/SystemPerfMonitor';
 import { anime4kLabel } from '../player/Anime4kShaderManager';
 import { PlayerState } from '../player/PlayerState';
 import {
@@ -76,6 +78,7 @@ import {
   snapSeekToChapter,
   stepBackMenu,
   supportsBackgroundPlayback,
+  SystemPerfStats,
   TapZone,
   toggleMenuRoot,
   VideoAspectMode,
@@ -119,6 +122,7 @@ import {
   DEFAULT_PREFERENCES,
   DeinterlaceMode,
   InterpolationMode,
+  mpvGpuContextValue,
   NETWORK_BUFFER_DEFAULT_MB,
   SUBTITLE_FONT_SIZE_DEFAULT,
   ToneMappingMode,
@@ -202,6 +206,8 @@ struct PlayerPage {
   @State private screenshotIncludeSubtitles: boolean = false;
   @State private showStatsOverlay: boolean = false;
   @State private renderStats: MpvRenderStats | undefined = undefined;
+  @State private systemPerf: SystemPerfStats | undefined = undefined;
+  private perfSampling: boolean = false;
   @State private subtitleFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
   @State private subtitlePos: number = 100;
   @State private subtitleAssOverride: boolean = false;
@@ -231,6 +237,7 @@ struct PlayerPage {
   @State private historyReselecting: boolean = false;
   @State private playlistBusy: boolean = false;
   @State private mpvSurfaceReady: boolean = false;
+  @State private mpvSurfaceEpoch: number = 0;
   @State private openingBoot: boolean = false;
   @State private bufferedMs: number = 0;
   @State private bufferSpeedText: string = '';
@@ -282,10 +289,23 @@ struct PlayerPage {
     (): string => this.avSurfaceId,
     (player: Player | undefined): void => {
       this.mpvSurfaceController = player;
+      if (player !== undefined) {
+        this.mpvSurfaceEpoch += 1;
+      }
       this.mpvSurfaceReady = player !== undefined;
       this.trackCommandPort.attachPlayer(player);
     },
-    (): void => this.trackCommandPort.releaseExternalAudio()
+    (): void => this.trackCommandPort.releaseExternalAudio(),
+    (): 'ohos' | 'ohosvk' => {
+      this.trackCommandPort.setGpuBackend(this.prefs.mpvGpuBackend);
+      return mpvGpuContextValue(this.prefs.mpvGpuBackend);
+    },
+    (): boolean => isPlayerAbilityBackground() && this.prefs.backgroundPlayback === true && !this.pipRequested,
+    (gpuContext: 'ohos' | 'ohosvk'): string | undefined => {
+      const hostContext: common.Context | undefined = this.getUIContext().getHostContext();
+      if (hostContext === undefined) return undefined;
+      return prepareMpvConfigDir((hostContext as common.UIAbilityContext).cacheDir, gpuContext);
+    }
   );
   private readonly presenter: ControllerPlayerPresenter = new ControllerPlayerPresenter(this.controller, this.injectedSystemControls);
   @State private routePlaylist: Array<MediaItem> = [];
@@ -390,7 +410,8 @@ struct PlayerPage {
           if (!this.canUseSystemPlayback() || !Number.isFinite(positionMs) || positionMs < 0) return;
           this.notifyMediaServerSeek(positionMs);
           void this.presenter.commitSeek(positionMs).catch((): void => {});
-        }
+        },
+        onAbilityBackgroundChange: (background: boolean): void => this.handleAbilityBackgroundChange(background)
       });
       this.shaderFiles = new Anime4kShaderFiles(ctx);
       this.preferencesLoaded = new PreferencesStore(ctx).load().then((loaded: PreferencesLoadResult): void => {
@@ -1008,6 +1029,18 @@ struct PlayerPage {
 
   private allowsBackgroundPlayback(state: PlayerState): boolean {
     return this.prefs.backgroundPlayback === true && supportsBackgroundPlayback(state.engineId) && !this.pipRequested;
+  }
+
+  private handleAbilityBackgroundChange(background: boolean): void {
+    if (this.teardownCompleted) return;
+    if (background) {
+      const state: PlayerState = this.controller.getState();
+      if (state.engineId === 'mpv' && this.allowsBackgroundPlayback(state)) {
+        this.controller.setBackgroundAudioOnly(true);
+      }
+    } else {
+      this.controller.setBackgroundAudioOnly(false);
+    }
   }
 
   private handlePlaybackEnded(state: PlayerState): void {
@@ -2191,11 +2224,17 @@ struct PlayerPage {
     this.stopStatsPolling();
     if (!this.showStatsOverlay || !this.pageActive || !this.pageShown) return;
     const phase = this.presentation.phase;
-    if (this.presentation.engineId !== 'mpv' || (phase !== 'playing' && phase !== 'paused' && phase !== 'buffering')) {
+    if (phase !== 'playing' && phase !== 'paused' && phase !== 'buffering') {
       this.renderStats = undefined;
       return;
     }
+    if (this.presentation.engineId !== 'mpv') {
+      this.renderStats = undefined;
+      void this.refreshSystemPerf();
+      return;
+    }
     this.renderStats = this.trackCommandPort.readRenderStats();
+    void this.refreshSystemPerf();
     if (phase === 'paused') return;
     this.statsTimerId = setInterval((): void => {
       if (!this.pageActive || !this.showStatsOverlay) {
@@ -2203,7 +2242,23 @@ struct PlayerPage {
         return;
       }
       this.renderStats = this.trackCommandPort.readRenderStats();
+      void this.refreshSystemPerf();
     }, 1000);
+  }
+
+  private async refreshSystemPerf(): Promise<void> {
+    if (this.perfSampling) return;
+    this.perfSampling = true;
+    try {
+      const perf: SystemPerfStats = await sampleSystemPerf();
+      if (this.showStatsOverlay && this.pageActive && this.pageShown) {
+        this.systemPerf = perf;
+      }
+    } catch (_) {
+      // Ignore sampling errors when system perf APIs are unavailable.
+    } finally {
+      this.perfSampling = false;
+    }
   }
 
   private stopStatsPolling(): void {
@@ -2211,6 +2266,7 @@ struct PlayerPage {
       clearInterval(this.statsTimerId);
       this.statsTimerId = undefined;
     }
+    this.systemPerf = undefined;
   }
 
   private seekPreviewText(targetMs: number, offsetMs: number, skipChapterTitle: boolean = false): string {
@@ -2381,11 +2437,13 @@ struct PlayerPage {
           .opacity(this.currentEngineId() === 'avplayer' ? 1 : 0)
       }
       if (this.currentEngineId() === 'mpv' && this.mpvSurfaceReady && this.mpvSurfaceController !== undefined) {
-        XComponent({ id: `player-mpv-surface-${this.presentation.engineId ?? 'opening'}`,
-          type: XComponentType.SURFACE, controller: this.mpvSurfaceController })
-          .width(this.surfaceWidth || '100%').height(this.surfaceHeight || '100%')
-          .scale({ x: this.pipLayout ? 1 : this.videoScale * this.zoomScale, y: this.pipLayout ? 1 : this.videoScale * this.zoomScale })
-          .translate({ x: this.pipLayout ? 0 : this.panX, y: this.pipLayout ? 0 : this.panY })
+        ForEach([this.mpvSurfaceEpoch], (epoch: number) => {
+          XComponent({ id: `player-mpv-surface-${epoch}`,
+            type: XComponentType.SURFACE, controller: this.mpvSurfaceController })
+            .width(this.surfaceWidth || '100%').height(this.surfaceHeight || '100%')
+            .scale({ x: this.pipLayout ? 1 : this.videoScale * this.zoomScale, y: this.pipLayout ? 1 : this.videoScale * this.zoomScale })
+            .translate({ x: this.pipLayout ? 0 : this.panX, y: this.pipLayout ? 0 : this.panY })
+        }, (epoch: number): string => `mpv-surface-${epoch}`)
       }
     }
     .width('100%').height('100%').backgroundColor(PLAYER_CANVAS).clip(true)
@@ -2549,6 +2607,7 @@ struct PlayerPage {
         interpolationMode: this.interpolationMode,
         showStatsOverlay: this.showStatsOverlay,
         renderStats: this.renderStats,
+        systemPerf: this.systemPerf,
         subtitleFontSize: this.subtitleFontSize,
         subtitlePos: this.subtitlePos,
         subtitleAssOverride: this.subtitleAssOverride,

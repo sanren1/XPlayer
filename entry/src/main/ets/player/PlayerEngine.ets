@@ -29,6 +29,10 @@ export interface PlayerEngine {
   setSpeed(rate: number): Promise<void>;
   /** Volume percentage (0..100 for AVPlayer); optional per engine. */
   setVolume?(percent: number): void;
+  /** Optional background audio-only mode (e.g. MPV vid=no when no surface is attached). */
+  setBackgroundAudioOnly?(enabled: boolean): void;
+  /** Optional check whether this engine instance can be reused for a fresh open. */
+  canReuseForOpen?(): boolean;
   stop(): Promise<void>;
   subscribe(listener: (update: EngineStateUpdate) => void): () => void;
   /** Must be idempotent and clean any fd for which source.closeFd is true. */

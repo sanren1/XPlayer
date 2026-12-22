@@ -154,6 +154,10 @@ export class PlayerController {
     this.activeEngine?.setVolume?.(bounded);
   }
 
+  setBackgroundAudioOnly(enabled: boolean): void {
+    this.activeEngine?.setBackgroundAudioOnly?.(enabled);
+  }
+
   stop(): Promise<void> {
     return this.enqueue(async (): Promise<void> => {
       this.ensureNotReleased();
@@ -207,6 +211,11 @@ export class PlayerController {
     resume: SwitchResumeState | undefined, initialPositionMs?: number): Promise<void> {
     const generation: number = this.nextGeneration();
     const openedPositionMs: number = resume === undefined ? (initialPositionMs ?? 0) : resume.positionMs;
+    const previousEngineId: PlayerEngineId | undefined = this.state.engineId;
+    const canReuse: boolean = resume === undefined && previousEngineId === engineId &&
+      this.activeEngine !== undefined && this.activeEngine.canReuseForOpen?.() === true;
+    let previousSource: OpenedMediaSource | undefined = undefined;
+    let previousSourceReleased: boolean = false;
     this.detachEngineSubscription();
     this.publish({
       phase: 'opening',
@@ -221,13 +230,25 @@ export class PlayerController {
       error: undefined
     });
     try {
-      await this.disposeCurrentSession();
-      const engine: PlayerEngine = this.engineFactory.create(engineId);
-      this.activeEngine = engine;
-      const source: OpenedMediaSource = await this.sourceResolver.resolve(media, engineId);
-      this.activeSource = source;
-      // Ownership of closeFd=true transfers at this call, including rejection.
-      await engine.open(source);
+      let engine: PlayerEngine;
+      if (canReuse && this.activeEngine !== undefined) {
+        engine = this.activeEngine;
+        previousSource = this.activeSource;
+        const source: OpenedMediaSource = await this.sourceResolver.resolve(media, engineId);
+        this.activeSource = source;
+        // Ownership of closeFd=true transfers at this call, including rejection.
+        await engine.open(source);
+        if (previousSource !== undefined && previousSource !== source && !previousSource.closeFd) {
+          previousSourceReleased = true;
+          try {
+            await this.sourceResolver.release(previousSource);
+          } catch (_) {
+            // Releasing the superseded source must not disrupt the reopened session.
+          }
+        }
+      } else {
+        engine = await this.openFreshEngine(media, engineId);
+      }
       if (this.volumePercent !== undefined) engine.setVolume?.(this.volumePercent);
       // Seek once after open and before the engine can publish ready to the page.
       if (resume === undefined && openedPositionMs > 0) await engine.seek(openedPositionMs);
@@ -252,16 +273,36 @@ export class PlayerController {
           this.state.playbackRate, this.state.mediaPlaybackInfo, this.state.outputInfo, undefined);
       }
     } catch (_) {
+      const sourceBeforeDispose: OpenedMediaSource | undefined = this.activeSource;
       try {
         await this.disposeCurrentSession();
       } catch (_) {
         // Preserve the original open/switch failure in public state.
+      }
+      if (previousSource !== undefined && !previousSourceReleased &&
+        previousSource !== sourceBeforeDispose && !previousSource.closeFd) {
+        try {
+          await this.sourceResolver.release(previousSource);
+        } catch (_) {
+          // Preserve the original open/switch failure in public state.
+        }
       }
       const operation: string = resume === undefined ? 'open' : 'switch';
       const code: string = resume === undefined ? 'OPEN_FAILED' : 'SWITCH_FAILED';
       this.publishFailure(operation, code, this.state.engineId);
       throw new Error(resume === undefined ? 'Player open failed' : 'Player engine switch failed');
     }
+  }
+
+  private async openFreshEngine(media: MediaItem, engineId: PlayerEngineId): Promise<PlayerEngine> {
+    await this.disposeCurrentSession();
+    const engine: PlayerEngine = this.engineFactory.create(engineId);
+    this.activeEngine = engine;
+    const source: OpenedMediaSource = await this.sourceResolver.resolve(media, engineId);
+    this.activeSource = source;
+    // Ownership of closeFd=true transfers at this call, including rejection.
+    await engine.open(source);
+    return engine;
   }
 
   private async disposeCurrentSession(): Promise<void> {

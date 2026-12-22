@@ -148,6 +148,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
 {
   const full = {
     schemaVersion: 2, defaultEngine: 'avplayer', decodeMode: 'hw',
+    mpvGpuBackend: 'vulkan',
     anime4kPreset: 'fast', interpolationMode: 'on',
     debandMode: 'low', toneMappingMode: 'bt.2390', deinterlaceMode: 'yes',
     enhanceSessionOnly: false, showStatsOverlay: true,

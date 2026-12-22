@@ -3,7 +3,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { AudioTrack, Player, SubtitleTrack, VideoTrack } from '@mpv-ohos/mpv-arkts';
 import {
   AppPreferences, AudioChannelMode, AudioEffectPreset, DebandMode, DecodeMode, DeinterlaceMode,
-  InterpolationMode, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode
+  InterpolationMode, MpvGpuBackend, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode
 } from '../data/PreferencesModel';
 import {
   audioDelaySeconds, clampAudioDelayMs, DEFAULT_MPV_VIDEO_COLOR, formatBitrate, formatMpvFps,
@@ -79,6 +79,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private videoName: string = '';
   private autoSubtitleFiles: Array<fileIo.File> = [];
   private preferredDecodeMode: DecodeMode = 'auto';
+  private gpuBackendLabel: string = 'OpenGL';
   private subtitleStylePrefs: AppPreferences | undefined = undefined;
   private pendingShaderPaths: Array<string> = [];
   private pendingInterpolation: InterpolationMode = 'off';
@@ -91,6 +92,10 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private playbackAudio: MpvPlaybackAudio = DEFAULT_MPV_PLAYBACK_AUDIO;
   private displayListening: boolean = false;
   private readonly onDisplayChange: Callback<number> = (_id: number): void => this.applyDisplayFpsOverride();
+
+  setGpuBackend(backend: MpvGpuBackend | undefined): void {
+    this.gpuBackendLabel = backend === 'vulkan' ? 'Vulkan' : 'OpenGL';
+  }
 
   setPreferredDecodeMode(mode: DecodeMode): void {
     this.preferredDecodeMode = mode;
@@ -496,7 +501,8 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       droppedFrames: dropped,
       hwdecCurrent: hwdec,
       activeShaderCount: shaderCount,
-      interpolationActive: interpActive
+      interpolationActive: interpActive,
+      gpuBackend: this.gpuBackendLabel
     };
   }
 

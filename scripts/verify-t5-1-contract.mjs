@@ -16,7 +16,7 @@ assert.match(mpv, /notifySurfaceController\(undefined\)/);
 assert.match(mpv, /if \(controller === undefined\) this\.surfaceControllerSink = undefined/);
 assert.match(factory, /new MpvPlayerEngine\(this\.mpvSurfaceControllerSink, this\.onMpvRelease/);
 assert.match(runtime, /mpvSurfaceControllerSink\?: MpvSurfaceControllerSink/);
-assert.match(runtime, /new DefaultPlayerEngineFactory\(surfaceIdProvider, mpvSurfaceControllerSink, onMpvRelease\)/);
+assert.match(runtime, /new DefaultPlayerEngineFactory\(surfaceIdProvider, mpvSurfaceControllerSink, onMpvRelease,\s*mpvGpuContextProvider, mpvBackgroundAudioOnlyProvider, mpvConfigDirProvider\)/);
 assert.match(controller, /previous\.media === undefined \|\| previous\.engineId === undefined/);
 assert.match(controller, /previous\.engineId === engineId && this\.activeEngine !== undefined/);
 assert.doesNotMatch(controller, /catch\s*\([^)]*\)\s*\{[^}]*switchEngine\(/);

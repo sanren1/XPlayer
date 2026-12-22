@@ -46,6 +46,7 @@ import {
   POSTER_DETAIL_BACKDROPS,
   POSTER_LANGUAGES,
   DECODE_MODES,
+  MPV_GPU_BACKENDS,
   LONG_PRESS_SPEEDS,
   NETWORK_BUFFER_DEFAULT_MB,
   NETWORK_BUFFER_OPTIONS,
@@ -66,6 +67,7 @@ import type {
   DecodeMode,
   DefaultEngine,
   DeinterlaceMode,
+  MpvGpuBackend,
   NetworkBufferOption,
   PreferencesPatch,
   SubtitleLanguagePreference,
@@ -135,6 +137,7 @@ export struct SettingsContent {
   @State correlationId: string = '';
   @State @Watch('emit') engineIndex: number = 0;
   @State @Watch('emit') decodeModeIndex: number = 0;
+  @State @Watch('emit') mpvGpuBackendIndex: number = 0;
   @State @Watch('emit') anime4kIndex: number = 0;
   @State @Watch('emit') interpolationOn: boolean = false;
   @State @Watch('emit') debandIndex: number = 0;
@@ -473,6 +476,8 @@ export struct SettingsContent {
     this.engineIndex = this.settings.defaultEngine === 'mpv' ? 1 : 0;
     const dmIdx: number = DECODE_MODES.indexOf(this.settings.decodeMode ?? 'auto');
     this.decodeModeIndex = dmIdx >= 0 ? dmIdx : 0;
+    const gpuIdx: number = MPV_GPU_BACKENDS.indexOf(this.settings.mpvGpuBackend ?? 'opengl');
+    this.mpvGpuBackendIndex = gpuIdx >= 0 ? gpuIdx : 0;
     const a4kIdx: number = ANIME4K_PRESETS.indexOf(this.settings.anime4kPreset ?? 'off');
     this.anime4kIndex = a4kIdx >= 0 ? a4kIdx : 0;
     this.interpolationOn = (this.settings.interpolationMode ?? 'off') === 'on';
@@ -563,6 +568,7 @@ export struct SettingsContent {
     if (this.syncing) return;
     const engine: DefaultEngine = ENGINES[this.engineIndex] ?? 'avplayer';
     const decodeMode: DecodeMode = DECODE_MODES[this.decodeModeIndex] ?? 'auto';
+    const mpvGpuBackend: MpvGpuBackend = MPV_GPU_BACKENDS[this.mpvGpuBackendIndex] ?? 'opengl';
     const anime4kPreset: Anime4kPreset = ANIME4K_PRESETS[this.anime4kIndex] ?? 'off';
     const debandMode: DebandMode = DEBAND_MODES[this.debandIndex] ?? 'off';
     const toneMappingMode: ToneMappingMode = TONE_MAPPING_MODES[this.toneMappingIndex] ?? 'auto';
@@ -580,6 +586,7 @@ export struct SettingsContent {
       [SUBTITLE_LANGUAGES[this.subLang0], SUBTITLE_LANGUAGES[this.subLang1], SUBTITLE_LANGUAGES[this.subLang2]];
     if (engine === this.settings.defaultEngine &&
       decodeMode === (this.settings.decodeMode ?? 'auto') &&
+      mpvGpuBackend === (this.settings.mpvGpuBackend ?? 'opengl') &&
       anime4kPreset === (this.settings.anime4kPreset ?? 'off') &&
       this.interpolationOn === ((this.settings.interpolationMode ?? 'off') === 'on') &&
       debandMode === (this.settings.debandMode ?? 'off') &&
@@ -618,6 +625,7 @@ export struct SettingsContent {
     this.onChange(withPreferences(this.settings, {
       defaultEngine: engine,
       decodeMode,
+      mpvGpuBackend,
       anime4kPreset,
       interpolationMode: this.interpolationOn ? 'on' : 'off',
       debandMode,
@@ -755,6 +763,7 @@ export struct SettingsContent {
       PlaybackSettingsPage({
         engineIndex: this.engineIndex,
         decodeModeIndex: this.decodeModeIndex,
+        mpvGpuBackendIndex: this.mpvGpuBackendIndex,
         remember: this.remember,
         autoPlayNext: this.autoPlayNext,
         backgroundPlayback: this.backgroundPlayback,

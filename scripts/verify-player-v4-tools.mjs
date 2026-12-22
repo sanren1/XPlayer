@@ -78,12 +78,12 @@ assert.match(overlay, /private prioritizeHudActions\(\)[\s\S]*?this\.bottomHudTo
 assert.match(overlay, /showsLoading\(this\.phase\) && this\.prioritizeHudActions\(\)[\s\S]*?PlayerLoadingRing\(\{ compact: true \}\)/);
 assert.match(overlay, /private hudHeight\(top: number\)[\s\S]*?halfHeight === 0 \|\| this\.prioritizeHudActions\(\) \? this\.bottomHudTop\(\)[\s\S]*?Math\.min\(centerEdge, this\.bottomHudTop\(\)\) - top/);
 assert.match(overlay, /Scroll\(\) \{[\s\S]*?\.constraintSize\(\{ maxHeight: this\.hudHeight\(this\.capsuleTop\(\)\) \}\)/);
-assert.match(overlay, /\.constraintSize\(\{ minWidth: 220, maxHeight: this\.hudHeight\(this\.capsuleTop\(\)\) \}\)[\s\S]*?\.clip\(true\)\s*\.hitTestBehavior\(HitTestMode\.None\)/);
+assert.match(overlay, /\.constraintSize\(\{ maxWidth: '38%', maxHeight: this\.hudHeight\(this\.capsuleTop\(\)\) \}\)[\s\S]*?\.clip\(true\)\s*\.hitTestBehavior\(HitTestMode\.None\)/);
 assert.match(hud, /if \(!short\) \{\s*this\.introHud\(\)[\s\S]*?this\.abLoopA >= 0[\s\S]*?this\.zoomHudVisible[\s\S]*?if \(short\) \{\s*this\.introHud\(\)[\s\S]*?this\.speedBoost/);
 assert.doesNotMatch(hud, /\.position\(/);
 assert.match(overlay, /this\.topHudCapsules\(this\.prioritizeHudActions\(\) \|\|\s*this\.hudHeight\(this\.capsuleTop\(\)\) < 2 \* CONTROL_TARGET_VP \+ Tokens\.space2\)\s*if \(compactBottomBar[\s\S]*?this\.renderStatsHud\(\)/);
 assert.match(overlay, /\.hitTestBehavior\(this\.hasHudActions\(\) \? HitTestMode\.Transparent : HitTestMode\.None\)/);
-assert.match(overlay, /if \(!compactBottomBar\(this\.widthVp\) && this\.showStatsOverlay[\s\S]*?\.width\('25%'\)[\s\S]*?top: this\.capsuleTop\(\)/);
+assert.match(overlay, /if \(!compactBottomBar\(this\.widthVp\) && this\.showStatsOverlay[\s\S]*?\.constraintSize\(\{ maxWidth: '38%', maxHeight: this\.hudHeight\(this\.capsuleTop\(\)\) \}\)[\s\S]*?top: this\.capsuleTop\(\)/);
 assert.match(overlay, /\.width\(compactBottomBar\(this\.widthVp\) \?\s*Math\.min\(320,[\s\S]*?: '50%'\)/);
 assert.match(overlay, /if \(!this\.ended && this\.osdText\.length > 0 && !this\.speedBoost && !this\.prioritizeHudActions\(\)\) \{\s*Row\(\) \{\s*PlayerHudSurface\(/);
 assert.match(overlay, /private renderStatsHud\(\) \{\s*Column\(\) \{\s*PlayerHudSurface\(/);

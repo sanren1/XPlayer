@@ -72,7 +72,7 @@ assert.doesNotMatch(trackPort, /setProperty\('audio-channels', 'stereo'\)/);
 assert.match(mpv, /notifySurfaceController\(this\.player\)/);
 assert.match(mpv, /notifySurfaceController\(undefined\)/);
 assert.match(mpv, /hasNativeSurfaceAttached\(\)/);
-assert.match(mpv, /if \(!this\.mpvReady[\s\S]*hasNativeSurfaceAttached\(\)/);
+assert.match(mpv, /if \(!this\.mpvReady[\s\S]*const surfaceReady: boolean = this\.player\.hasNativeSurfaceAttached\(\) \|\| this\.backgroundAudioOnly;\s*if \(!surfaceReady\) return;/);
 assert.match(mpv, /this\.player\.open\(new Media\(uri\), false\)/);
 assert.doesNotMatch(mpv, /setInterval|while\s*\(|sleep\(/);
 

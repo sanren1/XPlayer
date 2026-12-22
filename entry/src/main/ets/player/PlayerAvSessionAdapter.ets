@@ -12,6 +12,7 @@ export function setPlayerAbilityBackground(background: boolean): void {
   if (abilityBackground === background) return;
   abilityBackground = background;
   currentAdapter?.syncBackground();
+  currentAdapter?.notifyAbilityBackgroundChange(background);
 }
 
 export function isPlayerAbilityBackground(): boolean { return abilityBackground; }
@@ -22,6 +23,7 @@ export interface AvSessionControlHandlers {
   onPlayNext: () => void;
   onPlayPrevious: () => void;
   onSeek: (positionMs: number) => void;
+  onAbilityBackgroundChange?: (background: boolean) => void;
 }
 
 function playbackState(mode: AvSessionPlayState): avSession.PlaybackState {
@@ -52,10 +54,12 @@ export class PlayerAvSessionAdapter {
   private backgroundModeEnabled: boolean = false;
   private backgroundTaskId: number | undefined = undefined;
   private backgroundReopen: WantAgent | undefined = undefined;
+  private onAbilityBackgroundChange: ((background: boolean) => void) | undefined = undefined;
 
   async start(context: common.UIAbilityContext, handlers: AvSessionControlHandlers): Promise<void> {
     if (this.released || this.starting !== undefined) return;
     this.context = context;
+    this.onAbilityBackgroundChange = handlers.onAbilityBackgroundChange;
     currentAdapter = this;
     this.starting = this.createSession(context, handlers);
     await this.starting;
@@ -104,6 +108,11 @@ export class PlayerAvSessionAdapter {
     if (!this.backgroundAllowed && !this.backgroundModeEnabled && this.backgroundTaskId === undefined) return;
     this.backgroundDirty = true;
     this.flush();
+  }
+
+  notifyAbilityBackgroundChange(background: boolean): void {
+    if (this.released) return;
+    this.onAbilityBackgroundChange?.(background);
   }
 
   updatePlaybackState(phase: string, positionMs: number, speed: number): void {
@@ -199,6 +208,7 @@ export class PlayerAvSessionAdapter {
   async release(): Promise<void> {
     if (this.released) return;
     this.released = true;
+    this.onAbilityBackgroundChange = undefined;
     if (currentAdapter === this) currentAdapter = undefined;
     await this.starting;
     await this.writing;

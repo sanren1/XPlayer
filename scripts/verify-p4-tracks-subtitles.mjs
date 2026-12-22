@@ -266,8 +266,8 @@ assert.ok(/## P4：音轨和字幕[\s\S]*?真实 AVPlayer\/MPV 轨道发现[\s\S
 
 const protectedHashes = new Map([
   ['../entry/src/main/ets/diagnostics/PlaybackDiagnostics.ets', 'B5EBBFD37FF3E8184752745D0FFE55473B8EAAEA5D1B0AD7598800569A55B5A4'],
-  ['../entry/src/main/ets/player/PlayerController.ets', 'D0E305335A1ACE79ACECFC6B68641FB20C33230A00053FD455CAF166F589FDB7'],
-  ['../entry/src/main/ets/player/PlayerEngine.ets', '2FD1978FA7EF4F7E9E4CC4A9C6430D6ED6637C8757FC05453DECD4A818852D3E'],
+  ['../entry/src/main/ets/player/PlayerController.ets', '2EC9FDBCE08F926B1E6F490ADDA0E49F273A401F4884D9AF54129E7AFC9BBFB6'],
+  ['../entry/src/main/ets/player/PlayerEngine.ets', '73CA64DEBDA8CA6D4ACB73862D5852B5E675C527A71904788F5F3A0B79E12C00'],
   ['../entry/src/main/ets/player/PlayerState.ets', '8969BC4599C2C587BBAD06E38FAB3BCBB717A6741C7B143A7B63DA6545314CEE'],
   ['../entry/src/main/ets/media/HomeMediaRepository.ets', 'AFF7A35FDD9170AAB8CB05582A77657138E4FA08CE16E11B59D04FAB23DE37A5'],
   ['../entry/src/main/ets/media/MediaItem.ets', 'E26F029DFAA064AF244D50CD5FBDF3F87BEC3CD8CDC82903B12D1F84192881D2'],
