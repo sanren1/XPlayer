@@ -15,44 +15,58 @@ export class Anime4kShaderFiles {
   async resolveShaderPaths(preset: Anime4kPreset): Promise<Array<string>> {
     const names: ReadonlyArray<string> = anime4kShadersForPreset(preset);
     if (names.length === 0) return [];
-    const dir: string = await this.ensureExtracted(names);
-    const cleanDir: string = dir.endsWith('/') ? dir.slice(0, -1) : dir;
-    return names.map((name: string): string => `${cleanDir}/${name}`);
+    const relPaths: Array<string> = names.map((name: string): string => this.relativeShaderPath(name));
+    const rootDir: string = await this.ensureExtracted(relPaths);
+    const cleanDir: string = rootDir.endsWith('/') ? rootDir.slice(0, -1) : rootDir;
+    return relPaths.map((relPath: string): string => `${cleanDir}/${relPath}`);
   }
 
   async resolveShaderList(preset: Anime4kPreset): Promise<string> {
     const names: ReadonlyArray<string> = anime4kShadersForPreset(preset);
     if (names.length === 0) return '';
-    const dir: string = await this.ensureExtracted(names);
-    return joinMpvShaderList(dir, names);
+    const relPaths: Array<string> = names.map((name: string): string => this.relativeShaderPath(name));
+    const rootDir: string = await this.ensureExtracted(relPaths);
+    return joinMpvShaderList(rootDir, relPaths);
   }
 
-  private async ensureExtracted(names: ReadonlyArray<string>): Promise<string> {
-    const targetDir: string = `${this.context.cacheDir}/shaders/anime4k`;
+  private relativeShaderPath(name: string): string {
+    return name.indexOf('/') >= 0 ? name : `anime4k/${name}`;
+  }
+
+  private ensureDir(dirPath: string): void {
     try {
-      if (!fs.accessSync(targetDir)) {
-        fs.mkdirSync(targetDir, true);
+      if (!fs.accessSync(dirPath)) {
+        fs.mkdirSync(dirPath, true);
       }
     } catch (_) {
       try {
-        fs.mkdirSync(targetDir, true);
+        fs.mkdirSync(dirPath, true);
       } catch (_) {
         // Directory already exists.
       }
     }
-    for (const name of names) {
-      const dstPath: string = `${targetDir}/${name}`;
+  }
+
+  private async ensureExtracted(relPaths: ReadonlyArray<string>): Promise<string> {
+    const rootDir: string = `${this.context.cacheDir}/shaders`;
+    this.ensureDir(rootDir);
+    for (const relPath of relPaths) {
+      const dstPath: string = `${rootDir}/${relPath}`;
+      const slashIndex: number = dstPath.lastIndexOf('/');
+      if (slashIndex > 0) {
+        this.ensureDir(dstPath.slice(0, slashIndex));
+      }
+      const raw: Uint8Array = await this.context.resourceManager.getRawFileContent(`shaders/${relPath}`);
       let valid: boolean = false;
       try {
         if (fs.accessSync(dstPath)) {
           const stat: fs.Stat = fs.statSync(dstPath);
-          valid = stat.size > 0;
+          valid = stat.size === raw.byteLength;
         }
       } catch (_) {
         valid = false;
       }
       if (valid) continue;
-      const raw: Uint8Array = await this.context.resourceManager.getRawFileContent(`shaders/anime4k/${name}`);
       const exact: ArrayBuffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
       const file: fs.File = fs.openSync(dstPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       try {
@@ -61,7 +75,7 @@ export class Anime4kShaderFiles {
         fs.closeSync(file);
       }
     }
-    this.extractedDir = targetDir;
+    this.extractedDir = rootDir;
     return this.extractedDir;
   }
 }

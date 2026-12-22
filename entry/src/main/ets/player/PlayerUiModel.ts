@@ -306,7 +306,9 @@ export function snapSeekToChapter(
   durationMs: number,
   chapters: ReadonlyArray<PlayerChapter>,
   trackWidthVp: number,
-  thresholdVp: number = 10
+  thresholdVp: number = 10,
+  currentSnappedIndex: number = -1,
+  exitThresholdVp: number = 16
 ): ChapterSnapResult {
   if (durationMs <= 0 || chapters.length === 0) {
     return { timeMs: Math.max(0, Math.min(durationMs, targetMs)) };
@@ -314,6 +316,18 @@ export function snapSeekToChapter(
   const thresholdMs: number = trackWidthVp > 0
     ? (thresholdVp / trackWidthVp) * durationMs
     : Math.min(15000, Math.max(2000, durationMs * 0.015));
+  const exitThresholdMs: number = trackWidthVp > 0
+    ? (exitThresholdVp / trackWidthVp) * durationMs
+    : thresholdMs * 1.6;
+  if (currentSnappedIndex >= 0) {
+    const currentChapter: PlayerChapter | undefined = chapters.find(
+      (chapter: PlayerChapter): boolean =>
+        chapter.index === currentSnappedIndex && chapter.timeMs >= 0 && chapter.timeMs < durationMs
+    );
+    if (currentChapter !== undefined && Math.abs(currentChapter.timeMs - targetMs) <= exitThresholdMs) {
+      return { timeMs: currentChapter.timeMs, snappedChapter: currentChapter };
+    }
+  }
   let best: PlayerChapter | undefined = undefined;
   let bestDist: number = Number.POSITIVE_INFINITY;
   for (let i: number = 0; i < chapters.length; i++) {

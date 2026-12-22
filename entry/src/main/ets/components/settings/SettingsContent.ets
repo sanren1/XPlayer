@@ -9,7 +9,7 @@ import { AboutSettingsPage } from './pages/AboutSettingsPage';
 import { BtSettingsPage } from './pages/BtSettingsPage';
 import { DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
 import { common } from '@kit.AbilityKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
 import { PlaybackHistoryStore } from '../../data/PlaybackHistory';
 import { BtProgressStore } from '../../data/BtProgressStore';
@@ -57,6 +57,7 @@ import {
   withPreferences
 } from '../../data/PreferencesModel';
 import { PLAYBACK_SPEEDS } from '../../player/PlayerUiModel';
+import { clearSubtitleFonts, importSubtitleFont } from '../../player/SubtitleFontFiles';
 import type {
   Anime4kPreset,
   AppPreferences,
@@ -165,6 +166,8 @@ export struct SettingsContent {
   @State @Watch('emit') subBorderSize: number = 2;
   @State @Watch('emit') subBorderColor: string = '#000000';
   @State @Watch('emit') subShadowOffset: number = 1;
+  @State @Watch('emit') subFontName: string = '';
+  @State @Watch('emit') subCustomFontFile: string = '';
   @State @Watch('emitAudioPriority') audioLang0: number = 0;
   @State @Watch('emitAudioPriority') audioLang1: number = 0;
   @State @Watch('emitAudioPriority') audioLang2: number = 0;
@@ -516,6 +519,8 @@ export struct SettingsContent {
     this.subBorderSize = this.settings.subtitleBorderSize ?? 2;
     this.subBorderColor = this.settings.subtitleBorderColor ?? '#000000';
     this.subShadowOffset = this.settings.subtitleShadowOffset ?? 1;
+    this.subFontName = this.settings.subtitleFontName ?? '';
+    this.subCustomFontFile = this.settings.subtitleCustomFontFile ?? '';
     const audioPriority: ReadonlyArray<string> | undefined = this.settings.audioLanguagePriority;
     const subtitlePriority: ReadonlyArray<string> | undefined = this.settings.subtitleLanguagePriority;
     this.audioLang0 = levelIndex(audioPriority, 0, AUDIO_LANGUAGES);
@@ -614,6 +619,8 @@ export struct SettingsContent {
       this.subBorderSize === (this.settings.subtitleBorderSize ?? 2) &&
       this.subBorderColor === (this.settings.subtitleBorderColor ?? '#000000') &&
       this.subShadowOffset === (this.settings.subtitleShadowOffset ?? 1) &&
+      this.subFontName === (this.settings.subtitleFontName ?? '') &&
+      this.subCustomFontFile === (this.settings.subtitleCustomFontFile ?? '') &&
       samePriority(this.settings.audioLanguagePriority, audioLanguagePriority) &&
       samePriority(this.settings.subtitleLanguagePriority, subtitleLanguagePriority) &&
       this.posterWall === (this.settings.posterWallEnabled ?? false) &&
@@ -653,6 +660,8 @@ export struct SettingsContent {
       subtitleBorderSize: this.subBorderSize,
       subtitleBorderColor: this.subBorderColor,
       subtitleShadowOffset: this.subShadowOffset,
+      subtitleFontName: this.subFontName,
+      subtitleCustomFontFile: this.subCustomFontFile,
       audioLanguagePriority,
       subtitleLanguagePriority,
       posterWallEnabled: this.posterWall,
@@ -682,6 +691,47 @@ export struct SettingsContent {
     this.subBorderColor = '#000000';
     this.subShadowOffset = 1;
     promptAction.showToast({ message: '已恢复默认字幕样式' });
+  }
+
+  private async pickSubtitleFont(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const ctx: common.UIAbilityContext = host as common.UIAbilityContext;
+    try {
+      const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      options.fileSuffixFilters = ['字体文件|.ttf,.otf,.ttc'];
+      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const selectedUris: Array<string> = await documentPicker.select(options);
+      if (selectedUris.length === 0 || selectedUris[0].length === 0) return;
+      const savedFile: string | undefined = importSubtitleFont(ctx.filesDir, selectedUris[0]);
+      if (savedFile === undefined) {
+        promptAction.showToast({ message: '字体导入失败' });
+        return;
+      }
+      const displayName: string = savedFile.replace(/\.(ttf|otf|ttc)$/i, '').trim() || savedFile;
+      this.syncing = true;
+      this.subCustomFontFile = savedFile;
+      this.subFontName = displayName;
+      this.syncing = false;
+      this.emit();
+      promptAction.showToast({ message: `已设置字体：${displayName}` });
+    } catch (_) {
+      promptAction.showToast({ message: '字体导入失败' });
+    }
+  }
+
+  private resetSubtitleFont(): void {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host !== undefined) {
+      clearSubtitleFonts((host as common.UIAbilityContext).filesDir);
+    }
+    this.syncing = true;
+    this.subCustomFontFile = '';
+    this.subFontName = '';
+    this.syncing = false;
+    this.emit();
+    promptAction.showToast({ message: '已恢复默认字体' });
   }
 
   private confirmResetDefaults(): void {
@@ -811,6 +861,7 @@ export struct SettingsContent {
         subBorderSize: this.subBorderSize,
         subBorderColor: this.subBorderColor,
         subShadowOffset: this.subShadowOffset,
+        subFontName: this.subFontName,
         subLang0: this.subLang0,
         subLang1: this.subLang1,
         subLang2: this.subLang2,
@@ -819,6 +870,8 @@ export struct SettingsContent {
         bottomClearance: this.bottomClearance,
         onChoice: this.onChoice,
         onSection: this.onSection,
+        onPickFont: (): void => { void this.pickSubtitleFont(); },
+        onResetFont: (): void => { this.resetSubtitleFont(); },
         confirmResetStyle: (): void => {
           this.openConfirmation('恢复默认字幕样式？', (): void => { this.resetSubtitleStyle(); }, '恢复');
         },

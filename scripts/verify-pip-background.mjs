@@ -41,7 +41,7 @@ assert.deepEqual(pipContentSize('unknown', 'unknown'), { width: 1920, height: 10
 assert.deepEqual(pipContentSize(1920, 'unknown'), { width: 1920, height: 1080 });
 assert.deepEqual(pipContentSize(1920, 800), { width: 1920, height: 800 });
 assert.deepEqual(pipContentSize(720, 1280), { width: 720, height: 1280 });
-assert.match(page, /if \(active\) \{\s*this\.preparePip\(this\.controller\.getState\(\)\)/);
+assert.match(page, /if \(active\) \{\s*(?:if \(this\.currentEngineId\(\) === 'mpv'\) this\.trackCommandPort\.resetVideoZoomPan\(\);\s*)?this\.preparePip\(this\.controller\.getState\(\)\)/);
 assert.match(page, /onRestore: \(\) => \{\s*if \(!this.teardownCompleted\) this.pipActive = false;/);
 const source = stripTypeScriptTypes(ctl.replace(/^import .*$/gm, ''));
 const { PlayerPipController } = await import('data:text/javascript,' + encodeURIComponent(source));
@@ -61,5 +61,7 @@ assert.deepEqual(sizes, [[720, 1280], [1920, 800], [720, 1280], [1920, 800]]);
 assert.match(page, /pipContentSize\(state\.mediaPlaybackInfo\.videoWidthPx/);
 assert.match(page, /this\.pipRequested = true;\s*this\.pipLayout = true;/);
 assert.match(page, /this\.pipLayout = active;/);
-assert.equal((page.match(/scale\(\{ x: this\.pipLayout \? 1 : this\.videoScale \* this\.zoomScale/g) ?? []).length, 2);
-assert.equal((page.match(/translate\(\{ x: this\.pipLayout \? 0 : this\.panX/g) ?? []).length, 2);
+assert.equal((page.match(/scale\(\{ x: this\.pipLayout \? 1 : this\.videoScale \* this\.zoomScale \* this\.mirrorScaleX\(\)/g) ?? []).length, 1);
+assert.equal((page.match(/scale\(\{ x: this\.pipLayout \? 1 : this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.mirrorScaleY\(\) \}\)/g) ?? []).length, 1);
+assert.equal((page.match(/translate\(\{ x: this\.pipLayout \? 0 : this\.panX/g) ?? []).length, 1);
+assert.equal((page.match(/translate\(\{ x: 0, y: 0 \}\)/g) ?? []).length, 1);

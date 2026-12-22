@@ -32,7 +32,7 @@ assert.doesNotMatch(ui, /READ_IMAGEVIDEO|ACCESS_USER_FULL_DISK|PhotoAccessHelper
 
 // The home never drives a player engine directly: no AVPlayer/mpv imports, no controller, no engine switch.
 assert.doesNotMatch(ui, /@ohos\.multimedia\.media|@kit\.MediaKit|(?:from\s*|import\s*|import\s*\(\s*)['"]@mpv-ohos\/mpv-arkts['"]|PlayerController|PlayerEngineFactory|new Player\(/);
-assert.deepEqual([...ui.matchAll(/from '[^']*\/player\/([^']+)'/g)].map((m) => m[1]), ['PlayerEngine', 'PlayerEngine', 'PlayerUiModel', 'PlayerUiModel']); // HomePage and HomePlayback (PlayerEngineId)
+assert.deepEqual([...ui.matchAll(/from '[^']*\/player\/([^']+)'/g)].map((m) => m[1]), ['PlayerEngine', 'PlayerEngine', 'PlayerUiModel', 'SubtitleFontFiles', 'PlayerUiModel']); // HomePage, HomePlayback (PlayerEngineId) and SettingsContent (SubtitleFontFiles)
 assert.match(home, /import \{ PlayerEngineId \} from '\.\.\/player\/PlayerEngine'/);
 assert.doesNotMatch(ui, /switchEngine\(|auto\w*Fallback|autoPlay(?!Next)/i, 'no silent engine fallback from the home');
 assert.match(home, /onPlay: \(p: string\) => this\.play\(p, this\.settings\.defaultEngine\)/);

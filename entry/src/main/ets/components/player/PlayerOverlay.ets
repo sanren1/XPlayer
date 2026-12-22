@@ -166,6 +166,7 @@ export struct PlayerOverlay {
   @Prop colorTag: string = '';
   @Prop audioBadge: string = '';
   @Prop chapters: ReadonlyArray<PlayerChapter> = [];
+  @Prop @Watch('onSnappedChapterChanged') snappedChapterIndex: number = -1;
   onSelectChapter: (index: number) => void = () => {};
   @Prop introOutro: IntroOutro | undefined = undefined;
   onIntroOutro: (kind: 'intro' | 'outro', clear: boolean) => void = () => {};
@@ -233,15 +234,23 @@ export struct PlayerOverlay {
   @Prop subtitlePos: number = 100;
   @Prop subtitleAssOverride: boolean = false;
   @Prop subtitleCodepage: string = 'auto';
+  @Prop subtitleFontName: string = '';
   @Prop secondarySubtitleTrackId: string | null = null;
   @Prop @Watch('syncAutoNext') ended: boolean = false;
   @Prop @Watch('syncAutoNext') autoNext: boolean = false;
   @State private autoNextLeft: number = 0;
   private autoNextTimer: number = -1;
   @State private boostOpacity: number = 1;
+  @State private osdSnapScale: number = 1;
+  private osdSnapTimer: number = -1;
   @State private widthVp: number = initialWidthVp();
   @State private heightVp: number = 0;
   @State private sliderWidthVp: number = 0;
+  @State private magnetPullVp: number = 0;
+  @State private thumbSnapAnimating: boolean = false;
+  private touchDownX: number = 0;
+  private touchMoved: boolean = false;
+  private thumbAnimTimer: number = -1;
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
 
@@ -279,6 +288,7 @@ export struct PlayerOverlay {
   onSetAbA: () => void = () => {};
   onSetAbB: () => void = () => {};
   onFrameStep: (forward: boolean) => void = () => {};
+  onSeekSubtitleLine: (delta: -1 | 1) => void = () => {};
   onCaptureScreenshot: () => void = () => {};
   onClearAb: () => void = () => {};
   onResetZoom: () => void = () => {};
@@ -288,6 +298,8 @@ export struct PlayerOverlay {
   onDisableSubtitle: () => void = () => {};
   onSelectSecondarySubtitle: (id: string | null) => void = () => {};
   onPickExternalSubtitle: () => void = () => {};
+  onPickSubtitleFont: () => void = () => {};
+  onResetSubtitleFont: () => void = () => {};
   onAdjustSubtitleDelay: (delayMs: number) => void = () => {};
   onAdjustSubtitleScale: (scalePercent: number) => void = () => {};
   onAdjustSubtitleFontSize: (fontSize: number) => void = () => {};
@@ -344,10 +356,62 @@ export struct PlayerOverlay {
   }
 
 
+  private isChapterSnapped(chapter: PlayerChapter): boolean {
+    return this.snappedChapterIndex === chapter.index;
+  }
+
   private isChapterHighlighted(chapter: PlayerChapter): boolean {
     if (this.snapshot?.isSeeking !== true) return false;
     const pos: number = this.currentPositionMs();
     return pos === chapter.timeMs || activeChapterIndex(this.chapters, pos) === chapter.index;
+  }
+
+  private isThumbSeeking(): boolean {
+    return this.snapshot?.isSeeking === true;
+  }
+
+  private isThumbSnapped(): boolean {
+    return this.snappedChapterIndex >= 0;
+  }
+
+  private thumbWidthVp(): number {
+    if (this.isThumbSnapped()) return 17;
+    return this.isThumbSeeking() ? 22 : 14;
+  }
+
+  private thumbHeightVp(): number {
+    return this.isThumbSnapped() ? 17 : 14;
+  }
+
+  private thumbBgColor(): ResourceColor {
+    if (this.isThumbSnapped()) return '#CCFFFFFF';
+    return this.isThumbSeeking() ? '#A6FFFFFF' : '#FFFFFF';
+  }
+
+  private thumbBorder(): BorderOptions {
+    if (this.isThumbSnapped()) return { width: 0.5, color: '#66FFFFFF' };
+    if (this.isThumbSeeking()) return { width: 0.5, color: '#4DFFFFFF' };
+    return { width: 0, color: Color.Transparent };
+  }
+
+  private thumbBackdropBlur(): number {
+    return this.isThumbSnapped() || this.isThumbSeeking() ? 8 : 0;
+  }
+
+  private thumbShadow(): ShadowOptions {
+    if (this.isThumbSnapped()) {
+      return { radius: 10, color: '#665CA8FF', offsetX: 0, offsetY: 0 };
+    }
+    if (this.isThumbSeeking()) {
+      return { radius: 6, color: '#3D000000', offsetX: 0, offsetY: 1 };
+    }
+    return { radius: 5, color: '#38000000', offsetX: 0, offsetY: 1 };
+  }
+
+  private displayRatio(): number {
+    const dur: number = this.durationMs();
+    if (dur <= 0) return 0;
+    return Math.max(0, Math.min(1, this.currentPositionMs() / dur));
   }
 
   /** Clean, bold, bare icon-only player control button (no circular backdrop). */
@@ -403,6 +467,7 @@ export struct PlayerOverlay {
       subtitlePos: this.subtitlePos,
       subtitleAssOverride: this.subtitleAssOverride,
       subtitleCodepage: this.subtitleCodepage,
+      subtitleFontName: this.subtitleFontName,
       secondarySubtitleTrackId: this.secondarySubtitleTrackId,
       onSelectTrack: (id: string) => this.onSelectSubtitle(id),
       onDisableSubtitle: () => this.onDisableSubtitle(),
@@ -410,6 +475,8 @@ export struct PlayerOverlay {
       onOpenSubPage: (p: PlayerMenuSubPage) => this.onOpenSubPage(p),
       onStepBack: () => this.onStepBackMenu(),
       onPickExternal: () => this.onPickExternalSubtitle(),
+      onPickFont: () => this.onPickSubtitleFont(),
+      onResetFont: () => this.onResetSubtitleFont(),
       onAdjustDelay: (ms: number) => this.onAdjustSubtitleDelay(ms),
       onAdjustScale: (pct: number) => this.onAdjustSubtitleScale(pct),
       onAdjustFontSize: (size: number) => this.onAdjustSubtitleFontSize(size),
@@ -588,6 +655,7 @@ export struct PlayerOverlay {
       onSetAbB: () => this.onSetAbB(),
       onClearAb: () => this.onClearAb(),
       onFrameStep: (forward: boolean) => this.onFrameStep(forward),
+      onSeekSubtitleLine: (delta: -1 | 1) => this.onSeekSubtitleLine(delta),
       onCaptureScreenshot: () => this.onCaptureScreenshot(),
       onStartPip: () => this.onStartPip(),
       playbackRate: this.snapshot?.playbackRate ?? 1,
@@ -644,7 +712,31 @@ export struct PlayerOverlay {
     }, 1000);
   }
 
-  aboutToDisappear(): void { clearTimeout(this.zoomHudTimer); clearInterval(this.autoNextTimer); }
+  onSnappedChapterChanged(): void {
+    clearTimeout(this.osdSnapTimer);
+    clearTimeout(this.thumbAnimTimer);
+    this.thumbSnapAnimating = true;
+    this.thumbAnimTimer = setTimeout((): void => {
+      this.thumbSnapAnimating = false;
+    }, 180);
+    if (this.snappedChapterIndex >= 0) {
+      this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+        this.osdSnapScale = 1.07;
+      });
+      this.osdSnapTimer = setTimeout((): void => {
+        this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+          this.osdSnapScale = 1;
+        });
+      }, 120);
+    } else {
+      this.magnetPullVp = 0;
+      this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+        this.osdSnapScale = 1;
+      });
+    }
+  }
+
+  aboutToDisappear(): void { clearTimeout(this.zoomHudTimer); clearTimeout(this.osdSnapTimer); clearTimeout(this.thumbAnimTimer); clearInterval(this.autoNextTimer); }
 
   private popupEffect(): BackgroundEffectOptions | undefined {
     if (!canUseMaterial(this.materialEnabled, this.materialLevel)) return undefined;
@@ -979,6 +1071,7 @@ export struct PlayerOverlay {
         }
         .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
           .animation({ curve: Motion.springQuick }))
+        .scale({ x: this.osdSnapScale, y: this.osdSnapScale })
         .translate({ y: this.centerHudOffset() })
         .hitTestBehavior(HitTestMode.None)
       }
@@ -1281,33 +1374,30 @@ export struct PlayerOverlay {
                 .maxLines(1)
                 .constraintSize({ minWidth: this.isNarrowPhone() ? 42 : 56 })
               Stack({ alignContent: Alignment.Center }) {
-                if (this.durationMs() > 0 && this.bufferedMs > this.currentPositionMs()) {
-                  Stack({ alignContent: Alignment.Start }) {
+                Stack({ alignContent: Alignment.Start }) {
+                  Row()
+                    .width('100%')
+                    .height(this.snapshot?.isSeeking ? 6 : 4)
+                    .borderRadius(3)
+                    .backgroundColor('#4DFFFFFF')
+                  if (this.durationMs() > 0 && this.bufferedMs > this.currentPositionMs()) {
                     Row()
                       .height(this.snapshot?.isSeeking ? 6 : 4)
-                      .borderRadius(2)
+                      .borderRadius(3)
                       .backgroundColor('#66FFFFFF')
                       .width(`${Math.min(100, (this.bufferedMs / this.durationMs()) * 100)}%`)
                   }
-                  .width('100%')
-                  .height(16)
-                  .padding({ left: 8, right: 8 })
-                  .hitTestBehavior(HitTestMode.None)
+                  Row()
+                    .width(`${this.displayRatio() * 100}%`)
+                    .height(this.snapshot?.isSeeking ? 6 : 4)
+                    .borderRadius(3)
+                    .backgroundColor(Tokens.accentOnDark)
+                    .animation(this.thumbSnapAnimating ? { curve: Motion.springQuick } : { duration: 0 })
                 }
-                Slider({
-                  value: this.durationMs() > 0 ? this.currentPositionMs() : 0,
-                  min: 0,
-                  max: Math.max(1, this.durationMs()),
-                  style: SliderStyle.OutSet
-                })
-                  .width('100%')
-                  .blockSize({ width: 16, height: 16 })
-                  .trackThickness(this.snapshot?.isSeeking ? 6 : 4)
-                  .enableHapticFeedback(false)
-                  .blockColor(Color.White)
-                  .trackColor('#4DFFFFFF')
-                  .selectedColor(Tokens.accentOnDark)
-                  .onChange((value: number, mode: SliderChangeMode): void => this.onSliderChange(value, mode, this.sliderWidthVp))
+                .width('100%')
+                .height(16)
+                .padding({ left: 8, right: 8 })
+                .hitTestBehavior(HitTestMode.None)
                 if (this.durationMs() > 0 && this.abLoopA >= 0 && this.abLoopB >= 0) {
                   Stack({ alignContent: Alignment.Start }) {
                     Row()
@@ -1334,7 +1424,12 @@ export struct PlayerOverlay {
                           .width(this.isChapterHighlighted(chapter) ? 3 : 2)
                           .height(this.isChapterHighlighted(chapter) ? 12 : 8)
                           .borderRadius(1.5)
-                          .backgroundColor(this.isChapterHighlighted(chapter) ? Tokens.accentOnDark : '#DDFFFFFF')
+                          .backgroundColor(this.isChapterSnapped(chapter) || this.isChapterHighlighted(chapter) ? Tokens.accentOnDark : '#DDFFFFFF')
+                          .scale({
+                            x: this.isChapterSnapped(chapter) ? 1.5 : 1,
+                            y: this.isChapterSnapped(chapter) ? 1.6 : 1
+                          })
+                          .animation({ curve: Motion.springQuick })
                           .position({ left: `${(chapter.timeMs / this.durationMs()) * 100}%`, top: '50%' })
                           .translate({
                             x: this.isChapterHighlighted(chapter) ? -1.5 : -1,
@@ -1348,12 +1443,65 @@ export struct PlayerOverlay {
                   .padding({ left: 8, right: 8 })
                   .hitTestBehavior(HitTestMode.None)
                 }
+                Stack({ alignContent: Alignment.Start }) {
+                  Stack({ alignContent: Alignment.Center }) {
+                    Row()
+                      .width(this.thumbWidthVp())
+                      .height(this.thumbHeightVp())
+                      .borderRadius(this.thumbHeightVp() / 2)
+                      .backgroundColor(this.thumbBgColor())
+                      .border(this.thumbBorder())
+                      .backdropBlur(this.thumbBackdropBlur())
+                      .shadow(this.thumbShadow())
+                      .animation({ curve: Motion.springQuick })
+                  }
+                  .width(24)
+                  .height(24)
+                  .position({ left: `${this.displayRatio() * 100}%`, top: '50%' })
+                  .translate({ x: -12 + this.magnetPullVp, y: -12 })
+                  .animation(this.thumbSnapAnimating ? { curve: Motion.springQuick } : { duration: 0 })
+                }
+                .width('100%')
+                .height(16)
+                .padding({ left: 8, right: 8 })
+                .hitTestBehavior(HitTestMode.None)
               }
               .layoutWeight(1)
               .height(32)
               .onAreaChange((_old: Area, next: Area): void => {
                 const w: number = Number(next.width);
                 if (Number.isFinite(w) && w > 0) this.sliderWidthVp = w;
+              })
+              .onTouch((event: TouchEvent): void => {
+                const durationMs: number = this.durationMs();
+                if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
+                event.stopPropagation();
+                const touch: TouchObject | undefined = event.touches.length > 0
+                  ? event.touches[0]
+                  : (event.changedTouches.length > 0 ? event.changedTouches[0] : undefined);
+                if (touch === undefined) return;
+                const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+                const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+                const rawMs: number = (localX / effectiveWidth) * durationMs;
+                if (event.type === TouchType.Down) {
+                  this.touchDownX = touch.x;
+                  this.touchMoved = false;
+                  this.onSliderChange(rawMs, SliderChangeMode.Begin, this.sliderWidthVp);
+                } else if (event.type === TouchType.Move) {
+                  if (Math.abs(touch.x - this.touchDownX) >= 4) {
+                    this.touchMoved = true;
+                  }
+                  this.onSliderChange(rawMs, SliderChangeMode.Moving, this.sliderWidthVp);
+                  if (this.snappedChapterIndex >= 0) {
+                    const snappedX: number = (this.currentPositionMs() / durationMs) * effectiveWidth;
+                    this.magnetPullVp = Math.max(-3.5, Math.min(3.5, (localX - snappedX) * 0.16));
+                  } else {
+                    this.magnetPullVp = 0;
+                  }
+                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                  this.magnetPullVp = 0;
+                  this.onSliderChange(rawMs, this.touchMoved ? SliderChangeMode.End : SliderChangeMode.Click, this.sliderWidthVp);
+                }
               })
               Text(this.durationMs() > 0 ? formatPlaybackTime(this.durationMs()) : '--:--')
                 .fontSize(Tokens.fontCaption)

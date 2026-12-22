@@ -23,7 +23,10 @@ assert.match(port, /audio-delay/);
 assert.match(port, /frame-back-step/);
 assert.match(port, /ab-loop-a/);
 assert.match(port, /screenshot-to-file/);
-assert.doesNotMatch(port, /video-zoom|video-pan/);
+assert.match(port, /'panscan'/);
+assert.match(port, /'video-zoom'/);
+assert.match(port, /'video-pan-x'/);
+assert.match(port, /'video-pan-y'/);
 const page = readFileSync(new URL('../entry/src/main/ets/pages/PlayerPage.ets', import.meta.url), 'utf8');
 const pinch = gesture.slice(gesture.indexOf('PinchGesture'), gesture.indexOf('TapGesture', gesture.indexOf('PinchGesture')));
 assert.match(pinch, /onActionUpdate[^]*?clampZoomScale[^]*?onActionEnd[^]*?finishPinch[^]*?onActionCancel[^]*?finishPinch/);
@@ -33,8 +36,10 @@ assert.match(page, /vibrator\.startVibration[^]*?usage: 'touch'/);
 assert.doesNotMatch(page.slice(page.indexOf('onSeekStart:'), page.indexOf('onBrightnessPreview:')), /gestureFeedback|startVibration/);
 assert.match(page, /snapZoomScale/);
 const canvas = page.slice(page.indexOf('private playerCanvas'), page.indexOf('build() {', page.indexOf('private playerCanvas')));
-assert.equal((canvas.match(/\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX/g) ?? []).length, 2);
-assert.equal((canvas.match(/this\.videoScale \* this\.zoomScale/g) ?? []).length, 4);
+assert.equal((canvas.match(/\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX/g) ?? []).length, 1);
+assert.equal((canvas.match(/this\.videoScale \* this\.zoomScale/g) ?? []).length, 2);
+assert.equal((canvas.match(/\.translate\(\{ x: 0, y: 0 \}\)/g) ?? []).length, 1);
+assert.match(canvas, /\.scale\(\{ x: this\.pipLayout \? 1 : this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.mirrorScaleY\(\) \}\)/);
 assert.match(gesture, /PinchGesture\(\{ fingers: 2, distance: 4 \}\)/);
 
 // Task 2: tool UI unified with app style (no plain text system buttons)
@@ -53,11 +58,13 @@ for (const cb of ['onSetAbA', 'onSetAbB', 'onClearAb', 'onFrameStep(false)', 'on
   assert.ok(tools.includes(`this.${cb}`), cb);
 assert.equal((tools.match(/toolRow\(/g) ?? []).length, 1); // only screenshot keeps a toolRow
 assert.match(tools, /toolRow\(.*'截图'/);
-const toolRows = [...tools.matchAll(/Row\(\{ space: Tokens\.space2 \}\) \{([\s\S]*?)\}\.width\('100%'\)/g)].map((x) => x[1]);
-assert.equal(toolRows.length, 2);
+const toolsMpv = tools.slice(tools.indexOf('if (this.mpvToolsEnabled) {'));
+const toolRows = [...toolsMpv.matchAll(/Row\(\{ space: Tokens\.space2 \}\) \{([\s\S]*?)\}\.width\('100%'\)/g)].map((x) => x[1]);
+assert.equal(toolRows.length, 3);
 assert.ok(['onSetAbA', 'onSetAbB', 'onClearAb'].every((c) => toolRows[0].includes(`this.${c}()`)));
 assert.ok(toolRows[1].includes('this.onFrameStep(false)') && toolRows[1].includes('this.onFrameStep(true)'));
-assert.equal((tools.match(/backgroundColor\(MENU_PILL_BG\)\.fontColor\(MENU_TEXT\)/g) ?? []).length, 5);
+assert.ok(toolRows[2].includes('this.onSeekSubtitleLine(-1)') && toolRows[2].includes('this.onSeekSubtitleLine(1)'));
+assert.equal((tools.match(/backgroundColor\(MENU_PILL_BG\)\.fontColor\(MENU_TEXT\)/g) ?? []).length, 7);
 assert.match(menus, /function toolRow\([^)]*\)[\s\S]*?SymbolGlyph\(icon\)/);
 const hud = overlay.slice(overlay.indexOf('private topHudCapsules(short: boolean)'), overlay.indexOf('private renderStatsHud()'));
 const strips = hud.slice(hud.indexOf('if (!this.isLocked() && this.abLoopA >= 0) {'), hud.indexOf('if (!this.ended && this.speedBoost'));

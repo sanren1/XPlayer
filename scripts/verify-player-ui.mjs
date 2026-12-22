@@ -254,7 +254,7 @@ console.log('verify-player-ui components ok');
   assert.match(mn, /if \(this\.showEnhanceAction\) \{\s*subPageEntry\('画质增强'/);
   assert.match(mn, /struct EnhanceOption \{[\s\S]*?@Prop selected: boolean[\s\S]*?accessibilitySelected\(this\.selected\)/);
   assert.match(mn, /Text\('补帧'\)[\s\S]*?isOn: this\.interpolationMode === 'on'[\s\S]*?onSelectInterpolation\(on \? 'on' : 'off'\)/);
-  assert.match(mn, /else \{\s*Text\('Anime4K 与补帧仅 MPV 可用'\)[^\n]*\n\s*\}\s*Row\(\) \{\s*Text\('渲染性能浮层'\)/, 'AVPlayer can still turn off the performance overlay');
+  assert.match(mn, /else \{\s*Text\('画质增强仅 MPV 可用'\)[^\n]*\n\s*\}\s*Row\(\) \{\s*Text\('渲染性能浮层'\)/, 'AVPlayer can still turn off the performance overlay');
 }
 
 // Task 5: seek gesture guard and end screen

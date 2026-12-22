@@ -21,8 +21,8 @@ export type DecodeMode = 'auto' | 'hw' | 'sw';
 export const DECODE_MODES: ReadonlyArray<DecodeMode> = ['auto', 'hw', 'sw'];
 export type MpvGpuBackend = 'opengl' | 'vulkan';
 export const MPV_GPU_BACKENDS: ReadonlyArray<MpvGpuBackend> = ['opengl', 'vulkan'];
-export type Anime4kPreset = 'off' | 'fast' | 'quality';
-export const ANIME4K_PRESETS: ReadonlyArray<Anime4kPreset> = ['off', 'fast', 'quality'];
+export type Anime4kPreset = 'off' | 'fast' | 'quality' | 'soft';
+export const ANIME4K_PRESETS: ReadonlyArray<Anime4kPreset> = ['off', 'fast', 'quality', 'soft'];
 export type InterpolationMode = 'off' | 'on';
 export const INTERPOLATION_MODES: ReadonlyArray<InterpolationMode> = ['off', 'on'];
 export type DebandMode = 'off' | 'low' | 'high';
@@ -147,6 +147,8 @@ export interface AppPreferences {
   readonly subtitleBorderSize?: number;
   readonly subtitleBorderColor?: string;
   readonly subtitleShadowOffset?: number;
+  readonly subtitleFontName?: string;
+  readonly subtitleCustomFontFile?: string;
   readonly gesturesEnabled?: boolean;
   readonly immersiveMaterialEnabled?: boolean;
   readonly immersiveMaterialLevel?: MaterialLevelOption;
@@ -219,6 +221,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   subtitleBorderSize: 2,
   subtitleBorderColor: '#000000',
   subtitleShadowOffset: 1,
+  subtitleFontName: '',
+  subtitleCustomFontFile: '',
   gesturesEnabled: true,
   immersiveMaterialEnabled: true,
   immersiveMaterialLevel: 'adaptive',
@@ -326,7 +330,9 @@ export function isValidPreferences(settings: AppPreferences): boolean {
       settings.subtitleBorderSize >= 0 && settings.subtitleBorderSize <= 6)) &&
     (settings.subtitleBorderColor === undefined || SUBTITLE_BORDER_COLORS.includes(settings.subtitleBorderColor)) &&
     (settings.subtitleShadowOffset === undefined || (Number.isInteger(settings.subtitleShadowOffset) &&
-      settings.subtitleShadowOffset >= 0 && settings.subtitleShadowOffset <= 6));
+      settings.subtitleShadowOffset >= 0 && settings.subtitleShadowOffset <= 6)) &&
+    (settings.subtitleFontName === undefined || (typeof settings.subtitleFontName === 'string' && settings.subtitleFontName.length <= 128)) &&
+    (settings.subtitleCustomFontFile === undefined || (typeof settings.subtitleCustomFontFile === 'string' && settings.subtitleCustomFontFile.length <= 128));
 }
 
 function cloneServers(servers: Array<SavedServer>): Array<SavedServer> {
@@ -399,6 +405,8 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     subtitleBorderSize: settings.subtitleBorderSize ?? DEFAULT_PREFERENCES.subtitleBorderSize,
     subtitleBorderColor: settings.subtitleBorderColor ?? DEFAULT_PREFERENCES.subtitleBorderColor,
     subtitleShadowOffset: settings.subtitleShadowOffset ?? DEFAULT_PREFERENCES.subtitleShadowOffset,
+    subtitleFontName: settings.subtitleFontName ?? '',
+    subtitleCustomFontFile: settings.subtitleCustomFontFile ?? '',
     gesturesEnabled: settings.gesturesEnabled ?? DEFAULT_PREFERENCES.gesturesEnabled,
     immersiveMaterialEnabled: settings.immersiveMaterialEnabled ?? DEFAULT_PREFERENCES.immersiveMaterialEnabled,
     immersiveMaterialLevel: settings.immersiveMaterialLevel ?? DEFAULT_PREFERENCES.immersiveMaterialLevel,
@@ -437,7 +445,10 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
     const field: Object = data['sortField'];
     const decodeMode: DecodeMode = data['decodeMode'] as DecodeMode;
     const mpvGpuBackend: MpvGpuBackend = data['mpvGpuBackend'] as MpvGpuBackend;
-    const anime4kPreset: Anime4kPreset = data['anime4kPreset'] as Anime4kPreset;
+    const rawAnime4k: Object = data['anime4kPreset'];
+    const anime4kPreset: Anime4kPreset = ANIME4K_PRESETS.includes(rawAnime4k as Anime4kPreset)
+      ? rawAnime4k as Anime4kPreset
+      : (rawAnime4k === 'artcnn' ? 'soft' : 'off');
     const interpolationMode: string | undefined = data['interpolationMode'] as string | undefined;
     const debandMode: DebandMode = data['debandMode'] as DebandMode;
     const toneMappingMode: ToneMappingMode = data['toneMappingMode'] as ToneMappingMode;
@@ -449,7 +460,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       defaultEngine: data['defaultEngine'] as DefaultEngine,
       decodeMode: DECODE_MODES.includes(decodeMode) ? decodeMode : 'auto',
       mpvGpuBackend: MPV_GPU_BACKENDS.includes(mpvGpuBackend) ? mpvGpuBackend : 'opengl',
-      anime4kPreset: ANIME4K_PRESETS.includes(anime4kPreset) ? anime4kPreset : 'off',
+      anime4kPreset,
       interpolationMode: interpolationMode === undefined ? (data['interpolationEnabled'] === true ? 'on' : 'off') :
         // Old tiers (x2/x4/unlimited) all mean on.
         (['on', 'x2', 'x4', 'unlimited'].includes(interpolationMode) ? 'on' : 'off'),
@@ -504,6 +515,10 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       subtitleBorderColor: typeof data['subtitleBorderColor'] === 'string' && SUBTITLE_BORDER_COLORS.includes(data['subtitleBorderColor'] as string)
         ? data['subtitleBorderColor'] as string : '#000000',
       subtitleShadowOffset: inRange(data['subtitleShadowOffset'], 0, 6, 1),
+      subtitleFontName: typeof data['subtitleFontName'] === 'string' && (data['subtitleFontName'] as string).length <= 128
+        ? data['subtitleFontName'] as string : '',
+      subtitleCustomFontFile: typeof data['subtitleCustomFontFile'] === 'string' && (data['subtitleCustomFontFile'] as string).length <= 128
+        ? data['subtitleCustomFontFile'] as string : '',
       gesturesEnabled: typeof data['gesturesEnabled'] === 'boolean' ? data['gesturesEnabled'] as boolean : DEFAULT_PREFERENCES.gesturesEnabled,
       immersiveMaterialEnabled: typeof data['immersiveMaterialEnabled'] === 'boolean'
         ? data['immersiveMaterialEnabled'] as boolean : DEFAULT_PREFERENCES.immersiveMaterialEnabled,
@@ -639,6 +654,8 @@ export interface PreferencesPatch {
   readonly subtitleBorderSize?: number;
   readonly subtitleBorderColor?: string;
   readonly subtitleShadowOffset?: number;
+  readonly subtitleFontName?: string;
+  readonly subtitleCustomFontFile?: string;
   readonly gesturesEnabled?: boolean;
   readonly immersiveMaterialEnabled?: boolean;
   readonly immersiveMaterialLevel?: MaterialLevelOption;
@@ -709,6 +726,8 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     subtitleBorderSize: patch.subtitleBorderSize !== undefined ? patch.subtitleBorderSize : s.subtitleBorderSize,
     subtitleBorderColor: patch.subtitleBorderColor !== undefined ? patch.subtitleBorderColor : s.subtitleBorderColor,
     subtitleShadowOffset: patch.subtitleShadowOffset !== undefined ? patch.subtitleShadowOffset : s.subtitleShadowOffset,
+    subtitleFontName: patch.subtitleFontName !== undefined ? patch.subtitleFontName : s.subtitleFontName,
+    subtitleCustomFontFile: patch.subtitleCustomFontFile !== undefined ? patch.subtitleCustomFontFile : s.subtitleCustomFontFile,
     gesturesEnabled: patch.gesturesEnabled !== undefined ? patch.gesturesEnabled : s.gesturesEnabled,
     immersiveMaterialEnabled: patch.immersiveMaterialEnabled !== undefined ? patch.immersiveMaterialEnabled : s.immersiveMaterialEnabled,
     immersiveMaterialLevel: patch.immersiveMaterialLevel !== undefined ? patch.immersiveMaterialLevel : s.immersiveMaterialLevel,

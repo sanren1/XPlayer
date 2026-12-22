@@ -93,7 +93,15 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 - Source: <https://github.com/bloc97/Anime4K> (tag `v4.0.1`)
 - License: **MIT**, Copyright (c) 2019-2021 bloc97
-- Bundled in: `entry/src/main/resources/rawfile/shaders/anime4k/` (7 `.glsl` shader files for Fast S-tier and Quality M-tier presets, extracted on demand to app cache for `libmpv` `glsl-shaders`).
+- Bundled in: `entry/src/main/resources/rawfile/shaders/anime4k/` (8 `.glsl` shader files for Fast S-tier, Quality M-tier, and Soft Mode B presets, extracted on demand to app cache for `libmpv` `glsl-shaders`), including:
+  - `Anime4K_Clamp_Highlights.glsl`
+  - `Anime4K_Restore_CNN_S.glsl`
+  - `Anime4K_Restore_CNN_M.glsl`
+  - `Anime4K_Restore_CNN_Soft_M.glsl` (36016 bytes, SHA-256 `a78a2c76898e08e09e442a9628c64208c26e8e15789649b8755223f009794c02`)
+  - `Anime4K_Upscale_CNN_x2_S.glsl`
+  - `Anime4K_Upscale_CNN_x2_M.glsl`
+  - `Anime4K_AutoDownscalePre_x2.glsl`
+  - `Anime4K_AutoDownscalePre_x4.glsl`
 
 ### Anitomy (anime/media filename parser port)
 

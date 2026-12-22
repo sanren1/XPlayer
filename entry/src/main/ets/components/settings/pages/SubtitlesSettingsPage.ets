@@ -38,12 +38,15 @@ export struct SubtitlesSettingsPage {
   @Link subBorderSize: number;
   @Link subBorderColor: string;
   @Link subShadowOffset: number;
+  @Link subFontName: string;
   @Link subLang0: number;
   @Link subLang1: number;
   @Link subLang2: number;
   @Prop subsection: string = '';
   onChoice: (choice: SettingsChoice) => void = () => {};
   onSection: (section: string) => void = () => {};
+  onPickFont: () => void = () => {};
+  onResetFont: () => void = () => {};
   confirmResetStyle: () => void = () => {};
   onSwitchToMpv: () => void = () => {};
 
@@ -59,6 +62,10 @@ export struct SubtitlesSettingsPage {
 
   private styleSummary(): string {
     return `${this.subFontSize} pt${this.subBold ? ' · 粗体' : ''}`;
+  }
+
+  private fontSummary(): string {
+    return this.subFontName.length > 0 ? this.subFontName : 'HarmonyOS Sans';
   }
 
   @Builder
@@ -178,6 +185,10 @@ export struct SubtitlesSettingsPage {
         settingsGroupHeader('外观（MPV）')
         ListItemGroup() {
           ListItem() { ListRow({ title: '字幕样式', trailing: this.styleSummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onSection('subtitle-style') }) }
+          ListItem() { ListRow({ title: '字幕字体', trailing: this.fontSummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onPickFont() }) }
+          if (this.subFontName.length > 0) {
+            ListItem() { ListRow({ title: '恢复默认字体', action: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onResetFont() }) }
+          }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }

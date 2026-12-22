@@ -462,6 +462,8 @@ export class MpvPlayerEngine implements PlayerEngine {
       reasonCode: 'mpv-open-submitted' });
     try {
       const uri: string = this.source.fd === undefined ? this.source.media.uri : this.toMpvFdUri(this.source);
+      const isLocalSource: boolean = this.source.fd !== undefined || !/^https?:\/\//i.test(uri);
+      this.setMpvProperty('hr-seek', isLocalSource ? 'yes' : 'no');
       this.player.open(new Media(uri), false);
     } catch (_) {
       this.fail('MPV_OPEN_FAILED', 'open');

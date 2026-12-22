@@ -113,11 +113,9 @@ assert.deepEqual(stepBackMenu(openMenuSubPage(toggleMenuRoot(CLOSED_MENU, 'more'
 // 3. MpvTrackSubtitlePort invariants
 const port = read('../entry/src/main/ets/player/MpvTrackSubtitlePort.ets');
 assert.match(port, /export function buildAudioFilterChain\(nightMode: boolean, effectPreset: AudioEffectPreset\): string/);
-assert.match(port, /export function buildVideoFilterChain\(mirror: VideoMirrorMode\): string/);
+assert.doesNotMatch(port, /buildVideoFilterChain|'vf'|hflip|vflip/, 'CPU vf mirror removed in favor of GPU XComponent scale');
 assert.equal((port.match(/'af'/g) ?? []).length, 1, 'single writer for af');
-assert.equal((port.match(/'vf'/g) ?? []).length, 1, 'single writer for vf');
 assert.match(port, /'af', buildAudioFilterChain\(this\.playbackAudio\.nightMode, this\.playbackAudio\.effectPreset\)/);
-assert.match(port, /'vf', buildVideoFilterChain\(this\.videoMirror\)/);
 for (const prop of [
   'deband',
   'deband-iterations',
@@ -141,7 +139,7 @@ assert.match(port, /captureScreenshot\(tempPath: string, includeSubtitles: boole
 assert.match(port, /'screenshot-to-file', tempPath, includeSubtitles \? 'subtitles' : 'video'/);
 assert.match(port, /for \(const option of \['hdr-compute-peak', 'audio-spdif'\]\) \{[\s\S]*?option === 'audio-spdif' \? '' : 'auto'/);
 assert.doesNotMatch(port, /setProperty\('audio-channels', 'stereo'\)/);
-assert.match(port, /resetSessionVideoTransforms\(\): void[\s\S]*?this\.videoRotate = 0;[\s\S]*?this\.videoMirror = 'none';[\s\S]*?this\.videoColor = DEFAULT_MPV_VIDEO_COLOR;/);
+assert.match(port, /resetSessionVideoTransforms\(\): void[\s\S]*?this\.videoRotate = 0;[\s\S]*?this\.videoColor = DEFAULT_MPV_VIDEO_COLOR;[\s\S]*?this\.pendingAspectMode = 'fit';[\s\S]*?this\.pendingZoomScale = 1;/);
 
 // 4. PlayerAnchorMenus UI entries & AVPlayer isolation
 const menus = read('../entry/src/main/ets/components/player/PlayerAnchorMenus.ets');
@@ -152,11 +150,12 @@ assert.ok(enhanceMpv.includes("Text('去色带')") && enhanceMpv.includes('DEBAN
 const moreBlock = menus.slice(menus.indexOf('export struct PlayerMoreMenu'));
 const morePicture = moreBlock.slice(moreBlock.indexOf("this.subPage === 'more-picture'"), moreBlock.indexOf("this.subPage === 'more-quality'"));
 const pictureMpv = morePicture.slice(morePicture.indexOf('if (this.mpvToolsEnabled) {'));
-for (const label of ['色调映射', '去交错', '旋转', '镜像', '色彩调节', 'more-color']) {
+for (const label of ['色调映射', '去交错', '旋转', '色彩调节', 'more-color']) {
   assert.ok(pictureMpv.includes(label), `more-picture gates ${label} behind mpvToolsEnabled`);
 }
 const pictureBeforeMpv = morePicture.slice(0, morePicture.indexOf('if (this.mpvToolsEnabled) {'));
-for (const label of ['色调映射', '去交错', '旋转', '镜像', '色彩调节', 'more-color']) {
+assert.ok(pictureBeforeMpv.includes('镜像'), 'GPU composition mirror is available for both AVPlayer and MPV');
+for (const label of ['色调映射', '去交错', '旋转', '色彩调节', 'more-color']) {
   assert.ok(!pictureBeforeMpv.includes(label), `${label} must not leak outside mpvToolsEnabled`);
 }
 

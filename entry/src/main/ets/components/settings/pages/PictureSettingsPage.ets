@@ -10,7 +10,7 @@ import {
 } from '../rows/NativeSettingsRows';
 import { VOLUME_BOOST_OPTIONS } from '../../../data/PreferencesModel';
 
-const ANIME4K_LABELS: string[] = ['关闭', '标准', '高画质'];
+const ANIME4K_LABELS: string[] = ['关闭', 'Anime4K 快速', 'Anime4K 高清', 'Anime4K 柔和'];
 const DEBAND_LABELS: string[] = ['关闭', '轻度', '强力'];
 const TONE_MAPPING_LABELS: string[] = ['自动', 'Spline', 'BT.2446a', 'BT.2390', 'Reinhard'];
 const DEINTERLACE_LABELS: string[] = ['自动', '开启', '关闭'];
@@ -70,7 +70,7 @@ export struct PictureSettingsPage {
       } else {
         settingsGroupHeader('画质增强（MPV）')
         ListItemGroup() {
-          ListItem() { SelectRow({ title: 'Anime4K 超分', options: ANIME4K_LABELS, selectedIndex: this.anime4kIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
+          ListItem() { SelectRow({ title: '画质超分', options: ANIME4K_LABELS, selectedIndex: this.anime4kIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
           ListItem() { SelectRow({ title: '去色带', options: DEBAND_LABELS, selectedIndex: this.debandIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
           ListItem() { SelectRow({ title: 'HDR 色调映射', options: TONE_MAPPING_LABELS, selectedIndex: this.toneMappingIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
           ListItem() { SelectRow({ title: '去交错', options: DEINTERLACE_LABELS, selectedIndex: this.deinterlaceIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }

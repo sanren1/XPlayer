@@ -72,6 +72,8 @@ const MENU_WIDTH_VP: number = 320;
 const SPEED_MENU_WIDTH_VP: number = 180;
 const MENU_LIST_MAX_HEIGHT_VP: number = 360;
 const MENU_HEADER_RESERVE_VP: number = 64;
+const MENU_OPTION_HEIGHT: number = 38;
+const MENU_OPTION_FONT: number = 13;
 
 function menuMaxWidth(baseWidth: number, viewportWidthVp: number): number {
   if (viewportWidthVp <= 0) return baseWidth;
@@ -88,6 +90,27 @@ const ASPECT_OPTIONS: Array<VideoAspectMode> = ['fit', 'fill', 'wide'];
 const MIRROR_OPTIONS: Array<VideoMirrorMode> = ['none', 'horizontal', 'vertical'];
 const TONE_MAPPING_ROW1: Array<ToneMappingMode> = ['auto', 'spline', 'bt.2446a'];
 const TONE_MAPPING_ROW2: Array<ToneMappingMode> = ['bt.2390', 'reinhard'];
+const SLEEP_OPTIONS_ROW1: Array<number> = [0, SLEEP_END_OF_EPISODE, 15];
+const SLEEP_OPTIONS_ROW2: Array<number> = [30, 60];
+const SUBTITLE_CODEPAGE_ROW1: Array<string> = ['auto', 'utf-8', 'gb18030'];
+const SUBTITLE_CODEPAGE_ROW2: Array<string> = ['big5', 'shift_jis'];
+const SPEED_OPTIONS_ROW1: Array<number> = EXTENDED_PLAYBACK_SPEEDS.slice(0, 3);
+const SPEED_OPTIONS_ROW2: Array<number> = EXTENDED_PLAYBACK_SPEEDS.slice(3, 6);
+const SPEED_OPTIONS_ROW3: Array<number> = EXTENDED_PLAYBACK_SPEEDS.slice(6);
+
+function codepageLabel(cp: string): string {
+  if (cp === 'auto') return '自动';
+  if (cp === 'utf-8') return 'UTF-8';
+  if (cp === 'gb18030') return 'GB18030';
+  if (cp === 'big5') return 'Big5';
+  return 'Shift-JIS';
+}
+
+function sleepOptionLabel(mins: number): string {
+  if (mins === 0) return '关闭';
+  if (mins === SLEEP_END_OF_EPISODE) return '本集';
+  return `${mins}分`;
+}
 
 function debandLabel(mode: DebandMode): string {
   if (mode === 'high') return '强力';
@@ -271,6 +294,7 @@ export struct PlayerSubtitleMenu {
   @Prop subtitlePos: number = 100;
   @Prop subtitleAssOverride: boolean = false;
   @Prop subtitleCodepage: string = 'auto';
+  @Prop subtitleFontName: string = '';
   @Prop secondarySubtitleTrackId: string | null = null;
   onSelectTrack: (trackId: string) => void = () => {};
   onDisableSubtitle: () => void = () => {};
@@ -278,6 +302,8 @@ export struct PlayerSubtitleMenu {
   onOpenSubPage: (page: PlayerMenuSubPage) => void = () => {};
   onStepBack: () => void = () => {};
   onPickExternal: () => void = () => {};
+  onPickFont: () => void = () => {};
+  onResetFont: () => void = () => {};
   onAdjustDelay: (delayMs: number) => void = () => {};
   onAdjustScale: (scalePercent: number) => void = () => {};
   onAdjustFontSize: (fontSize: number) => void = () => {};
@@ -324,8 +350,13 @@ export struct PlayerSubtitleMenu {
                   .fontColor(MENU_TEXT_SEC)
                   .width('100%')
                 Button('选择外挂字幕文件')
+                  .type(ButtonType.Normal)
                   .width('100%')
-                  .height(Tokens.touchMin)
+                  .height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .enabled(this.mpvCommandsEnabled)
                   .backgroundColor(this.mpvCommandsEnabled ? Tokens.accentFill : MENU_PILL_BG)
                   .fontColor(this.mpvCommandsEnabled ? Color.White : MENU_TEXT_SEC)
@@ -348,48 +379,76 @@ export struct PlayerSubtitleMenu {
             menuDivider()
             Scroll() {
             Column({ space: Tokens.space3 }) {
-              Row() {
-                Text('字幕延迟').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
-                Text(`${this.delayMs()} ms`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
-              }.width('100%')
-              Row({ space: Tokens.space2 }) {
-                Button('-100ms')
-                  .layoutWeight(1).height(Tokens.touchMin)
-                  .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
-                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
-                  .stateEffect(false)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 100)))
-                Button('重置')
-                  .layoutWeight(1).height(Tokens.touchMin)
-                  .enabled(this.mpvCommandsEnabled && this.delayMs() !== 0)
-                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
-                  .stateEffect(false)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onClick(() => this.onAdjustDelay(0))
-                Button('+100ms')
-                  .layoutWeight(1).height(Tokens.touchMin)
-                  .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
-                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
-                  .stateEffect(false)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 100)))
-              }.width('100%')
-              Row({ space: Tokens.space2 }) {
-                Button('-500ms')
-                  .layoutWeight(1).height(Tokens.touchMin)
-                  .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
-                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
-                  .stateEffect(false)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 500)))
-                Button('+500ms')
-                  .layoutWeight(1).height(Tokens.touchMin)
-                  .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
-                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
-                  .stateEffect(false)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 500)))
+              Column({ space: Tokens.space2 }) {
+                Row() {
+                  Text('字幕延迟').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                  Text(`${this.delayMs()} ms`).fontSize(Tokens.fontBody).fontColor(Tokens.accentOnDark)
+                }.width('100%')
+                Row({ space: Tokens.space2 }) {
+                  Button('-100ms')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 100)))
+                  Button('重置')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .enabled(this.mpvCommandsEnabled && this.delayMs() !== 0)
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onAdjustDelay(0))
+                  Button('+100ms')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 100)))
+                }.width('100%')
+                Row({ space: Tokens.space2 }) {
+                  Button('-500ms')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .enabled(this.mpvCommandsEnabled && this.delayMs() > SUBTITLE_DELAY_MIN_MS)
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onAdjustDelay(Math.max(SUBTITLE_DELAY_MIN_MS, this.delayMs() - 500)))
+                  Button('+500ms')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .enabled(this.mpvCommandsEnabled && this.delayMs() < SUBTITLE_DELAY_MAX_MS)
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onAdjustDelay(Math.min(SUBTITLE_DELAY_MAX_MS, this.delayMs() + 500)))
+                  Blank().layoutWeight(1)
+                }.width('100%')
               }.width('100%')
 
               Row() {
@@ -398,21 +457,36 @@ export struct PlayerSubtitleMenu {
               }.width('100%').padding({ top: Tokens.space2 })
               Row({ space: Tokens.space2 }) {
                 Button('-')
-                  .layoutWeight(1).height(Tokens.touchMin)
+                  .type(ButtonType.Normal)
+                  .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) > SUBTITLE_SCALE_MIN_PERCENT)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                   .stateEffect(false)
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustScale(Math.max(SUBTITLE_SCALE_MIN_PERCENT, (this.trackSnapshot?.subtitleScalePercent ?? 100) - SUBTITLE_SCALE_STEP_PERCENT)))
                 Button('100%')
-                  .layoutWeight(1).height(Tokens.touchMin)
+                  .type(ButtonType.Normal)
+                  .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) !== 100)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                   .stateEffect(false)
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onAdjustScale(100))
                 Button('+')
-                  .layoutWeight(1).height(Tokens.touchMin)
+                  .type(ButtonType.Normal)
+                  .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .enabled(this.mpvCommandsEnabled && (this.trackSnapshot?.subtitleScalePercent ?? 100) < SUBTITLE_SCALE_MAX_PERCENT)
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                   .stateEffect(false)
@@ -464,17 +538,80 @@ export struct PlayerSubtitleMenu {
                   .enabled(this.mpvCommandsEnabled)
                   .onChange((on: boolean): void => this.onToggleAssOverride(on))
               }.width('100%').padding({ top: Tokens.space1 })
-              Row({ space: Tokens.space1 }) {
-                ForEach(['auto', 'utf-8', 'gb18030', 'big5', 'shift_jis'], (cp: string) => {
-                  Button(cp === 'auto' ? '自动' : cp === 'utf-8' ? 'UTF-8' : cp === 'gb18030' ? 'GB18030' : cp === 'big5' ? 'Big5' : 'SJIS')
-                    .layoutWeight(1).height(36).fontSize(11).padding({ left: 4, right: 4 })
+              Column({ space: Tokens.space2 }) {
+                Row({ space: Tokens.space2 }) {
+                  ForEach(SUBTITLE_CODEPAGE_ROW1, (cp: string) => {
+                    Button(codepageLabel(cp))
+                      .type(ButtonType.Normal)
+                      .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                      .borderRadius(Tokens.radiusS)
+                      .padding({ left: Tokens.space2, right: Tokens.space2 })
+                      .fontSize(MENU_OPTION_FONT)
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .enabled(this.mpvCommandsEnabled)
+                      .backgroundColor(this.subtitleCodepage === cp ? Tokens.accentFill : MENU_PILL_BG)
+                      .fontColor(Color.White)
+                      .stateEffect(false)
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
+                      .onClick((): void => this.onSelectCodepage(cp))
+                  }, (cp: string) => cp)
+                }.width('100%')
+                Row({ space: Tokens.space2 }) {
+                  ForEach(SUBTITLE_CODEPAGE_ROW2, (cp: string) => {
+                    Button(codepageLabel(cp))
+                      .type(ButtonType.Normal)
+                      .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                      .borderRadius(Tokens.radiusS)
+                      .padding({ left: Tokens.space2, right: Tokens.space2 })
+                      .fontSize(MENU_OPTION_FONT)
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .enabled(this.mpvCommandsEnabled)
+                      .backgroundColor(this.subtitleCodepage === cp ? Tokens.accentFill : MENU_PILL_BG)
+                      .fontColor(Color.White)
+                      .stateEffect(false)
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
+                      .onClick((): void => this.onSelectCodepage(cp))
+                  }, (cp: string) => cp)
+                  Blank().layoutWeight(1)
+                }.width('100%')
+              }.width('100%')
+
+              Row() {
+                Text('字幕字体').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                Text(this.subtitleFontName.length > 0 ? this.subtitleFontName : 'HarmonyOS Sans')
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(Tokens.accentOnDark)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: '58%' })
+              }.width('100%').padding({ top: Tokens.space2 })
+              Row({ space: Tokens.space2 }) {
+                Button('导入字体')
+                  .type(ButtonType.Normal)
+                  .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                  .enabled(this.mpvCommandsEnabled)
+                  .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .onClick(() => this.onPickFont())
+                if (this.subtitleFontName.length > 0) {
+                  Button('恢复默认')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .enabled(this.mpvCommandsEnabled)
-                    .backgroundColor(this.subtitleCodepage === cp ? Tokens.accentFill : MENU_PILL_BG)
-                    .fontColor(Color.White)
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
-                    .onClick((): void => this.onSelectCodepage(cp))
-                }, (cp: string) => cp)
+                    .onClick(() => this.onResetFont())
+                }
               }.width('100%')
             }
             .width('100%')
@@ -608,7 +745,12 @@ export struct PlayerSubtitleMenu {
                 menuDivider()
                 if (!this.mpvCommandsEnabled) {
                   Button('切换至 MPV 以启用完整字幕控制')
-                    .width('100%').height(Tokens.touchMin).fontSize(Tokens.fontCaption)
+                    .type(ButtonType.Normal)
+                    .width('100%').height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .backgroundColor(Tokens.accentFill).fontColor(Color.White)
                     .margin({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space1 })
                     .stateEffect(false)
@@ -718,21 +860,36 @@ export struct PlayerAudioMenu {
                 }.width('100%')
                 Row({ space: Tokens.space2 }) {
                   Button(`-${AUDIO_DELAY_STEP_MS}ms`)
-                    .layoutWeight(1).height(Tokens.touchMin)
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .enabled(this.mpvEnabled && this.audioDelayMs > AUDIO_DELAY_MIN_MS)
                     .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSetAudioDelay(Math.max(AUDIO_DELAY_MIN_MS, this.audioDelayMs - AUDIO_DELAY_STEP_MS)))
                   Button('重置')
-                    .layoutWeight(1).height(Tokens.touchMin)
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .enabled(this.mpvEnabled && this.audioDelayMs !== 0)
                     .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSetAudioDelay(0))
                   Button(`+${AUDIO_DELAY_STEP_MS}ms`)
-                    .layoutWeight(1).height(Tokens.touchMin)
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .enabled(this.mpvEnabled && this.audioDelayMs < AUDIO_DELAY_MAX_MS)
                     .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
@@ -1034,9 +1191,13 @@ struct EnhanceOption {
 
   build() {
     Button(this.label)
+      .type(ButtonType.Normal)
       .layoutWeight(1)
-      .height(Tokens.touchMin)
-      .fontSize(Tokens.fontCaption)
+      .height(MENU_OPTION_HEIGHT)
+      .borderRadius(Tokens.radiusS)
+      .padding({ left: Tokens.space2, right: Tokens.space2 })
+      .fontSize(MENU_OPTION_FONT)
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .backgroundColor(this.selected ? Tokens.accentFill : MENU_PILL_BG)
       .fontColor(Color.White)
       .accessibilitySelected(this.selected)
@@ -1106,15 +1267,26 @@ export struct PlayerEnhanceMenu {
           Column({ space: Tokens.space3 }) {
             if (this.mpvActive) {
               Column({ space: Tokens.space1 }) {
-                Text('Anime4K 超分').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
-                Row({ space: Tokens.space2 }) {
-                  ForEach(ANIME4K_PRESETS.slice(), (preset: Anime4kPreset) => {
-                    EnhanceOption({
-                      label: anime4kLabel(preset),
-                      selected: this.anime4kPreset === preset,
-                      onSelect: () => this.onSelectAnime4k(preset)
-                    })
-                  }, (preset: Anime4kPreset) => preset)
+                Text('画质超分').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Column({ space: Tokens.space2 }) {
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(ANIME4K_PRESETS.slice(0, 2), (preset: Anime4kPreset) => {
+                      EnhanceOption({
+                        label: anime4kLabel(preset),
+                        selected: this.anime4kPreset === preset,
+                        onSelect: () => this.onSelectAnime4k(preset)
+                      })
+                    }, (preset: Anime4kPreset) => preset)
+                  }.width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(ANIME4K_PRESETS.slice(2, 4), (preset: Anime4kPreset) => {
+                      EnhanceOption({
+                        label: anime4kLabel(preset),
+                        selected: this.anime4kPreset === preset,
+                        onSelect: () => this.onSelectAnime4k(preset)
+                      })
+                    }, (preset: Anime4kPreset) => preset)
+                  }.width('100%')
                 }.width('100%')
               }.width('100%')
 
@@ -1141,7 +1313,7 @@ export struct PlayerEnhanceMenu {
               }.width('100%')
 
             } else {
-              Text('Anime4K 与补帧仅 MPV 可用').fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).width('100%')
+              Text('画质增强仅 MPV 可用').fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC).width('100%')
             }
             Row() {
               Text('渲染性能浮层').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
@@ -1225,6 +1397,7 @@ export struct PlayerMoreMenu {
   onSetAbB: () => void = () => {};
   onClearAb: () => void = () => {};
   onFrameStep: (forward: boolean) => void = () => {};
+  onSeekSubtitleLine: (delta: -1 | 1) => void = () => {};
   onCaptureScreenshot: () => void = () => {};
   onStartPip: () => void = () => {};
   @Prop playbackRate: number = 1;
@@ -1257,11 +1430,25 @@ export struct PlayerMoreMenu {
         Text(this.introOutroLabel(kind)).fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
       }.width('100%')
       Row({ space: Tokens.space2 }) {
-        Button('设为当前位置').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+        Button('设为当前位置')
+          .type(ButtonType.Normal)
+          .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+          .borderRadius(Tokens.radiusS)
+          .padding({ left: Tokens.space2, right: Tokens.space2 })
+          .fontSize(MENU_OPTION_FONT)
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
           .stateEffect(false)
           .attributeModifier(new TouchFeedback(this.getUIContext()))
           .onClick(() => this.onIntroOutro(kind, false))
-        Button('清除').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+        Button('清除')
+          .type(ButtonType.Normal)
+          .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+          .borderRadius(Tokens.radiusS)
+          .padding({ left: Tokens.space2, right: Tokens.space2 })
+          .fontSize(MENU_OPTION_FONT)
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
           .enabled(this.introOutroValue(kind) !== undefined)
           .stateEffect(false)
           .attributeModifier(new TouchFeedback(this.getUIContext()))
@@ -1366,22 +1553,38 @@ export struct PlayerMoreMenu {
             menuDivider()
             Scroll() {
               Column({ space: Tokens.space1 }) {
-                ForEach(VOLUME_BOOST_OPTIONS.slice(), (p: number) => {
-                  Row({ space: Tokens.space2 }) {
-                    Text(`音量增强 ${p}%`).fontSize(Tokens.fontBody)
-                      .fontColor(this.boostPercent === p ? Tokens.accentOnDark : MENU_TEXT).layoutWeight(1)
-                    if (this.boostPercent === p) {
-                      SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
-                    }
-                  }
-                  .width('100%').constraintSize({ minHeight: Tokens.touchMin })
-                  .padding({ left: Tokens.space4, right: Tokens.space4 })
-                  .borderRadius(Tokens.radiusM)
-                  .backgroundColor(this.boostPercent === p ? MENU_ACTIVE_BG : Color.Transparent)
-                  .accessibilitySelected(this.boostPercent === p)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onClick(() => this.onSelectBoost(p))
-                }, (p: number) => `${p}`)
+                Column({ space: Tokens.space1 }) {
+                  Row() {
+                    Text('音量增强').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                    Text(this.boostPercent === 100 ? '关闭 (100%)' : `${this.boostPercent}%`)
+                      .fontSize(Tokens.fontCaption)
+                      .fontColor(Tokens.accentOnDark)
+                      .fontFeature("'tnum' 1")
+                  }.width('100%')
+                  Slider({
+                    value: this.boostPercent,
+                    min: VOLUME_BOOST_OPTIONS[0],
+                    max: VOLUME_BOOST_OPTIONS[VOLUME_BOOST_OPTIONS.length - 1],
+                    step: 25,
+                    style: SliderStyle.OutSet
+                  })
+                    .width('100%')
+                    .trackColor('#3DFFFFFF')
+                    .selectedColor(Tokens.accentOnDark)
+                    .showSteps(true)
+                    .accessibilityText('音量增强')
+                    .onChange((v: number, mode: SliderChangeMode): void => {
+                      if (mode === SliderChangeMode.Moving || mode === SliderChangeMode.Click || mode === SliderChangeMode.End) {
+                        const next: number = Math.max(
+                          VOLUME_BOOST_OPTIONS[0],
+                          Math.min(VOLUME_BOOST_OPTIONS[VOLUME_BOOST_OPTIONS.length - 1], Math.round(v / 25) * 25)
+                        );
+                        if (next !== this.boostPercent) this.onSelectBoost(next);
+                      }
+                    })
+                }
+                .width('100%')
+                .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space1 })
                 menuDivider()
                 Row() {
                   Text('夜间模式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
@@ -1394,16 +1597,36 @@ export struct PlayerMoreMenu {
                 .padding({ left: Tokens.space4, right: Tokens.space4 })
                 if (this.mpvToolsEnabled) {
                   menuDivider()
-                  Column({ space: Tokens.space1 }) {
+                  Column({ space: Tokens.space2 }) {
                     Text('音效模式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                     Row({ space: Tokens.space2 }) {
-                      ForEach(AUDIO_EFFECT_PRESETS.slice(), (preset: AudioEffectPreset) => {
+                      ForEach(AUDIO_EFFECT_PRESETS.slice(0, 2), (preset: AudioEffectPreset) => {
                         Button(audioEffectLabel(preset))
+                          .type(ButtonType.Normal)
                           .layoutWeight(1)
-                          .height(Tokens.touchMin)
-                          .fontSize(Tokens.fontCaption)
-                          .padding({ left: 4, right: 4 })
-                          .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+                          .height(MENU_OPTION_HEIGHT)
+                          .borderRadius(Tokens.radiusS)
+                          .padding({ left: Tokens.space2, right: Tokens.space2 })
+                          .fontSize(MENU_OPTION_FONT)
+                          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                          .backgroundColor(this.audioEffectPreset === preset ? Tokens.accentFill : MENU_PILL_BG)
+                          .fontColor(Color.White)
+                          .accessibilitySelected(this.audioEffectPreset === preset)
+                          .stateEffect(false)
+                          .attributeModifier(new TouchFeedback(this.getUIContext()))
+                          .onClick(() => this.onSelectAudioEffectPreset(preset))
+                      }, (preset: AudioEffectPreset) => preset)
+                    }.width('100%')
+                    Row({ space: Tokens.space2 }) {
+                      ForEach(AUDIO_EFFECT_PRESETS.slice(2), (preset: AudioEffectPreset) => {
+                        Button(audioEffectLabel(preset))
+                          .type(ButtonType.Normal)
+                          .layoutWeight(1)
+                          .height(MENU_OPTION_HEIGHT)
+                          .borderRadius(Tokens.radiusS)
+                          .padding({ left: Tokens.space2, right: Tokens.space2 })
+                          .fontSize(MENU_OPTION_FONT)
+                          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                           .backgroundColor(this.audioEffectPreset === preset ? Tokens.accentFill : MENU_PILL_BG)
                           .fontColor(Color.White)
                           .accessibilitySelected(this.audioEffectPreset === preset)
@@ -1418,9 +1641,13 @@ export struct PlayerMoreMenu {
                     Row({ space: Tokens.space2 }) {
                       ForEach(AUDIO_CHANNEL_MODES.slice(), (mode: AudioChannelMode) => {
                         Button(audioChannelLabel(mode))
+                          .type(ButtonType.Normal)
                           .layoutWeight(1)
-                          .height(Tokens.touchMin)
-                          .fontSize(Tokens.fontCaption)
+                          .height(MENU_OPTION_HEIGHT)
+                          .borderRadius(Tokens.radiusS)
+                          .padding({ left: Tokens.space2, right: Tokens.space2 })
+                          .fontSize(MENU_OPTION_FONT)
+                          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                           .backgroundColor(this.audioChannelMode === mode ? Tokens.accentFill : MENU_PILL_BG)
                           .fontColor(Color.White)
                           .accessibilitySelected(this.audioChannelMode === mode)
@@ -1494,8 +1721,13 @@ export struct PlayerMoreMenu {
                   }
                 })
                 Button('重置')
+                  .type(ButtonType.Normal)
                   .width('100%')
-                  .height(Tokens.touchMin)
+                  .height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .enabled(!isDefaultMpvVideoColor(this.videoColor))
                   .backgroundColor(MENU_PILL_BG)
                   .fontColor(MENU_TEXT)
@@ -1523,8 +1755,13 @@ export struct PlayerMoreMenu {
                 Row({ space: Tokens.space2 }) {
                   ForEach(ASPECT_OPTIONS, (opt: VideoAspectMode) => {
                     Button(aspectLabel(opt))
+                      .type(ButtonType.Normal)
                       .layoutWeight(1)
-                      .height(Tokens.touchMin)
+                      .height(MENU_OPTION_HEIGHT)
+                      .borderRadius(Tokens.radiusS)
+                      .padding({ left: Tokens.space2, right: Tokens.space2 })
+                      .fontSize(MENU_OPTION_FONT)
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                       .backgroundColor(this.aspectMode === opt ? Tokens.accentFill : MENU_PILL_BG)
                       .fontColor(Color.White)
                       .stateEffect(false)
@@ -1539,8 +1776,13 @@ export struct PlayerMoreMenu {
                 Row({ space: Tokens.space2 }) {
                   ForEach(ORIENTATION_OPTIONS, (opt: PlayerDisplayOrientation) => {
                     Button(orientationText(opt))
+                      .type(ButtonType.Normal)
                       .layoutWeight(1)
-                      .height(Tokens.touchMin)
+                      .height(MENU_OPTION_HEIGHT)
+                      .borderRadius(Tokens.radiusS)
+                      .padding({ left: Tokens.space2, right: Tokens.space2 })
+                      .fontSize(MENU_OPTION_FONT)
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                       .backgroundColor(this.orientation === opt ? Tokens.accentFill : MENU_PILL_BG)
                       .fontColor(Color.White)
                       .stateEffect(false)
@@ -1551,15 +1793,52 @@ export struct PlayerMoreMenu {
               }.width('100%')
 
               if (this.showCompactControls) {
-                Column({ space: Tokens.space1 }) {
+                Column({ space: Tokens.space2 }) {
                   Text('倍速').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
-                  Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
-                    ForEach(EXTENDED_PLAYBACK_SPEEDS.slice(), (rate: number) => {
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(SPEED_OPTIONS_ROW1, (rate: number) => {
                       Button(formatSpeed(rate))
-                        .width('31%')
-                        .height(Tokens.touchMin)
-                        .margin({ bottom: Tokens.space2 })
-                        .fontSize(Tokens.fontCaption)
+                        .type(ButtonType.Normal)
+                        .layoutWeight(1)
+                        .height(MENU_OPTION_HEIGHT)
+                        .borderRadius(Tokens.radiusS)
+                        .padding({ left: Tokens.space2, right: Tokens.space2 })
+                        .fontSize(MENU_OPTION_FONT)
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                        .backgroundColor(Math.abs(this.playbackRate - rate) < 0.01 ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
+                        .onClick(() => this.onSelectRate(rate))
+                    }, (rate: number) => String(rate))
+                  }.width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(SPEED_OPTIONS_ROW2, (rate: number) => {
+                      Button(formatSpeed(rate))
+                        .type(ButtonType.Normal)
+                        .layoutWeight(1)
+                        .height(MENU_OPTION_HEIGHT)
+                        .borderRadius(Tokens.radiusS)
+                        .padding({ left: Tokens.space2, right: Tokens.space2 })
+                        .fontSize(MENU_OPTION_FONT)
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                        .backgroundColor(Math.abs(this.playbackRate - rate) < 0.01 ? Tokens.accentFill : MENU_PILL_BG)
+                        .fontColor(Color.White)
+                        .stateEffect(false)
+                        .attributeModifier(new TouchFeedback(this.getUIContext()))
+                        .onClick(() => this.onSelectRate(rate))
+                    }, (rate: number) => String(rate))
+                  }.width('100%')
+                  Row({ space: Tokens.space2 }) {
+                    ForEach(SPEED_OPTIONS_ROW3, (rate: number) => {
+                      Button(formatSpeed(rate))
+                        .type(ButtonType.Normal)
+                        .layoutWeight(1)
+                        .height(MENU_OPTION_HEIGHT)
+                        .borderRadius(Tokens.radiusS)
+                        .padding({ left: Tokens.space2, right: Tokens.space2 })
+                        .fontSize(MENU_OPTION_FONT)
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                         .backgroundColor(Math.abs(this.playbackRate - rate) < 0.01 ? Tokens.accentFill : MENU_PILL_BG)
                         .fontColor(Color.White)
                         .stateEffect(false)
@@ -1571,23 +1850,52 @@ export struct PlayerMoreMenu {
               }
               if (Math.abs(this.zoomScale - 1) > 0.01) {
                 Button(`重置缩放（${this.zoomScale.toFixed(1)}×）`)
-                  .width('100%').height(Tokens.touchMin)
+                  .type(ButtonType.Normal)
+                  .width('100%').height(MENU_OPTION_HEIGHT)
+                  .borderRadius(Tokens.radiusS)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(MENU_OPTION_FONT)
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                   .stateEffect(false)
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onResetZoom())
               }
+              Column({ space: Tokens.space1 }) {
+                Text('镜像').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  ForEach(MIRROR_OPTIONS, (mode: VideoMirrorMode) => {
+                    Button(mirrorLabel(mode))
+                      .type(ButtonType.Normal)
+                      .layoutWeight(1)
+                      .height(MENU_OPTION_HEIGHT)
+                      .borderRadius(Tokens.radiusS)
+                      .padding({ left: Tokens.space2, right: Tokens.space2 })
+                      .fontSize(MENU_OPTION_FONT)
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .backgroundColor(this.videoMirror === mode ? Tokens.accentFill : MENU_PILL_BG)
+                      .fontColor(Color.White)
+                      .accessibilitySelected(this.videoMirror === mode)
+                      .stateEffect(false)
+                      .attributeModifier(new TouchFeedback(this.getUIContext()))
+                      .onClick(() => this.onSelectVideoMirror(mode))
+                  }, (mode: VideoMirrorMode) => mode)
+                }.width('100%')
+              }.width('100%')
+
               if (this.mpvToolsEnabled) {
                 Column({ space: Tokens.space2 }) {
                   Text('色调映射').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                   Row({ space: Tokens.space2 }) {
                     ForEach(TONE_MAPPING_ROW1, (mode: ToneMappingMode) => {
                       Button(toneMappingLabel(mode))
+                        .type(ButtonType.Normal)
                         .layoutWeight(1)
-                        .height(Tokens.touchMin)
-                        .fontSize(Tokens.fontCaption)
-                        .padding({ left: 4, right: 4 })
-                        .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+                        .height(MENU_OPTION_HEIGHT)
+                        .borderRadius(Tokens.radiusS)
+                        .padding({ left: Tokens.space2, right: Tokens.space2 })
+                        .fontSize(MENU_OPTION_FONT)
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                         .backgroundColor(this.toneMappingMode === mode ? Tokens.accentFill : MENU_PILL_BG)
                         .fontColor(Color.White)
                         .accessibilitySelected(this.toneMappingMode === mode)
@@ -1599,11 +1907,13 @@ export struct PlayerMoreMenu {
                   Row({ space: Tokens.space2 }) {
                     ForEach(TONE_MAPPING_ROW2, (mode: ToneMappingMode) => {
                       Button(toneMappingLabel(mode))
+                        .type(ButtonType.Normal)
                         .layoutWeight(1)
-                        .height(Tokens.touchMin)
-                        .fontSize(Tokens.fontCaption)
-                        .padding({ left: 4, right: 4 })
-                        .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+                        .height(MENU_OPTION_HEIGHT)
+                        .borderRadius(Tokens.radiusS)
+                        .padding({ left: Tokens.space2, right: Tokens.space2 })
+                        .fontSize(MENU_OPTION_FONT)
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                         .backgroundColor(this.toneMappingMode === mode ? Tokens.accentFill : MENU_PILL_BG)
                         .fontColor(Color.White)
                         .accessibilitySelected(this.toneMappingMode === mode)
@@ -1611,6 +1921,7 @@ export struct PlayerMoreMenu {
                         .attributeModifier(new TouchFeedback(this.getUIContext()))
                         .onClick(() => this.onSelectToneMapping(mode))
                     }, (mode: ToneMappingMode) => mode)
+                    Blank().layoutWeight(1)
                   }.width('100%')
                 }.width('100%')
 
@@ -1619,9 +1930,13 @@ export struct PlayerMoreMenu {
                   Row({ space: Tokens.space2 }) {
                     ForEach(DEINTERLACE_MODES.slice(), (mode: DeinterlaceMode) => {
                       Button(deinterlaceLabel(mode))
+                        .type(ButtonType.Normal)
                         .layoutWeight(1)
-                        .height(Tokens.touchMin)
-                        .fontSize(Tokens.fontCaption)
+                        .height(MENU_OPTION_HEIGHT)
+                        .borderRadius(Tokens.radiusS)
+                        .padding({ left: Tokens.space2, right: Tokens.space2 })
+                        .fontSize(MENU_OPTION_FONT)
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                         .backgroundColor(this.deinterlaceMode === mode ? Tokens.accentFill : MENU_PILL_BG)
                         .fontColor(Color.White)
                         .accessibilitySelected(this.deinterlaceMode === mode)
@@ -1635,32 +1950,18 @@ export struct PlayerMoreMenu {
                 Row({ space: Tokens.space2 }) {
                   Text('旋转').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
                   Button(`${this.videoRotate}°`)
-                    .height(Tokens.touchMin)
+                    .type(ButtonType.Normal)
+                    .height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
                     .constraintSize({ minWidth: 88 })
-                    .fontSize(Tokens.fontCaption)
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .backgroundColor(this.videoRotate !== 0 ? Tokens.accentFill : MENU_PILL_BG)
                     .fontColor(Color.White)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onRotateVideo())
-                }.width('100%')
-
-                Column({ space: Tokens.space1 }) {
-                  Text('镜像').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
-                  Row({ space: Tokens.space2 }) {
-                    ForEach(MIRROR_OPTIONS, (mode: VideoMirrorMode) => {
-                      Button(mirrorLabel(mode))
-                        .layoutWeight(1)
-                        .height(Tokens.touchMin)
-                        .fontSize(Tokens.fontCaption)
-                        .backgroundColor(this.videoMirror === mode ? Tokens.accentFill : MENU_PILL_BG)
-                        .fontColor(Color.White)
-                        .accessibilitySelected(this.videoMirror === mode)
-                        .stateEffect(false)
-                        .attributeModifier(new TouchFeedback(this.getUIContext()))
-                        .onClick(() => this.onSelectVideoMirror(mode))
-                    }, (mode: VideoMirrorMode) => mode)
-                  }.width('100%')
                 }.width('100%')
 
                 menuDivider()
@@ -1727,12 +2028,15 @@ export struct PlayerMoreMenu {
             }
             Column({ space: Tokens.space2 }) {
               Text('定时关闭').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
-              Row({ space: Tokens.space1 }) {
-                ForEach([0, SLEEP_END_OF_EPISODE, 15, 30, 60], (mins: number) => {
-                  Button(mins === 0 ? '关闭' : (mins === SLEEP_END_OF_EPISODE ? '本集' : `${mins}分`))
-                    .layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontCaption)
-                    .padding({ left: 2, right: 2 })
-                    .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.fontCaption })
+              Row({ space: Tokens.space2 }) {
+                ForEach(SLEEP_OPTIONS_ROW1, (mins: number) => {
+                  Button(sleepOptionLabel(mins))
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .backgroundColor(this.sleepMinutes === mins ? Tokens.accentFill : MENU_PILL_BG)
                     .fontColor(Color.White)
                     .stateEffect(false)
@@ -1740,20 +2044,58 @@ export struct PlayerMoreMenu {
                     .onClick(() => this.onSelectSleepMinutes(mins))
                 }, (mins: number) => String(mins))
               }.width('100%')
+              Row({ space: Tokens.space2 }) {
+                ForEach(SLEEP_OPTIONS_ROW2, (mins: number) => {
+                  Button(sleepOptionLabel(mins))
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(this.sleepMinutes === mins ? Tokens.accentFill : MENU_PILL_BG)
+                    .fontColor(Color.White)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onSelectSleepMinutes(mins))
+                }, (mins: number) => String(mins))
+                Blank().layoutWeight(1)
+              }.width('100%')
             }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space2 })
             if (this.mpvToolsEnabled) {
               Column({ space: Tokens.space2 }) {
                 Text('A-B 循环').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                 Row({ space: Tokens.space2 }) {
-                  Button('设 A').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  Button('设 A')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSetAbA())
-                  Button('设 B').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  Button('设 B')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onSetAbB())
-                  Button('清除').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  Button('清除')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onClearAb())
@@ -1762,14 +2104,55 @@ export struct PlayerMoreMenu {
               Column({ space: Tokens.space2 }) {
                 Text('逐帧').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                 Row({ space: Tokens.space2 }) {
-                  Button('上一帧').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  Button('上一帧')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onFrameStep(false))
-                  Button('下一帧').layoutWeight(1).height(Tokens.touchMin).backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                  Button('下一帧')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
                     .stateEffect(false)
                     .attributeModifier(new TouchFeedback(this.getUIContext()))
                     .onClick(() => this.onFrameStep(true))
+                }.width('100%')
+              }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+              Column({ space: Tokens.space2 }) {
+                Text('字幕').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
+                Row({ space: Tokens.space2 }) {
+                  Button('上一句')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onSeekSubtitleLine(-1))
+                  Button('下一句')
+                    .type(ButtonType.Normal)
+                    .layoutWeight(1).height(MENU_OPTION_HEIGHT)
+                    .borderRadius(Tokens.radiusS)
+                    .padding({ left: Tokens.space2, right: Tokens.space2 })
+                    .fontSize(MENU_OPTION_FONT)
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .backgroundColor(MENU_PILL_BG).fontColor(MENU_TEXT)
+                    .stateEffect(false)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onSeekSubtitleLine(1))
                 }.width('100%')
               }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
               Row() {

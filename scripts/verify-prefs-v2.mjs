@@ -171,6 +171,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
     defaultSpeed: 1.5, seekStepSeconds: 15, subtitleScalePercent: 120,
     subtitleDelayMs: 100, subtitleFontSize: 56, subtitleBold: true, subtitleColor: '#FFE066',
     subtitleBorderSize: 3, subtitleBorderColor: '#1E293B', subtitleShadowOffset: 2,
+    subtitleFontName: 'CustomFont', subtitleCustomFontFile: 'CustomFont.ttf',
     gesturesEnabled: false,
     immersiveMaterialEnabled: false, immersiveMaterialLevel: 'exquisite',
     autoCheckUpdate: false, ignoredUpdateTag: 'v1.2.0',

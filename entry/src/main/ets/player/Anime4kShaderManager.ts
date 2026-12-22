@@ -6,6 +6,7 @@ export const ANIME4K_SHADER_FILES: ReadonlyArray<string> = [
   'Anime4K_Clamp_Highlights.glsl',
   'Anime4K_Restore_CNN_S.glsl',
   'Anime4K_Restore_CNN_M.glsl',
+  'Anime4K_Restore_CNN_Soft_M.glsl',
   'Anime4K_Upscale_CNN_x2_S.glsl',
   'Anime4K_Upscale_CNN_x2_M.glsl',
   'Anime4K_AutoDownscalePre_x2.glsl',
@@ -30,12 +31,23 @@ export function anime4kShadersForPreset(preset: Anime4kPreset | undefined): Read
       'Anime4K_Upscale_CNN_x2_S.glsl'
     ];
   }
+  if (preset === 'soft') {
+    return [
+      'Anime4K_Clamp_Highlights.glsl',
+      'Anime4K_Restore_CNN_Soft_M.glsl',
+      'Anime4K_Upscale_CNN_x2_M.glsl',
+      'Anime4K_AutoDownscalePre_x2.glsl',
+      'Anime4K_AutoDownscalePre_x4.glsl',
+      'Anime4K_Upscale_CNN_x2_S.glsl'
+    ];
+  }
   return [];
 }
 
 export function anime4kLabel(preset: Anime4kPreset | undefined): string {
-  if (preset === 'fast') return '标准';
-  if (preset === 'quality') return '高画质';
+  if (preset === 'fast') return 'Anime4K 快速';
+  if (preset === 'quality') return 'Anime4K 高清';
+  if (preset === 'soft') return 'Anime4K 柔和';
   return '关闭';
 }
 
