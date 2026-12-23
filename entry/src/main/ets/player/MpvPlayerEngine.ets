@@ -121,6 +121,7 @@ export class MpvPlayerEngine implements PlayerEngine {
    */
   private playIntent: boolean = true;
   private fileLoaded: boolean = false;
+  private activeFileInMpv: boolean = false;
   /** Phase of the last mpv error log that was recorded; see the stream.error listener. */
   private lastMpvErrorPhase: string | undefined = undefined;
   private readonly onRelease: (() => void) | undefined;
@@ -173,7 +174,8 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.publish({ phase: playing ? 'playing' : 'paused' });
     });
     this.player.stream.position.listen((position: number): void => {
-      if (!this.released && Number.isFinite(position) && position >= 0) {
+      if (this.released || !this.fileLoaded) return;
+      if (Number.isFinite(position) && position >= 0) {
         const now: number = Date.now();
         const posMs: number = Math.round(position * 1000);
         if (now - this.lastPosPublishAt >= 250 || this.lastPosMs < 0 || Math.abs(posMs - this.lastPosMs) >= 1500) {
@@ -184,7 +186,8 @@ export class MpvPlayerEngine implements PlayerEngine {
       }
     });
     this.player.stream.duration.listen((duration: number): void => {
-      if (!this.released && Number.isFinite(duration) && duration >= 0) {
+      if (this.released || !this.mediaOpenRequested || this.awaitingNewStartFile) return;
+      if (Number.isFinite(duration) && duration >= 0) {
         this.publish({ durationMs: Math.round(duration * 1000) });
       }
     });
@@ -194,7 +197,8 @@ export class MpvPlayerEngine implements PlayerEngine {
       else this.publish({ phase: this.playIntent ? 'playing' : 'paused' });
     });
     this.player.stream.eof.listen((eof: boolean): void => {
-      if (!this.released && eof) this.publish({ phase: 'ended' });
+      if (this.released || !this.fileLoaded) return;
+      if (eof) this.publish({ phase: 'ended' });
     });
     // `stream.error` is NOT a fatal-state channel. mpv-arkts mirrors *every* mpv
     // log line whose level is "error" into it (Player.onLogMessage ends with
@@ -314,7 +318,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.closeRetiringSource();
       this.retiringSource = this.source;
       this.source = source;
-      this.awaitingNewStartFile = this.fileLoaded || this.mediaOpenRequested;
+      this.awaitingNewStartFile = this.activeFileInMpv;
     } else {
       this.source = source;
       this.awaitingNewStartFile = false;
@@ -398,6 +402,7 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.requireUsable();
     try {
       this.player.stop();
+      this.activeFileInMpv = false;
       this.fileLoaded = false;
       this.publish({ phase: 'stopped', positionMs: 0 });
     } catch (_) {
@@ -425,6 +430,7 @@ export class MpvPlayerEngine implements PlayerEngine {
     recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_RELEASE',
       engine: 'mpv', state: 'released', controllerGeneration: this.sessionGeneration });
     this.mpvReady = false;
+    this.activeFileInMpv = false;
     this.fileLoaded = false;
     this.sessionGeneration += 1;
     this.rejectPendingOpen(new Error('MPV_RELEASED'));
@@ -473,6 +479,7 @@ export class MpvPlayerEngine implements PlayerEngine {
   private onNativeEvent(id: number): void {
     if (this.released) return;
     if (id === MpvEvent.MPV_EVENT_START_FILE) {
+      this.activeFileInMpv = true;
       this.awaitingNewStartFile = false;
       this.closeRetiringSource();
       recordDiagnostic({ level: 'debug', category: 'engine', eventCode: 'ENGINE_EVENT',
@@ -481,7 +488,11 @@ export class MpvPlayerEngine implements PlayerEngine {
       return;
     }
     if (id === MpvEvent.MPV_EVENT_FILE_LOADED) {
-      const durationMs: number = this.currentUpdate.durationMs ?? Math.round(this.player.state.duration * 1000);
+      const playerDuration: number = this.player.state.duration;
+      const durationMs: number | undefined = (Number.isFinite(playerDuration) && playerDuration > 0)
+        ? Math.round(playerDuration * 1000)
+        : this.currentUpdate.durationMs;
+      this.activeFileInMpv = true;
       this.fileLoaded = true;
       this.publish({ phase: 'ready', durationMs, outputInfo: readMpvOutputInfo(this.player),
         mediaPlaybackInfo: enrichWithMpvFacts(this.inputFacts, this.player) });
@@ -518,6 +529,9 @@ export class MpvPlayerEngine implements PlayerEngine {
         this.closeRetiringSource();
         return;
       }
+      const prematureEnd: boolean = this.isPrematureEndOfFile();
+      this.activeFileInMpv = false;
+      this.fileLoaded = false;
       if (this.pendingOpenReject !== undefined && this.mediaOpenRequested) {
         this.fail('MPV_OPEN_FAILED', 'open');
         return;
@@ -527,7 +541,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       // is unverified on hardware, and a false fatal error is precisely the defect
       // this batch removes. A device run showing no false hits here is the
       // precondition for promoting this branch to a fatal MPV_END_FILE failure.
-      if (this.isPrematureEndOfFile()) {
+      if (prematureEnd) {
         recordDiagnostic({ level: 'warn', category: 'engine', eventCode: 'ENGINE_EVENT',
           engine: 'mpv', state: this.currentUpdate.phase, controllerGeneration: this.sessionGeneration });
       }

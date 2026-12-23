@@ -142,19 +142,19 @@ assert.match(port, /Math\.log2\(this\.pendingZoomScale\)/);
 assert.match(port, /resetVideoZoomPan\(\): void/);
 assert.match(port, /seekSubtitleLine\(delta: -1 \| 1\): boolean[\s\S]*?command\(\['sub-seek', String\(delta\)\]\)/);
 assert.match(port, /setSubtitleFontsDir\(dir: string\): void/);
-assert.match(port, /setSubtitleFont\(fontsDir: string, fontName: string\): boolean/);
+assert.match(port, /reapplyEnhancements\(\): void[\s\S]*?this\.applySubtitleStyle\(this\.subtitleStylePrefs\)/);
 assert.match(port, /applySubtitleStyle\(prefs: AppPreferences\): void[\s\S]*?'sub-fonts-dir'[\s\S]*?'sub-font'/);
 
-// 6. PlayerPage: GPU composition mirror, MPV native zoom sync, AVPlayer transform preserved, font import/reset
+// 6. PlayerPage: GPU composition mirror/zoom/pan for both AVPlayer & MPV, native panscan aspect mode, font import/reset
 const page = read('entry/src/main/ets/pages/PlayerPage.ets');
 assert.match(page, /private mirrorScaleX\(\): number \{\s*return this\.videoMirror === 'horizontal' \? -1 : 1;\s*\}/);
 assert.match(page, /private mirrorScaleY\(\): number \{\s*return this\.videoMirror === 'vertical' \? -1 : 1;\s*\}/);
-assert.match(page, /private syncMpvZoomPan\(\): void[\s\S]*?this\.trackCommandPort\.setVideoZoomPan\(this\.zoomScale, panXNorm, panYNorm\)/);
-assert.match(page, /private syncMpvViewportTransform\(\): void[\s\S]*?resetVideoZoomPan\(\)[\s\S]*?setVideoAspectMode\(this\.aspectMode\)[\s\S]*?syncMpvZoomPan\(\)/);
+assert.doesNotMatch(page, /syncMpvZoomPan\(/, 'per-frame MPV N-API zoom/pan sync removed for 120Hz GPU composition');
+assert.match(page, /private syncMpvViewportTransform\(\): void[\s\S]*?setTemporaryViewportReset\(true\)[\s\S]*?setVideoAspectMode\(this\.aspectMode\)/);
 assert.match(page, /XComponent\(\{ id: 'player-avplayer-surface'[\s\S]*?\.scale\(\{ x: this\.pipLayout \? 1 : this\.videoScale \* this\.zoomScale \* this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.videoScale \* this\.zoomScale \* this\.mirrorScaleY\(\) \}\)[\s\S]*?\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX, y: this\.pipLayout \? 0 : this\.panY \}\)/);
-assert.match(page, /XComponent\(\{ id: `player-mpv-surface-\$\{epoch\}`[\s\S]*?\.scale\(\{ x: this\.pipLayout \? 1 : this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.mirrorScaleY\(\) \}\)[\s\S]*?\.translate\(\{ x: 0, y: 0 \}\)/);
-assert.match(page, /import \{ clearSubtitleFonts, getSubtitleFontsDir, importSubtitleFont \} from '\.\.\/player\/SubtitleFontFiles';/);
-assert.match(page, /private async pickSubtitleFont\(\): Promise<void>[\s\S]*?importSubtitleFont\(ctx\.filesDir, selectedUris\[0\]\)/);
+assert.match(page, /XComponent\(\{ id: `player-mpv-surface-\$\{epoch\}`[\s\S]*?\.scale\(\{ x: this\.pipLayout \? 1 : this\.zoomScale \* this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.zoomScale \* this\.mirrorScaleY\(\) \}\)[\s\S]*?\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX, y: this\.pipLayout \? 0 : this\.panY \}\)/);
+assert.match(page, /import \{ clearSubtitleFonts, getSubtitleFontsDir, importSubtitleFontWithFamily \} from '\.\.\/player\/SubtitleFontFiles';/);
+assert.match(page, /private async pickSubtitleFont\(\): Promise<void>[\s\S]*?importSubtitleFontWithFamily\(ctx\.filesDir, selectedUris\[0\]\)/);
 assert.match(page, /private resetSubtitleFont\(\): void[\s\S]*?clearSubtitleFonts\(ctx\.filesDir\)/);
 assert.doesNotMatch(page, /sharpen|Sharpen|SHARPEN|画面锐化/, 'sharpen removed from PlayerPage');
 assert.match(page, /@State private sliderDragging: boolean = false;/);
@@ -166,6 +166,8 @@ assert.match(page, /snappedChapterIndex: this\.snappedChapterIndex,/);
 // 7. SubtitleFontFiles: import, cleanup, existence check
 const fontFiles = read('entry/src/main/ets/player/SubtitleFontFiles.ets');
 assert.match(fontFiles, /export function getSubtitleFontsDir\(filesDir: string\): string/);
+assert.match(fontFiles, /export function importSubtitleFontWithFamily\(\s*filesDir: string,\s*sourceUri: string,\s*displayName\?: string\s*\): ImportedSubtitleFont \| undefined/);
+assert.match(fontFiles, /export function extractFontFamilyName\(filePath: string\): string \| undefined/);
 assert.match(fontFiles, /export function importSubtitleFont\(filesDir: string, sourceUri: string, displayName\?: string\): string \| undefined/);
 assert.match(fontFiles, /export function clearSubtitleFonts\(filesDir: string\): void/);
 assert.match(fontFiles, /export function hasImportedSubtitleFont\(filesDir: string, fileName: string\): boolean/);
@@ -228,5 +230,20 @@ assert.match(subSettings, /title: '恢复默认字体'[\s\S]*?onResetFont\(\)/);
   assert.equal(compatSnap.timeMs, 50000);
   assert.equal(compatSnap.snappedChapter?.index, 1);
 }
+
+// 11. P0/P1 regression guards: MPV activeFileInMpv & stream guards, seek cancel, touch tracking, parallel rotate gesture, clampFreePan
+assert.match(mpvEngine, /private activeFileInMpv: boolean = false;/);
+assert.match(mpvEngine, /this\.awaitingNewStartFile = this\.activeFileInMpv;/);
+assert.match(mpvEngine, /stream\.playing\.listen\([\s\S]*?if \(this\.released \|\| !this\.fileLoaded \|\| playing !== this\.playIntent\) return;/);
+assert.match(mpvEngine, /stream\.duration\.listen\([\s\S]*?if \(this\.released \|\| !this\.mediaOpenRequested \|\| this\.awaitingNewStartFile\) return;/);
+assert.match(page, /private cancelActiveSeek\(\): void \{[\s\S]*?this\.seekCoordinator\.cancel\(\);[\s\S]*?this\.presenter\.cancelSeekPreview\(\);/);
+assert.match(page, /private syncForegroundMpvState\(state: PlayerState\): void \{[\s\S]*?this\.trackCommandPort\.reapplyEnhancements\(\);/);
+const overlay = read('entry/src/main/ets/components/player/PlayerOverlay.ets');
+assert.match(overlay, /private activeTouchId: number \| undefined = undefined;/);
+assert.match(overlay, /onSliderCancel: \(\) => void = \(\) => \{\};/);
+const gestureLayer = read('entry/src/main/ets/components/player/PlayerGestureLayer.ets');
+assert.match(gestureLayer, /GestureGroup\(GestureMode\.Parallel,[\s\S]*?PinchGesture\([\s\S]*?RotationGesture\(/);
+const uiModel = read('entry/src/main/ets/player/PlayerUiModel.ts');
+assert.match(uiModel, /export function clampFreePan\(offset: number, canvasSize: number, scale: number\): number/);
 
 console.log('verify-mpv-batch3 OK');

@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import * as ui from '../entry/src/main/ets/player/PlayerUiModel.ts';
 import { readFileSync } from 'node:fs';
 
-assert.equal(ui.snapZoomScale(0.96), 1);
+assert.equal(ui.snapZoomScale(0.96), 0.96);
+assert.equal(ui.snapZoomScale(0.98), 1);
+assert.equal(ui.snapZoomScale(1.02), 1);
+assert.equal(ui.snapZoomScale(1.05), 1.05);
 assert.equal(ui.snapZoomScale(1.06), 1.06);
 assert.equal(ui.snapZoomScale(1.03), 1);
 assert.equal(ui.snapZoomScale(1.2), 1.2);
@@ -36,10 +39,9 @@ assert.match(page, /vibrator\.startVibration[^]*?usage: 'touch'/);
 assert.doesNotMatch(page.slice(page.indexOf('onSeekStart:'), page.indexOf('onBrightnessPreview:')), /gestureFeedback|startVibration/);
 assert.match(page, /snapZoomScale/);
 const canvas = page.slice(page.indexOf('private playerCanvas'), page.indexOf('build() {', page.indexOf('private playerCanvas')));
-assert.equal((canvas.match(/\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX/g) ?? []).length, 1);
+assert.equal((canvas.match(/\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX/g) ?? []).length, 2);
 assert.equal((canvas.match(/this\.videoScale \* this\.zoomScale/g) ?? []).length, 2);
-assert.equal((canvas.match(/\.translate\(\{ x: 0, y: 0 \}\)/g) ?? []).length, 1);
-assert.match(canvas, /\.scale\(\{ x: this\.pipLayout \? 1 : this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.mirrorScaleY\(\) \}\)/);
+assert.match(canvas, /\.scale\(\{ x: this\.pipLayout \? 1 : this\.zoomScale \* this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.zoomScale \* this\.mirrorScaleY\(\) \}\)/);
 assert.match(gesture, /PinchGesture\(\{ fingers: 2, distance: 4 \}\)/);
 
 // Task 2: tool UI unified with app style (no plain text system buttons)
@@ -95,10 +97,11 @@ assert.match(overlay, /\.width\(compactBottomBar\(this\.widthVp\) \?\s*Math\.min
 assert.match(overlay, /if \(!this\.ended && this\.osdText\.length > 0 && !this\.speedBoost && !this\.prioritizeHudActions\(\)\) \{\s*Row\(\) \{\s*PlayerHudSurface\(/);
 assert.match(overlay, /private renderStatsHud\(\) \{\s*Column\(\) \{\s*PlayerHudSurface\(/);
 assert.match(overlay, /this\.playbackTapFeedback !== '' && !this\.prioritizeHudActions\(\)/);
-assert.equal((strips.match(/sys\.symbol\.[a-z_]+_fill/g) ?? []).length, 2);
+assert.equal((strips.match(/sys\.symbol\.[a-z_]+/g) ?? []).length, 2);
+assert.doesNotMatch(strips, /arrow_clockwise_circle_fill/);
 assert.doesNotMatch(strips, /\.align\(Alignment/);
 assert.match(overlay, /@Watch\('onZoomChanged'\) zoomScale/);
-assert.match(strips, /this\.zoomScale !== 1 && \(this\.zoomHudVisible \|\| this\.isVisible\(\)\)/);
+assert.match(strips, /\(this\.zoomScale !== 1 \|\| Math\.abs\(this\.freeRotateDeg\) >= 0\.5\) && \(this\.zoomHudVisible \|\| this\.isVisible\(\)\)/);
 assert.match(overlay, /setTimeout\([\s\S]*?zoomHudVisible = false[\s\S]*?, 1500\)/);
 assert.match(overlay, /duration: Motion\.fadeNormal/);
 assert.match(overlay, /aboutToDisappear\(\): void \{ clearTimeout\(this\.zoomHudTimer\)/);

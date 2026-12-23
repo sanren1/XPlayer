@@ -35,5 +35,5 @@ assert.match(port, /setCommandContext\([^\n]+\{[\s\S]*?this\.externalAudio\.canc
 assert.match(engine, /async release\(\): Promise<void> \{[\s\S]*?this\.player\.destroy\(\)[\s\S]*?this\.onRelease\?\.\(\)/,
   'switching media or engines releases loaded audio after native MPV stops reading the fd');
 assert.match(page, /teardownPlayer\(\): void \{[\s\S]*?this\.trackCommandPort\.cancelExternalAudioLoad\(\)/);
-assert.match(page, /state\.engineId === 'mpv' && state\.generation !== this\.enhancementsGeneration[\s\S]*?this\.trackCommandPort\.discoverExternalAudio\(/);
+assert.match(page, /private syncForegroundMpvState\(state: PlayerState\): void \{[\s\S]*?state\.engineId !== 'mpv'[\s\S]*?state\.generation !== this\.enhancementsGeneration[\s\S]*?this\.trackCommandPort\.discoverExternalAudio\(/);
 console.log('External audio filename matching, MPV gating and resource ownership checks passed.');

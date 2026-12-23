@@ -76,6 +76,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private gpuBackendLabel: string = 'OpenGL';
   private subtitleStylePrefs: AppPreferences | undefined = undefined;
   private subtitleFontsDir: string = '';
+  private pendingSubPos: number = 100;
+  private pendingSubAssOverride: 'no' | 'yes' | 'force' = 'no';
+  private pendingSubCodepage: string = 'auto';
   private pendingShaderPaths: Array<string> = [];
   private pendingInterpolation: InterpolationMode = 'off';
   private pendingDeband: DebandMode = 'off';
@@ -368,7 +371,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   }
 
   setVideoZoomPan(zoomScale: number, panXNorm: number, panYNorm: number): void {
-    const safeZoom: number = Number.isFinite(zoomScale) ? Math.max(1, Math.min(4, zoomScale)) : 1;
+    const safeZoom: number = Number.isFinite(zoomScale) ? Math.max(0.5, Math.min(4, zoomScale)) : 1;
     const safePanX: number = Number.isFinite(panXNorm) ? Math.max(-1, Math.min(1, panXNorm)) : 0;
     const safePanY: number = Number.isFinite(panYNorm) ? Math.max(-1, Math.min(1, panYNorm)) : 0;
     this.pendingZoomScale = safeZoom;
@@ -390,10 +393,26 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   }
 
   resetVideoZoomPan(): void {
-    this.pendingAspectMode = 'fit';
     this.pendingZoomScale = 1;
     this.pendingPanXNorm = 0;
     this.pendingPanYNorm = 0;
+    this.applyVideoZoomPan();
+  }
+
+  setTemporaryViewportReset(reset: boolean): void {
+    if (reset) {
+      const player: Player | undefined = this.player;
+      if (player === undefined) return;
+      try {
+        player.native.setProperty('panscan', 0);
+        player.native.setProperty('video-zoom', 0);
+        player.native.setProperty('video-pan-x', 0);
+        player.native.setProperty('video-pan-y', 0);
+      } catch (_) {
+        // MPV can reject writes during attachment; exiting PiP reapplies transforms.
+      }
+      return;
+    }
     this.applyVideoAspectMode();
     this.applyVideoZoomPan();
   }
@@ -417,6 +436,8 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
 
   reapplyEnhancements(): void {
     this.applyPlaybackAudio();
+    if (this.subtitleStylePrefs !== undefined) this.applySubtitleStyle(this.subtitleStylePrefs);
+    this.applyPendingSubtitleOptions();
     if (this.pendingShaderPaths.length > 0) this.setGlslShaders(this.pendingShaderPaths);
     if (this.pendingInterpolation !== 'off') this.setInterpolation(this.pendingInterpolation);
     this.applyDeband();
@@ -558,20 +579,6 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     this.subtitleFontsDir = dir;
   }
 
-  setSubtitleFont(fontsDir: string, fontName: string): boolean {
-    this.subtitleFontsDir = fontsDir;
-    const player: Player | undefined = this.player;
-    if (player === undefined) return false;
-    const useCustom: boolean = fontsDir.length > 0 && fontName.length > 0;
-    try {
-      player.native.setProperty('sub-fonts-dir', useCustom ? fontsDir : '');
-      player.native.setProperty('sub-font', useCustom ? fontName : 'HarmonyOS Sans');
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
   applySubtitleStyle(prefs: AppPreferences): void {
     this.subtitleStylePrefs = prefs;
     const player: Player | undefined = this.player;
@@ -608,10 +615,24 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     }
   }
 
+  private applyPendingSubtitleOptions(): void {
+    const player: Player | undefined = this.player;
+    if (player === undefined) return;
+    try {
+      player.native.setProperty('sub-pos', this.pendingSubPos);
+      player.native.setProperty('sub-ass-override', this.pendingSubAssOverride);
+      player.native.setProperty('sub-codepage', this.pendingSubCodepage);
+    } catch (_) {
+      // MPV can reject writes during attachment; file-ready reapplies these settings.
+    }
+  }
+
   setSubtitlePos(pos: number): boolean {
+    const clamped: number = Number.isFinite(pos) ? Math.max(50, Math.min(100, Math.round(pos))) : 100;
+    this.pendingSubPos = clamped;
     if (this.player === undefined) return false;
     try {
-      this.player.native.setProperty('sub-pos', Math.max(50, Math.min(100, Math.round(pos))));
+      this.player.native.setProperty('sub-pos', clamped);
       return true;
     } catch (_) {
       return false;
@@ -619,6 +640,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   }
 
   setSubtitleAssOverride(mode: 'no' | 'yes' | 'force'): boolean {
+    this.pendingSubAssOverride = mode;
     if (this.player === undefined) return false;
     try {
       this.player.native.setProperty('sub-ass-override', mode);
@@ -629,6 +651,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   }
 
   setSubtitleCodepage(codepage: string): boolean {
+    this.pendingSubCodepage = codepage;
     if (this.player === undefined) return false;
     try {
       this.player.native.setProperty('sub-codepage', codepage);
@@ -742,6 +765,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     if (this.subtitleStylePrefs !== undefined) {
       this.applySubtitleStyle(this.subtitleStylePrefs);
     }
+    this.applyPendingSubtitleOptions();
     if (this.pendingShaderPaths.length > 0) {
       this.setGlslShaders(this.pendingShaderPaths);
     }
@@ -847,6 +871,12 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       this.closeExternalSubtitleFile(opened);
       return { status: 'failed' };
     }
+  }
+
+  /** Closes external and auto-loaded sidecar subtitle FDs for the current session. */
+  clearSessionExternalSubtitles(): void {
+    this.closeExternalSubtitleFile();
+    this.closeAutoSubtitleFiles();
   }
 
   /** Called after PlayerController.release() has destroyed the native Player. */

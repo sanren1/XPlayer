@@ -49,7 +49,7 @@ import {
 } from '../player/TrackSubtitleModel';
 import { MpvTrackSnapshot, MpvTrackSubtitlePort } from '../player/MpvTrackSubtitlePort';
 import { Anime4kShaderFiles } from '../player/Anime4kShaderFiles';
-import { clearSubtitleFonts, getSubtitleFontsDir, importSubtitleFont } from '../player/SubtitleFontFiles';
+import { clearSubtitleFonts, getSubtitleFontsDir, importSubtitleFontWithFamily } from '../player/SubtitleFontFiles';
 import { prepareMpvConfigDir } from '../player/MpvConfigFiles';
 import { sampleSystemPerf } from '../player/SystemPerfMonitor';
 import { anime4kLabel } from '../player/Anime4kShaderManager';
@@ -87,7 +87,7 @@ import {
   videoScaleForMode,
   pipContentSize,
   snapZoomScale,
-  clampPan,
+  clampFreePan,
   zoomAnchorPan,
   DEFAULT_MPV_PLAYBACK_AUDIO,
   DEFAULT_MPV_VIDEO_COLOR,
@@ -228,6 +228,7 @@ struct PlayerPage {
   @State private zoomScale: number = 1;
   @State private panX: number = 0;
   @State private panY: number = 0;
+  @State private freeRotateDeg: number = 0;
   @State private abLoopA: number = -1;
   @State private abLoopB: number = -1;
   @State private repeatOne: boolean = false;
@@ -525,6 +526,9 @@ struct PlayerPage {
         this.zoomScale = 1;
         this.panX = 0;
         this.panY = 0;
+        this.freeRotateDeg = 0;
+        this.cancelActiveSeek();
+        this.trackCommandPort.clearSessionExternalSubtitles();
         this.abLoopA = -1;
         this.abLoopB = -1;
         this.trackCommandPort.clearAbLoop();
@@ -568,25 +572,9 @@ struct PlayerPage {
       }
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) void this.persistNetworkProgress(state).catch((): void => {});
       this.syncMediaServerProgress(state);
-      if (state.engineId === 'mpv' && state.generation !== this.chapterGeneration && this.canRestoreVideoPreferences(state)) {
-        this.chapterGeneration = state.generation;
-        this.chapters = this.trackCommandPort.readChapters();
-      }
-      if (state.engineId === 'mpv' && state.generation !== this.enhancementsGeneration && this.canRestoreVideoPreferences(state)) {
-        // MPV publishes ready after file-loaded; the port also observes FPS reported later.
-        this.enhancementsGeneration = state.generation;
-        this.syncMpvViewportTransform();
-        this.trackCommandPort.reapplyEnhancements();
-        this.trackCommandPort.refresh();
-        if (state.media !== undefined && !this.btStream) void this.trackCommandPort.discoverExternalAudio(state.media).catch((): void => {});
-      }
-      if (state.engineId === 'mpv' && state.generation !== this.autoSubtitleGeneration && this.canRestoreVideoPreferences(state)) {
-        void this.loadAutoSiblingSubtitles(state);
-      }
-      if (state.engineId === 'mpv' && state.generation !== this.networkSubtitleGeneration &&
-        this.isAnyNetworkLeaseUri(state.media?.uri) && this.canRestoreVideoPreferences(state)) {
-        this.networkSubtitleGeneration = state.generation;
-        void this.loadNetworkSubtitles(state);
+      this.syncForegroundMpvState(state);
+      if (state.phase === 'error') {
+        this.cancelActiveSeek();
       }
       if (state.phase === 'playing') this.completedGeneration = undefined; // replay: re-arm the next real ending
       if (state.phase !== 'ended' && this.completedGeneration !== state.generation) this.ended = false; // outro keeps its end screen
@@ -615,14 +603,52 @@ struct PlayerPage {
       (state.phase === 'playing' || state.phase === 'buffering'));
   }
 
+  private syncForegroundMpvState(state: PlayerState): void {
+    if (!this.pageActive || state.engineId !== 'mpv' || !this.canRestoreVideoPreferences(state)) return;
+    if (state.generation !== this.chapterGeneration) {
+      this.chapterGeneration = state.generation;
+      this.chapters = this.trackCommandPort.readChapters();
+    }
+    if (state.generation !== this.enhancementsGeneration) {
+      // MPV publishes ready after file-loaded; the port also observes FPS reported later.
+      this.enhancementsGeneration = state.generation;
+      this.syncMpvViewportTransform();
+      this.trackCommandPort.reapplyEnhancements();
+      this.trackCommandPort.refresh();
+      if (state.media !== undefined && !this.btStream) void this.trackCommandPort.discoverExternalAudio(state.media).catch((): void => {});
+    }
+    if (state.generation !== this.autoSubtitleGeneration) {
+      void this.loadAutoSiblingSubtitles(state);
+    }
+    if (state.generation !== this.networkSubtitleGeneration && this.isAnyNetworkLeaseUri(state.media?.uri)) {
+      this.networkSubtitleGeneration = state.generation;
+      void this.loadNetworkSubtitles(state);
+    }
+  }
+
+  private cancelActiveSeek(): void {
+    this.sliderDragging = false;
+    this.resumeAfterSliderDrag = false;
+    this.wasPlayingBeforeSeek = false;
+    this.snappedChapterIndex = -1;
+    this.lastLiveSeekAt = 0;
+    this.lastLiveSeekMs = -1;
+    this.osdText = '';
+    this.seekCoordinator.cancel();
+    this.presenter.cancelSeekPreview();
+  }
+
   onPageShow(): void {
     this.pageShown = true;
-    this.syncScreenAwake(this.controller.getState());
+    const state: PlayerState = this.controller.getState();
+    this.syncScreenAwake(state);
     this.pageActive = true;
     this.teardownPending = false;
+    this.syncTrackSession(state);
+    this.syncForegroundMpvState(state);
     this.syncStatsPolling();
     recordDiagnostic({ level: 'debug', category: 'page', eventCode: 'PAGE_SHOW',
-      controllerGeneration: this.controller.getState().generation });
+      controllerGeneration: state.generation });
   }
 
   onPageHide(): void {
@@ -633,10 +659,7 @@ struct PlayerPage {
     this.handleLongPressEnd();
     this.stopStatsPolling();
     this.clearOsdTimer();
-    this.osdText = '';
-    this.sliderDragging = false;
-    this.resumeAfterSliderDrag = false;
-    this.snappedChapterIndex = -1;
+    this.cancelActiveSeek();
     if (!this.subtitlePickerInFlight && !this.pipRequested) {
       void this.persistCurrentPlaybackHistory(true);
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
@@ -686,7 +709,8 @@ struct PlayerPage {
     }
     if (action === 'volume-up' || action === 'volume-down') {
       const maxVol: number = this.presentation.engineId === 'mpv' ? this.mpvAudio.boostPercent : 100;
-      const cur: number = this.presentation.volumePercent ?? 50;
+      const cur: number = boostedSliderValue(this.liveSystemVolumePercent ?? this.presentation.volumePercent,
+        this.presentation.engineId === 'mpv' ? this.mpvAudio.gainPercent : 100) ?? 50;
       const next: number = Math.max(0, Math.min(maxVol, cur + (action === 'volume-up' ? 5 : -5)));
       this.setVolumeFromUi(next);
       this.showTransientOsd(`音量 ${next}%`);
@@ -762,6 +786,7 @@ struct PlayerPage {
     this.trackCommandPort.cancelExternalAudioLoad();
     void this.avSessionAdapter.release();
     this.clearOsdTimer();
+    clearTimeout(this.gestureOsdTimer);
     this.clearLockAutoHide();
     this.clearSleepTimer();
     if (this.noticeClearTimer !== undefined) {
@@ -853,12 +878,13 @@ struct PlayerPage {
         const phase = this.controller.getState().phase;
         this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(this.controller.getState()), phase);
         if (active) {
-          if (this.currentEngineId() === 'mpv') this.trackCommandPort.resetVideoZoomPan();
+          this.freeRotateDeg = 0;
+          if (this.currentEngineId() === 'mpv') this.trackCommandPort.setTemporaryViewportReset(true);
           this.preparePip(this.controller.getState());
           this.presenter.setControlsVisible(false);
           this.pipController.updatePlaybackState(phase === 'playing' || phase === 'buffering');
         } else {
-          this.syncMpvViewportTransform();
+          if (this.currentEngineId() === 'mpv') this.trackCommandPort.setTemporaryViewportReset(false);
           if (this.pageShown) {
             this.showControls();
           } else if (!this.subtitlePickerInFlight) {
@@ -902,14 +928,15 @@ struct PlayerPage {
     this.menuState = CLOSED_MENU;
     this.pipRequested = true;
     this.pipLayout = true;
-    if (this.currentEngineId() === 'mpv') this.trackCommandPort.resetVideoZoomPan();
+    this.freeRotateDeg = 0;
+    if (this.currentEngineId() === 'mpv') this.trackCommandPort.setTemporaryViewportReset(true);
     this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(state), state.phase);
     const started: boolean = await this.pipController.start(host as common.UIAbilityContext, component,
       size.width, size.height, this.pipHandlers(host as common.UIAbilityContext));
     if (!started && !this.teardownCompleted && !this.engineSwitchPending && !this.playlistBusy && !this.leavingPlayback) {
       this.pipRequested = this.pipController.hasWindow();
       this.pipLayout = this.pipRequested;
-      if (!this.pipLayout) this.syncMpvViewportTransform();
+      if (!this.pipLayout && this.currentEngineId() === 'mpv') this.trackCommandPort.setTemporaryViewportReset(false);
       const current: PlayerState = this.controller.getState();
       this.avSessionAdapter.updateBackgroundPlayback(this.allowsBackgroundPlayback(current), current.phase);
       if (this.pipRequested) return;
@@ -1473,6 +1500,7 @@ struct PlayerPage {
       this.zoomScale = 1;
       this.panX = 0;
       this.panY = 0;
+      this.freeRotateDeg = 0;
       this.trackCommandPort.resetVideoZoomPan();
       this.audioDelayMs = 0;
       this.trackCommandPort.setAudioDelayMs(0);
@@ -2020,21 +2048,13 @@ struct PlayerPage {
     return this.videoMirror === 'vertical' ? -1 : 1;
   }
 
-  private syncMpvZoomPan(): void {
-    if (this.currentEngineId() !== 'mpv' || this.pipLayout) return;
-    const panXNorm: number = this.surfaceWidth > 0 ? this.panX / this.surfaceWidth : 0;
-    const panYNorm: number = this.surfaceHeight > 0 ? this.panY / this.surfaceHeight : 0;
-    this.trackCommandPort.setVideoZoomPan(this.zoomScale, panXNorm, panYNorm);
-  }
-
   private syncMpvViewportTransform(): void {
     if (this.currentEngineId() !== 'mpv') return;
     if (this.pipLayout) {
-      this.trackCommandPort.resetVideoZoomPan();
+      this.trackCommandPort.setTemporaryViewportReset(true);
       return;
     }
     this.trackCommandPort.setVideoAspectMode(this.aspectMode);
-    this.syncMpvZoomPan();
   }
 
   private seekSubtitleLine(delta: -1 | 1): void {
@@ -2057,12 +2077,13 @@ struct PlayerPage {
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const selectedUris: Array<string> = await documentPicker.select(options);
       if (selectedUris.length === 0 || selectedUris[0].length === 0) return;
-      const savedFile: string | undefined = importSubtitleFont(ctx.filesDir, selectedUris[0]);
-      if (savedFile === undefined) {
+      const imported = importSubtitleFontWithFamily(ctx.filesDir, selectedUris[0]);
+      if (imported === undefined) {
         this.showTransientOsd('字体导入失败');
         return;
       }
-      const displayName: string = savedFile.replace(/\.(ttf|otf|ttc)$/i, '').trim() || savedFile;
+      const savedFile: string = imported.fileName;
+      const displayName: string = imported.familyName;
       const nextPrefs: AppPreferences = withPreferences(this.prefs, {
         subtitleCustomFontFile: savedFile,
         subtitleFontName: displayName
@@ -2411,12 +2432,14 @@ struct PlayerPage {
     );
     if (mode === SliderChangeMode.Begin) {
       this.ended = false;
-      const wasPlaying: boolean = this.controller.getState().phase === 'playing';
-      this.resumeAfterSliderDrag = wasPlaying;
-      if (wasPlaying) {
-        void this.controller.pause().catch((): void => {});
+      if (!this.sliderDragging) {
+        const wasPlaying: boolean = this.controller.getState().phase === 'playing';
+        this.resumeAfterSliderDrag = wasPlaying;
+        if (wasPlaying) {
+          void this.controller.pause().catch((): void => {});
+        }
+        this.sliderDragging = true;
       }
-      this.sliderDragging = true;
       this.lastLiveSeekAt = 0;
       this.lastLiveSeekMs = -1;
       const prevSnapped: number = this.snappedChapterIndex;
@@ -2441,12 +2464,15 @@ struct PlayerPage {
       }
       const target: number = this.seekCoordinator.preview(snapped.timeMs, duration, current);
       this.presenter.updateSeekPreview(target);
-      if (!this.isNetworkMedia() && duration > 0) {
+      if (!this.isNetworkMedia() && this.presentation.engineId === 'mpv' && !this.liveSeekInFlight && duration > 0) {
         const now: number = Date.now();
         if (now - this.lastLiveSeekAt >= 120 && (this.lastLiveSeekMs < 0 || Math.abs(target - this.lastLiveSeekMs) >= 200)) {
           this.lastLiveSeekAt = now;
           this.lastLiveSeekMs = target;
-          void this.controller.seek(target).catch((): void => {});
+          this.liveSeekInFlight = true;
+          void this.controller.seek(target).catch((): void => {}).finally((): void => {
+            this.liveSeekInFlight = false;
+          });
         }
       }
       this.osdText = snapped.snappedChapter !== undefined
@@ -2467,6 +2493,10 @@ struct PlayerPage {
           if (shouldResume && !this.teardownCompleted && !this.ended) {
             void this.controller.play().catch((): void => {});
           }
+        }).catch((): void => {
+          if (shouldResume && !this.teardownCompleted && !this.ended) {
+            void this.controller.play().catch((): void => {});
+          }
         });
         if (mode === SliderChangeMode.Click && snapped.snappedChapter !== undefined) {
           this.showTransientOsd(snapped.snappedChapter.title);
@@ -2479,6 +2509,15 @@ struct PlayerPage {
       }
       this.refreshAutoHide(true);
     }
+  }
+
+  private handleTimelineSliderCancel(): void {
+    const shouldResume: boolean = this.resumeAfterSliderDrag;
+    this.cancelActiveSeek();
+    if (shouldResume && !this.teardownCompleted && !this.ended) {
+      void this.controller.play().catch((): void => {});
+    }
+    this.refreshAutoHide(true);
   }
 
   private maybeAutoLandscape(width: number, height: number): void {
@@ -2530,38 +2569,69 @@ struct PlayerPage {
   // Live pinch step: scale is already clamped, no snapping until release.
   private setZoom(scale: number, centerX: number, centerY: number): void {
     const from: number = this.zoomScale;
-    this.panX = clampPan(zoomAnchorPan(this.panX, centerX, this.canvasWidthVp / 2, from, scale), this.canvasWidthVp * (scale - 1));
-    this.panY = clampPan(zoomAnchorPan(this.panY, centerY, this.canvasHeightVp / 2, from, scale), this.canvasHeightVp * (scale - 1));
+    this.panX = clampFreePan(zoomAnchorPan(this.panX, centerX, this.canvasWidthVp / 2, from, scale), this.canvasWidthVp, scale);
+    this.panY = clampFreePan(zoomAnchorPan(this.panY, centerY, this.canvasHeightVp / 2, from, scale), this.canvasHeightVp, scale);
     this.zoomScale = scale;
-    this.syncMpvZoomPan();
   }
 
   private settleZoom(target: number): void {
+    const resetPan: boolean = target === 1 && Math.abs(this.freeRotateDeg) < 0.5;
     this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
       this.zoomScale = target;
-      this.panX = target === 1 ? 0 : clampPan(this.panX, this.canvasWidthVp * (target - 1));
-      this.panY = target === 1 ? 0 : clampPan(this.panY, this.canvasHeightVp * (target - 1));
+      this.panX = resetPan ? 0 : clampFreePan(this.panX, this.canvasWidthVp, target);
+      this.panY = resetPan ? 0 : clampFreePan(this.panY, this.canvasHeightVp, target);
     });
-    if (this.currentEngineId() === 'mpv' && !this.pipLayout) {
-      if (target === 1) {
-        this.trackCommandPort.resetVideoZoomPan();
-        if (this.aspectMode !== 'fit') {
-          this.trackCommandPort.setVideoAspectMode(this.aspectMode);
-        }
-      } else {
-        this.syncMpvZoomPan();
-      }
-    }
   }
 
   private panVideo(x: number, y: number): void {
-    if (this.zoomScale <= 1.01) return;
-    this.panX = clampPan(this.panX + x, this.canvasWidthVp * (this.zoomScale - 1));
-    this.panY = clampPan(this.panY + y, this.canvasHeightVp * (this.zoomScale - 1));
-    this.syncMpvZoomPan();
+    this.panX = clampFreePan(this.panX + x, this.canvasWidthVp, this.zoomScale);
+    this.panY = clampFreePan(this.panY + y, this.canvasHeightVp, this.zoomScale);
+  }
+
+  private normalizeFreeAngle(deg: number): number {
+    let a: number = deg % 360;
+    if (a > 180) a -= 360;
+    if (a <= -180) a += 360;
+    return a === 0 ? 0 : a;
+  }
+
+  private rotateFree(angleDeltaDeg: number): void {
+    if (!Number.isFinite(angleDeltaDeg)) return;
+    this.freeRotateDeg = this.normalizeFreeAngle(this.freeRotateDeg + angleDeltaDeg);
+  }
+
+  private settleFreeRotate(): void {
+    const snaps: ReadonlyArray<number> = [0, 90, -90, 180];
+    let target: number = this.freeRotateDeg;
+    for (const snap of snaps) {
+      const diff: number = Math.abs(this.normalizeFreeAngle(this.freeRotateDeg - snap));
+      if (diff <= 5) {
+        target = snap;
+        break;
+      }
+    }
+    if (target !== this.freeRotateDeg) {
+      void this.gestureFeedback();
+      this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+        this.freeRotateDeg = target;
+      });
+    }
+  }
+
+  private resetZoom(): void {
+    this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+      this.zoomScale = 1;
+      this.panX = 0;
+      this.panY = 0;
+      this.freeRotateDeg = 0;
+    });
+    if (this.currentEngineId() === 'mpv' && !this.pipLayout) {
+      this.trackCommandPort.resetVideoZoomPan();
+    }
   }
 
   private async saveScreenshot(): Promise<void> {
+    if (this.subtitlePickerInFlight || this.teardownCompleted) return;
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (host === undefined || this.presentation.engineId !== 'mpv') {
       this.showTransientOsd('截图仅支持 MPV 引擎');
@@ -2625,6 +2695,7 @@ struct PlayerPage {
           .width(this.surfaceWidth || '100%').height(this.surfaceHeight || '100%')
           .scale({ x: this.pipLayout ? 1 : this.videoScale * this.zoomScale * this.mirrorScaleX(), y: this.pipLayout ? 1 : this.videoScale * this.zoomScale * this.mirrorScaleY() })
           .translate({ x: this.pipLayout ? 0 : this.panX, y: this.pipLayout ? 0 : this.panY })
+          .rotate({ angle: this.pipLayout ? 0 : this.freeRotateDeg })
           .opacity(this.currentEngineId() === 'avplayer' ? 1 : 0)
       }
       if (this.currentEngineId() === 'mpv' && this.mpvSurfaceReady && this.mpvSurfaceController !== undefined) {
@@ -2633,8 +2704,9 @@ struct PlayerPage {
             type: XComponentType.SURFACE, controller: this.mpvSurfaceController })
             .width(this.pipLayout ? (this.surfaceWidth || '100%') : '100%')
             .height(this.pipLayout ? (this.surfaceHeight || '100%') : '100%')
-            .scale({ x: this.pipLayout ? 1 : this.mirrorScaleX(), y: this.pipLayout ? 1 : this.mirrorScaleY() })
-            .translate({ x: 0, y: 0 })
+            .scale({ x: this.pipLayout ? 1 : this.zoomScale * this.mirrorScaleX(), y: this.pipLayout ? 1 : this.zoomScale * this.mirrorScaleY() })
+            .translate({ x: this.pipLayout ? 0 : this.panX, y: this.pipLayout ? 0 : this.panY })
+            .rotate({ angle: this.pipLayout ? 0 : this.freeRotateDeg })
         }, (epoch: number): string => `mpv-surface-${epoch}`)
       }
     }
@@ -2680,6 +2752,8 @@ struct PlayerPage {
           this.settleZoom(target);
         },
         onPan: (x: number, y: number) => this.panVideo(x, y),
+        onRotate: (angleDeltaDeg: number) => this.rotateFree(angleDeltaDeg),
+        onRotateEnd: () => this.settleFreeRotate(),
         onSingleTap: () => this.handleCanvasTap(),
         onDoubleTap: (zone: TapZone) => this.handleDoubleTap(zone),
         onLongPressStart: () => this.handleLongPressStart(),
@@ -2833,6 +2907,8 @@ struct PlayerPage {
         },
         onSelectSleepMinutes: (mins: number) => { this.setSleepMinutes(mins); },
         zoomScale: this.zoomScale,
+        freeRotateDeg: this.freeRotateDeg,
+        liveSystemVolumePercent: this.liveSystemVolumePercent,
         canPrev: this.playlistTarget(-1) !== undefined,
         canNext: this.playlistTarget(1) !== undefined,
         playlist: this.routePlaylist,
@@ -2869,6 +2945,7 @@ struct PlayerPage {
         onNext: () => { void this.movePlaylist(1); },
         onSelectPlaylistIndex: (index: number) => { void this.selectPlaylistIndex(index); },
         onSliderChange: (v: number, m: SliderChangeMode, w?: number) => this.handleTimelineSliderChange(v, m, w ?? 0),
+        onSliderCancel: () => this.handleTimelineSliderCancel(),
         onToggleMenu: (root: PlayerMenuRoot) => {
           this.menuState = toggleMenuRoot(this.menuState, root);
           this.showControls();
@@ -2955,7 +3032,7 @@ struct PlayerPage {
           this.trackCommandPort.clearAbLoop();
           this.showTransientOsd('已清除 A-B 循环');
         },
-        onResetZoom: () => this.settleZoom(1),
+        onResetZoom: () => this.resetZoom(),
         onSelectSubtitle: (id: string) => {
           if (this.trackSnapshot.subtitles.tracks.some((track: TrackDescriptor): boolean => track.id === id && track.source === 'embedded')) {
             void this.changeVideoPreference({ subtitleTrackId: id }, () => this.trackPresenter.selectSubtitleTrack(id));

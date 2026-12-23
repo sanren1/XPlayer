@@ -75,13 +75,14 @@ struct OverlayIconButton {
   @Prop active: boolean = false;
   @Prop isEnabled: boolean = true;
   @Prop buttonSize: number = CONTROL_TARGET_VP;
+  @Prop iconSize: number = 0;
   @State private hovered: boolean = false;
   action: () => void = () => {};
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
       SymbolGlyph(this.symbol)
-        .fontSize(this.buttonSize <= 42 ? 22 : 26)
+        .fontSize(this.iconSize > 0 ? this.iconSize : (this.buttonSize <= 42 ? 22 : 26))
         .fontWeight(FontWeight.Bold)
         .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE), this.active ? 1 : -1)
         .fontColor([!this.isEnabled ? '#4DFFFFFF' : (this.active ? Tokens.accentOnDark : Color.White)])
@@ -188,6 +189,8 @@ export struct PlayerOverlay {
   @Prop canRepeatOne: boolean = true;
   @Prop sleepMinutes: number = 0;
   @Prop @Watch('onZoomChanged') zoomScale: number = 1;
+  @Prop @Watch('onZoomChanged') freeRotateDeg: number = 0;
+  @Prop liveSystemVolumePercent: number | undefined = undefined;
   @State private zoomHudVisible: boolean = false;
   private zoomHudTimer: number = -1;
   @Prop canPrev: boolean = false;
@@ -250,6 +253,7 @@ export struct PlayerOverlay {
   @State private thumbSnapAnimating: boolean = false;
   private touchDownX: number = 0;
   private touchMoved: boolean = false;
+  private activeTouchId: number | undefined = undefined;
   private thumbAnimTimer: number = -1;
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
@@ -263,6 +267,7 @@ export struct PlayerOverlay {
   onNext: () => void = () => {};
   onSelectPlaylistIndex: (index: number) => void = () => {};
   onSliderChange: (value: number, mode: SliderChangeMode, trackWidthVp?: number) => void = () => {};
+  onSliderCancel: () => void = () => {};
   onToggleMenu: (root: PlayerMenuRoot) => void = () => {};
   onCloseMenu: () => void = () => {};
   onSelectEngine: (id: 'avplayer' | 'mpv') => void = () => {};
@@ -599,7 +604,7 @@ export struct PlayerOverlay {
       viewportHeightVp: this.effectiveHeightVp(),
       subPage: this.menuSubPage,
       brightnessPercent: this.snapshot?.brightnessPercent,
-      volumePercent: boostedSliderValue(this.snapshot?.volumePercent, this.mpvToolsEnabled ? this.mpvAudio.gainPercent : 100),
+      volumePercent: boostedSliderValue(this.liveSystemVolumePercent ?? this.snapshot?.volumePercent, this.mpvToolsEnabled ? this.mpvAudio.gainPercent : 100),
       volumeMaxPercent: this.mpvToolsEnabled ? this.mpvAudio.boostPercent : 100,
       boostEnabled: this.mpvToolsEnabled,
       boostPercent: this.mpvAudio.boostPercent,
@@ -770,7 +775,7 @@ export struct PlayerOverlay {
   }
 
   private hasHudActions(): boolean {
-    return this.abLoopA >= 0 || (this.zoomScale !== 1 && this.zoomHudVisible);
+    return this.abLoopA >= 0 || ((this.zoomScale !== 1 || Math.abs(this.freeRotateDeg) >= 0.5) && this.zoomHudVisible);
   }
 
   private centerHudOffset(): number {
@@ -863,12 +868,18 @@ export struct PlayerOverlay {
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
           .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }).animation({ curve: Motion.springQuick })))
       }
-      if (!this.isLocked() && this.zoomScale !== 1 && (this.zoomHudVisible || this.isVisible())) {
+      if (!this.isLocked() && (this.zoomScale !== 1 || Math.abs(this.freeRotateDeg) >= 0.5) && (this.zoomHudVisible || this.isVisible())) {
         Row() {
           PlayerHudSurface() {
             Row({ space: Tokens.space2 }) {
-              Text(`${this.zoomScale.toFixed(1)}×`).fontSize(Tokens.fontCaption).fontColor(Color.White)
-              OverlayIconButton({ symbol: $r('sys.symbol.arrow_clockwise_circle_fill'), a11yLabel: '还原缩放', action: () => this.onResetZoom() })
+              Text(Math.abs(this.freeRotateDeg) >= 0.5
+                ? `${this.zoomScale.toFixed(1)}× · ${Math.round(this.freeRotateDeg)}°`
+                : `${this.zoomScale.toFixed(1)}×`)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Color.White)
+                .fontFeature("'tnum' 1")
+              OverlayIconButton({ symbol: $r('sys.symbol.arrow_counterclockwise'), a11yLabel: '还原缩放', buttonSize: 32, iconSize: 16, action: () => this.onResetZoom() })
             }
             .padding({ left: Tokens.space3, right: Tokens.space2 })
           }
@@ -1474,20 +1485,30 @@ export struct PlayerOverlay {
               })
               .onTouch((event: TouchEvent): void => {
                 const durationMs: number = this.durationMs();
-                if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
-                event.stopPropagation();
-                const touch: TouchObject | undefined = event.touches.length > 0
-                  ? event.touches[0]
-                  : (event.changedTouches.length > 0 ? event.changedTouches[0] : undefined);
-                if (touch === undefined) return;
-                const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
-                const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
-                const rawMs: number = (localX / effectiveWidth) * durationMs;
                 if (event.type === TouchType.Down) {
+                  if (this.activeTouchId !== undefined) return;
+                  if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
+                  const touch: TouchObject | undefined = event.changedTouches.length > 0
+                    ? event.changedTouches[0]
+                    : (event.touches.length > 0 ? event.touches[0] : undefined);
+                  if (touch === undefined) return;
+                  event.stopPropagation();
+                  this.activeTouchId = touch.id;
                   this.touchDownX = touch.x;
                   this.touchMoved = false;
+                  const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+                  const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+                  const rawMs: number = (localX / effectiveWidth) * durationMs;
                   this.onSliderChange(rawMs, SliderChangeMode.Begin, this.sliderWidthVp);
                 } else if (event.type === TouchType.Move) {
+                  if (this.activeTouchId === undefined) return;
+                  const touch: TouchObject | undefined = event.touches.find((t: TouchObject): boolean => t.id === this.activeTouchId);
+                  if (touch === undefined) return;
+                  if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
+                  event.stopPropagation();
+                  const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+                  const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+                  const rawMs: number = (localX / effectiveWidth) * durationMs;
                   if (Math.abs(touch.x - this.touchDownX) >= 4) {
                     this.touchMoved = true;
                   }
@@ -1498,9 +1519,30 @@ export struct PlayerOverlay {
                   } else {
                     this.magnetPullVp = 0;
                   }
-                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                } else if (event.type === TouchType.Up) {
+                  if (this.activeTouchId === undefined) return;
+                  const touch: TouchObject | undefined = event.changedTouches.find((t: TouchObject): boolean => t.id === this.activeTouchId);
+                  if (touch === undefined) return;
+                  event.stopPropagation();
+                  this.activeTouchId = undefined;
                   this.magnetPullVp = 0;
+                  if (durationMs <= 0 || this.sliderWidthVp <= 16) {
+                    this.onSliderCancel();
+                    return;
+                  }
+                  const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+                  const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+                  const rawMs: number = (localX / effectiveWidth) * durationMs;
                   this.onSliderChange(rawMs, this.touchMoved ? SliderChangeMode.End : SliderChangeMode.Click, this.sliderWidthVp);
+                } else if (event.type === TouchType.Cancel) {
+                  if (this.activeTouchId === undefined) return;
+                  const matchesActive: boolean = event.changedTouches.length === 0 ||
+                    event.changedTouches.some((t: TouchObject): boolean => t.id === this.activeTouchId);
+                  if (!matchesActive) return;
+                  event.stopPropagation();
+                  this.activeTouchId = undefined;
+                  this.magnetPullVp = 0;
+                  this.onSliderCancel();
                 }
               })
               Text(this.durationMs() > 0 ? formatPlaybackTime(this.durationMs()) : '--:--')

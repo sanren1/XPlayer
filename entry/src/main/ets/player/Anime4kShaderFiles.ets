@@ -68,11 +68,28 @@ export class Anime4kShaderFiles {
       }
       if (valid) continue;
       const exact: ArrayBuffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-      const file: fs.File = fs.openSync(dstPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      const tmpPath: string = `${dstPath}.tmp-${Date.now()}`;
+      const file: fs.File = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      let closed: boolean = false;
       try {
         fs.writeSync(file.fd, exact);
-      } finally {
         fs.closeSync(file);
+        closed = true;
+        fs.renameSync(tmpPath, dstPath);
+      } catch (err) {
+        if (!closed) {
+          try {
+            fs.closeSync(file);
+          } catch (_) {
+            // Best-effort close.
+          }
+        }
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch (_) {
+          // Best-effort cleanup of temp file.
+        }
+        throw new Error(err instanceof Error ? err.message : 'Failed to extract shader file');
       }
     }
     this.extractedDir = rootDir;

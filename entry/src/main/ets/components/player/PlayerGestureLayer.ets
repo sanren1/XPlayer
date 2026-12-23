@@ -30,6 +30,8 @@ export struct PlayerGestureLayer {
   onZoom: (scale: number, centerX: number, centerY: number) => void = () => {};
   onZoomEnd: () => void = () => {};
   onPan: (x: number, y: number) => void = () => {};
+  onRotate: (angleDeltaDeg: number) => void = () => {};
+  onRotateEnd: () => void = () => {};
 
   onSingleTap: () => void = () => {};
   onDoubleTap: (zone: TapZone) => void = () => {};
@@ -55,6 +57,7 @@ export struct PlayerGestureLayer {
   private startZoom: number | undefined = undefined;
   private panStartX: number = 0;
   private panStartY: number = 0;
+  private lastAngle: number = 0;
   private downInEdge: boolean = false;
 
   private finishPinch(): void {
@@ -107,13 +110,55 @@ export struct PlayerGestureLayer {
         .onTouch((event: TouchEvent): void => this.recordTouchDown(event))
         .gesture(
           GestureGroup(GestureMode.Exclusive,
-            PinchGesture({ fingers: 2, distance: 4 })
-              .onActionStart((): void => { if (this.canRunGestures()) this.startZoom = this.zoomScale; })
-              .onActionUpdate((event: GestureEvent): void => {
-                if (this.startZoom !== undefined && this.canRunGestures()) this.onZoom(clampZoomScale(this.startZoom * event.scale), event.pinchCenterX, event.pinchCenterY);
-              })
-              .onActionEnd((): void => this.finishPinch())
-              .onActionCancel((): void => this.finishPinch()),
+            GestureGroup(GestureMode.Parallel,
+              PinchGesture({ fingers: 2, distance: 4 })
+                .onActionStart((): void => { if (this.canRunGestures()) this.startZoom = this.zoomScale; })
+                .onActionUpdate((event: GestureEvent): void => {
+                  if (this.startZoom !== undefined && this.canRunGestures()) this.onZoom(clampZoomScale(this.startZoom * event.scale), event.pinchCenterX, event.pinchCenterY);
+                })
+                .onActionEnd((): void => this.finishPinch())
+                .onActionCancel((): void => this.finishPinch()),
+              PanGesture({ fingers: 2, direction: PanDirection.All, distance: 2 })
+                .onActionStart((): void => {
+                  if (!this.canRunGestures()) return;
+                  this.dragKind = 'pan';
+                  this.panStartX = 0;
+                  this.panStartY = 0;
+                })
+                .onActionUpdate((event: GestureEvent): void => {
+                  if (this.dragKind !== 'pan' || !this.canRunGestures()) return;
+                  this.onPan(event.offsetX - this.panStartX, event.offsetY - this.panStartY);
+                  this.panStartX = event.offsetX;
+                  this.panStartY = event.offsetY;
+                })
+                .onActionEnd((): void => {
+                  if (this.dragKind === 'pan') this.onGestureEnd();
+                  this.dragKind = 'none';
+                })
+                .onActionCancel((): void => {
+                  if (this.dragKind === 'pan') this.onGestureEnd();
+                  this.dragKind = 'none';
+                }),
+              RotationGesture({ fingers: 2, angle: 2 })
+                .onActionStart((): void => {
+                  if (!this.canRunGestures()) return;
+                  this.lastAngle = 0;
+                })
+                .onActionUpdate((event: GestureEvent): void => {
+                  if (!this.canRunGestures()) return;
+                  const delta: number = event.angle - this.lastAngle;
+                  this.lastAngle = event.angle;
+                  this.onRotate(delta);
+                })
+                .onActionEnd((): void => {
+                  this.lastAngle = 0;
+                  this.onRotateEnd();
+                })
+                .onActionCancel((): void => {
+                  this.lastAngle = 0;
+                  this.onRotateEnd();
+                })
+            ),
             TapGesture({ count: 2 }).onAction((event: GestureEvent): void => {
               if (!this.canRunGestures() || this.downInEdge) return;
               const x: number = event.fingerList.length > 0 ? event.fingerList[0].localX : this.areaWidth / 2;
@@ -137,27 +182,6 @@ export struct PlayerGestureLayer {
               })
               .onActionCancel((): void => {
                 this.onLongPressEnd();
-              }),
-            PanGesture({ fingers: 2, direction: PanDirection.All, distance: 12 })
-              .onActionStart((): void => {
-                if (!this.canRunGestures() || this.zoomScale <= 1.01) return;
-                this.dragKind = 'pan';
-                this.panStartX = 0;
-                this.panStartY = 0;
-              })
-              .onActionUpdate((event: GestureEvent): void => {
-                if (this.dragKind !== 'pan') return;
-                this.onPan(event.offsetX - this.panStartX, event.offsetY - this.panStartY);
-                this.panStartX = event.offsetX;
-                this.panStartY = event.offsetY;
-              })
-              .onActionEnd((): void => {
-                if (this.dragKind === 'pan') this.onGestureEnd();
-                this.dragKind = 'none';
-              })
-              .onActionCancel((): void => {
-                if (this.dragKind === 'pan') this.onGestureEnd();
-                this.dragKind = 'none';
               }),
             PanGesture({ fingers: 1, direction: PanDirection.All, distance: 12 })
               .onActionStart((event: GestureEvent): void => {
@@ -189,10 +213,6 @@ export struct PlayerGestureLayer {
                   const targetMs: number = Math.max(0, Math.min(this.durationMs, this.startPosMs + offsetMs));
                   this.lastSeekTargetMs = targetMs;
                   this.onSeekPreview(targetMs, targetMs - this.startPosMs);
-                } else if (this.dragKind === 'pan') {
-                  this.onPan(event.offsetX - this.panStartX, event.offsetY - this.panStartY);
-                  this.panStartX = event.offsetX;
-                  this.panStartY = event.offsetY;
                 } else if (this.dragKind === 'brightness') {
                   const pct: number = verticalSlidePercent(this.startBrightness, event.offsetY, this.areaHeight);
                   if (pct !== this.lastBrightnessPct) {

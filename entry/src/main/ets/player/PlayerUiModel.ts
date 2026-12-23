@@ -11,14 +11,26 @@ export function clampZoomScale(scale: number): number {
   return Math.max(0.5, Math.min(4, scale));
 }
 
-// Release-only: snaps any zoom <= 1.05x cleanly back to 1x so the user is never trapped shrunk.
+// Release-only: gently snaps zoom near 1x (0.97..1.03) back to 1x while allowing shrunk 0.5..0.96 to stay.
 export function snapZoomScale(scale: number): number {
-  return scale <= 1.05 ? 1 : clampZoomScale(scale);
+  if (!Number.isFinite(scale)) return 1;
+  const clamped: number = clampZoomScale(scale);
+  return clamped >= 0.97 && clamped <= 1.03 ? 1 : clamped;
 }
 
 // overflow = viewport size * (scale - 1); pan is limited to half of it each way.
 export function clampPan(offset: number, overflow: number): number {
   const limit: number = Math.max(0, overflow / 2);
+  return Math.max(-limit, Math.min(limit, offset));
+}
+
+// Free pan bounds: keeps enlarged video covering the canvas edge, and lets shrunk video move within the canvas.
+export function clampFreePan(offset: number, canvasSize: number, scale: number): number {
+  if (!Number.isFinite(offset) || !Number.isFinite(canvasSize) || canvasSize <= 0) return 0;
+  const safeScale: number = Number.isFinite(scale) ? clampZoomScale(scale) : 1;
+  const limit: number = safeScale > 1
+    ? canvasSize * (safeScale - 1) / 2
+    : Math.max(canvasSize * (1 - safeScale) / 2, canvasSize * 0.35);
   return Math.max(-limit, Math.min(limit, offset));
 }
 

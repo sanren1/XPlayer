@@ -203,7 +203,7 @@ assert.match(mpvErrorListener[1], /lastMpvErrorPhase/,
 // The open-failure signal must still exist now that the log line is not fatal.
 assert.match(mpvEngine, /id === MpvEvent\.MPV_EVENT_END_FILE\) \{/);
 assert.match(mpvEngine,
-  /MPV_EVENT_END_FILE\) \{[\s\S]{0,900}?if \(this\.pendingOpenReject !== undefined && this\.mediaOpenRequested\) \{\s*this\.fail\('MPV_OPEN_FAILED', 'open'\);/);
+  /MPV_EVENT_END_FILE\) \{[\s\S]{0,1200}?if \(this\.pendingOpenReject !== undefined && this\.mediaOpenRequested\) \{\s*this\.fail\('MPV_OPEN_FAILED', 'open'\);/);
 // A premature end-file is recorded but must stay non-fatal until a device run
 // shows the position/duration discriminator has no false hits.
 assert.match(mpvEngine, /const END_OF_FILE_TOLERANCE_MS: number = 1500;/);

@@ -57,7 +57,7 @@ import {
   withPreferences
 } from '../../data/PreferencesModel';
 import { PLAYBACK_SPEEDS } from '../../player/PlayerUiModel';
-import { clearSubtitleFonts, importSubtitleFont } from '../../player/SubtitleFontFiles';
+import { clearSubtitleFonts, importSubtitleFontWithFamily } from '../../player/SubtitleFontFiles';
 import type {
   Anime4kPreset,
   AppPreferences,
@@ -704,12 +704,13 @@ export struct SettingsContent {
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const selectedUris: Array<string> = await documentPicker.select(options);
       if (selectedUris.length === 0 || selectedUris[0].length === 0) return;
-      const savedFile: string | undefined = importSubtitleFont(ctx.filesDir, selectedUris[0]);
-      if (savedFile === undefined) {
+      const imported = importSubtitleFontWithFamily(ctx.filesDir, selectedUris[0]);
+      if (imported === undefined) {
         promptAction.showToast({ message: '字体导入失败' });
         return;
       }
-      const displayName: string = savedFile.replace(/\.(ttf|otf|ttc)$/i, '').trim() || savedFile;
+      const savedFile: string = imported.fileName;
+      const displayName: string = imported.familyName;
       this.syncing = true;
       this.subCustomFontFile = savedFile;
       this.subFontName = displayName;
@@ -757,6 +758,10 @@ export struct SettingsContent {
   }
 
   private resetDefaults(): void {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host !== undefined) {
+      clearSubtitleFonts((host as common.UIAbilityContext).filesDir);
+    }
     const next: AppPreferences = withPreferences(DEFAULT_PREFERENCES, {
       localFolders: this.settings.localFolders,
       servers: this.settings.servers,

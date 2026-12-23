@@ -80,7 +80,7 @@ test('system back shares the lock guard and reveals unlock before changing menus
 
 test('A–B and zoom HUD actions disappear while the player is locked', () => {
   assert.match(overlay, /if \(!this\.isLocked\(\) && this\.abLoopA >= 0\)/);
-  assert.match(overlay, /if \(!this\.isLocked\(\) && this\.zoomScale !== 1/);
+  assert.match(overlay, /if \(!this\.isLocked\(\) && \(this\.zoomScale !== 1 \|\| Math\.abs\(this\.freeRotateDeg\) >= 0\.5\)/);
 });
 
 test('playback errors leave the unlock control reachable', () => {
