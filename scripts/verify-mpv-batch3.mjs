@@ -172,7 +172,7 @@ assert.match(fontFiles, /export function importSubtitleFont\(filesDir: string, s
 assert.match(fontFiles, /export function clearSubtitleFonts\(filesDir: string\): void/);
 assert.match(fontFiles, /export function hasImportedSubtitleFont\(filesDir: string, fileName: string\): boolean/);
 assert.match(fontFiles, /FONT_EXTENSION_RE: RegExp = \/\\\.\(ttf\|otf\|ttc\)\$\/i/);
-assert.match(fontFiles, /removeOtherFontFiles\(fontsDir, safeName\)/);
+assert.match(fontFiles, /export async function listImportedSubtitleFonts\(filesDir: string\): Promise<Array<ImportedSubtitleFont>>/);
 
 // 8. PlayerAnchorMenus: 4-tier quality/upscale (2x2 grid), more-tools subtitle prev/next line, subtitle-style font import/reset
 const menus = read('entry/src/main/ets/components/player/PlayerAnchorMenus.ets');
@@ -193,8 +193,11 @@ assert.match(picSettings, /title: '画质超分', options: ANIME4K_LABELS/);
 assert.doesNotMatch(picSettings, /sharpen|Sharpen|SHARPEN|画面锐化/, 'sharpen removed from PictureSettingsPage');
 
 const subSettings = read('entry/src/main/ets/components/settings/pages/SubtitlesSettingsPage.ets');
-assert.match(subSettings, /title: '字幕字体'[\s\S]*?onPickFont\(\)/);
-assert.match(subSettings, /title: '恢复默认字体'[\s\S]*?onResetFont\(\)/);
+assert.match(subSettings, /fontPickerMenu/);
+assert.match(subSettings, /bindMenu/);
+assert.match(subSettings, /系统默认/);
+assert.match(subSettings, /导入新字体/);
+assert.match(subSettings, /onSelectFont/);
 
 // 10. snapSeekToChapter hysteresis unit tests (enter / hold / exit)
 {

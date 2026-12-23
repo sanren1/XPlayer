@@ -132,7 +132,7 @@ assert.equal(mappedState('error', { message: 'redacted' }).hasError, true);
 assert.equal(mappedState('idle').status, 'idle');
 
 // V4 owns a single application shell and the player route.
-assert.deepEqual(route.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(route.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 assert.match(ability, /loadContent\('pages\/HomePage'\)/);
 // The shell's window state lives in AppStorage, which both the ability and the pages
 // resolve by name, so there is no storage instance to mismatch.

@@ -101,6 +101,10 @@ struct Task {
     std::unique_ptr<lt::session> isolatedSession;
     std::atomic<bool> cancelled{false};
     std::shared_mutex workers;
+    mutable std::mutex deadlineMutex;
+    mutable lt::file_index_t lastFile{-1};
+    mutable int lastFirstPiece = -1;
+    mutable int lastEndPiece = -1;
 };
 
 class Engine {
@@ -115,6 +119,7 @@ public:
         cacheDir_ = std::move(cacheDir);
         session_ = OpenSession(port, false);
         stopping_ = false;
+        SetDiscovery(true);
         alerts_ = std::thread([this] {
             std::vector<lt::alert*> batch;
             while (!stopping_) {
@@ -191,7 +196,7 @@ public:
         UpdateRoute(proxy);
         if (session_) {
             UpdateUploadBudget(false);
-            SetDiscovery(!tasks_.empty());
+            SetDiscovery(true);
         }
     }
 
@@ -235,9 +240,7 @@ public:
             if (isolated) {
                 UpdateUploadBudget(false);
             }
-            if (tasks_.empty()) {
-                SetDiscovery(false);
-            }
+            // Keep DHT/LSD warm across tasks (respecting enableDht_ / enableLsd_) for faster subsequent peer discovery.
         }
     }
 
@@ -320,8 +323,8 @@ private:
         lt::settings_pack settings;
         settings.set_str(lt::settings_pack::listen_interfaces,
             "0.0.0.0:" + std::to_string(port) + ",[::]:" + std::to_string(port));
-        settings.set_bool(lt::settings_pack::enable_dht, isolated && enableDht_);
-        settings.set_bool(lt::settings_pack::enable_lsd, isolated && enableLsd_);
+        settings.set_bool(lt::settings_pack::enable_dht, enableDht_);
+        settings.set_bool(lt::settings_pack::enable_lsd, enableLsd_);
         settings.set_bool(lt::settings_pack::enable_incoming_tcp, true);
         settings.set_bool(lt::settings_pack::enable_outgoing_tcp, true);
         settings.set_bool(lt::settings_pack::enable_incoming_utp, true);
@@ -350,7 +353,7 @@ private:
         settings.set_int(lt::settings_pack::torrent_connect_boost, 100);
         settings.set_int(lt::settings_pack::peer_connect_timeout, 7);
         settings.set_int(lt::settings_pack::request_timeout, 10);
-        settings.set_int(lt::settings_pack::max_failcount, 2);
+        settings.set_int(lt::settings_pack::max_failcount, 5);
         settings.set_int(lt::settings_pack::max_peerlist_size, 4000);
         settings.set_int(lt::settings_pack::max_out_request_queue, 1500);
         settings.set_int(lt::settings_pack::max_allowed_in_request_queue, 1000);
@@ -723,14 +726,36 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
     }
     const auto first = info.map_file(range.file, range.offset, 1).piece;
     last = info.map_file(range.file, range.offset + range.length - 1, 1).piece;
-    const auto ahead = std::min<int64_t>(size - 1, range.offset + range.length - 1 + 16 * 1024 * 1024);
+    const auto ahead = std::min<int64_t>(size - 1, range.offset + range.length - 1 + 24 * 1024 * 1024);
     const auto end = info.map_file(range.file, ahead, 1).piece;
+    const int firstIdx = static_cast<int>(first);
+    const int endIdx = static_cast<int>(end);
+    const bool isSmallTailProbe = range.offset > 0 &&
+        range.offset + range.length == size &&
+        range.length <= 1024 * 1024;
+    bool isSeek = false;
+    if (!isSmallTailProbe) {
+        std::lock_guard<std::mutex> lock(task.deadlineMutex);
+        if (task.lastFile >= lt::file_index_t{0}) {
+            isSeek = task.lastFile != range.file ||
+                firstIdx < task.lastFirstPiece ||
+                firstIdx > task.lastEndPiece;
+        }
+        task.lastFile = range.file;
+        task.lastFirstPiece = firstIdx;
+        task.lastEndPiece = endIdx;
+    }
+    if (isSeek) {
+        task.handle.clear_piece_deadlines();
+    }
     for (auto piece = first; piece <= end; ++piece) {
         if (piece <= last) {
             task.handle.piece_priority(piece, lt::top_priority);
             task.handle.set_piece_deadline(piece, 0);
         } else {
-            task.handle.set_piece_deadline(piece, 50 * static_cast<int>(piece - last));
+            const int delta = static_cast<int>(piece - last);
+            const int deadlineMs = delta <= 4 ? 25 * delta : 100 + 50 * (delta - 4);
+            task.handle.set_piece_deadline(piece, deadlineMs);
         }
     }
     return first;
@@ -838,22 +863,47 @@ napi_value AddSource(const Args& args)
     const auto extra = args.Property(options, "trackers");
     uint32_t count;
     Check(napi_get_array_length(args.env, extra, &count));
-    for (uint32_t i = 0; i < count && i < 150; ++i) {
+    std::vector<std::string> extraTrackers;
+    const uint32_t readCount = std::min<uint32_t>(count, 256);
+    extraTrackers.reserve(readCount);
+    for (uint32_t i = 0; i < readCount; ++i) {
         napi_value item;
         Check(napi_get_element(args.env, extra, i, &item));
-        trackers.push_back(args.String(item));
+        extraTrackers.push_back(args.String(item));
+    }
+    constexpr size_t MaxTrackers = 150;
+    constexpr size_t ReservedFallbackCount = 24;
+    const auto isValidTracker = [](const std::string& url) {
+        return url.rfind("udp://", 0) == 0 || url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+    };
+    const size_t tailStart = extraTrackers.size() > ReservedFallbackCount
+        ? extraTrackers.size() - ReservedFallbackCount : 0;
+    std::vector<std::string> reservedTail;
+    for (size_t i = tailStart; i < extraTrackers.size(); ++i) {
+        if (isValidTracker(extraTrackers[i]) &&
+            std::find(reservedTail.begin(), reservedTail.end(), extraTrackers[i]) == reservedTail.end()) {
+            reservedTail.push_back(std::move(extraTrackers[i]));
+        }
     }
     params.trackers.clear();
     params.tracker_tiers.clear();
-    for (auto& tracker : trackers) {
-        if ((tracker.rfind("udp://", 0) == 0 || tracker.rfind("http://", 0) == 0 || tracker.rfind("https://", 0) == 0) &&
-            std::find(params.trackers.begin(), params.trackers.end(), tracker) == params.trackers.end()) {
-            params.trackers.push_back(std::move(tracker));
-            params.tracker_tiers.push_back(static_cast<int>(params.tracker_tiers.size()));
-        }
-        if (params.trackers.size() == 150) {
-            break;
-        }
+    const auto appendUnique = [&](const std::string& url) {
+        if (params.trackers.size() >= MaxTrackers || !isValidTracker(url)) return;
+        if (std::find(params.trackers.begin(), params.trackers.end(), url) != params.trackers.end()) return;
+        params.trackers.push_back(url);
+        params.tracker_tiers.push_back(static_cast<int>(params.tracker_tiers.size()));
+    };
+    // Reserve slots so trailing built-in fallback trackers are never truncated by long external lists.
+    const size_t nonReservedBudget = MaxTrackers > reservedTail.size() ? MaxTrackers - reservedTail.size() : 0;
+    for (const auto& tracker : trackers) {
+        if (params.trackers.size() >= nonReservedBudget) break;
+        appendUnique(tracker);
+    }
+    for (const auto& tracker : reservedTail) {
+        appendUnique(tracker);
+    }
+    for (size_t i = 0; i < tailStart && params.trackers.size() < MaxTrackers; ++i) {
+        appendUnique(extraTrackers[i]);
     }
     params.url_seeds.clear();
     params.http_seeds.clear();

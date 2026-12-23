@@ -523,7 +523,8 @@ struct HomePage {
         onPlay: (playback: BtStreamPlayback): void => { this.returnBtSection = this.btSection; this.loader.reset(); void pushBtPlayback(this.getUIContext(), playback, this.settings.defaultEngine); },
         onPlayLocal: (uri: string, title: string, playlist: ReadonlyArray<MediaItem>): void => { this.returnBtSection = this.btSection;
           this.push(localRoute({ id: uri, uri, title }, this.settings.defaultEngine, false, this.settings.rememberPlaybackPosition, this.recordFor(uri), playlist)); },
-        onDefaultDir: (uri: string): void => this.update({ btDefaultDownloadDirUri: uri }) })
+        onDefaultDir: (uri: string): void => this.update({ btDefaultDownloadDirUri: uri }),
+        onOpenSettings: (): void => { this.settingsVisible = true; } })
     } else if (this.activeMediaServer() !== undefined) {
       MediaServerBrowseContent({
         server: this.activeMediaServer() as SavedServer, browser: this.mediaServerBrowser, reloadRevision: this.mediaServerRevision,

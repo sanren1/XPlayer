@@ -3,12 +3,21 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { fetchBtHttp } from './BtHttp';
 import {
-  BtSourceRule, BtSubscriptionRecord, BtSubscriptionState, CUSTOM_SITE_SUBSCRIPTION_ID, CustomRssSiteUrls,
-  DEFAULT_XPLAYER_SUBSCRIPTION_NAME, DEFAULT_XPLAYER_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES,
-  ParsedBtSubscription, XPLAYER_SUBSCRIPTION_MIRRORS, decodeBtSubscriptionState, dedupeBtSourceRules,
-  normalizeCustomRssSiteUrl, parseBtSubscription
+  BtJsonAdapterKind, BtSourceCategory, BtSourceRule, BtSubscriptionRecord, BtSubscriptionState,
+  CUSTOM_SITE_SUBSCRIPTION_ID, CustomBtSiteOptions, CustomRssSiteUrls,
+  DEFAULT_MOVIE_TV_JSON_RULES, DEFAULT_XPLAYER_SUBSCRIPTION_NAME, DEFAULT_XPLAYER_SUBSCRIPTION_URL,
+  MAX_BT_SUBSCRIPTION_BYTES, MOVIE_TV_JSON_SEED_VERSION, ParsedBtSubscription, XPLAYER_SUBSCRIPTION_MIRRORS, buildRssSearchUrl,
+  decodeBtSubscriptionState, dedupeBtSourceRules, effectiveBtSourceCategories, isBtJsonAdapterKind,
+  normalizeBtSourceCategories, normalizeCustomRssSiteUrl, parseBtSubscription, ruleMatchesCategory
 } from './BtSubscriptionModel';
 import { sanitizeBtTrackerUrl } from './TrackerListModel';
+
+interface ResolvedCustomSiteConfig {
+  readonly urls: CustomRssSiteUrls;
+  readonly factoryId: 'rss' | 'json';
+  readonly jsonAdapter?: BtJsonAdapterKind;
+  readonly categories?: Array<BtSourceCategory>;
+}
 
 export class BtSubscriptionService {
   private static readonly services: Map<string, BtSubscriptionService> = new Map();
@@ -35,19 +44,83 @@ export class BtSubscriptionService {
 
   async listRules(): Promise<Array<BtSourceRule>> {
     await this.ensureDefaultSubscription();
+    await this.ensureMovieTvJsonPresets();
     const state: BtSubscriptionState = await this.read();
-    const custom: Array<BtSourceRule> = state.rules.filter((rule: BtSourceRule): boolean => rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID);
-    const subscribed: Array<BtSourceRule> = state.rules.filter((rule: BtSourceRule): boolean => rule.subscriptionId !== CUSTOM_SITE_SUBSCRIPTION_ID);
+    const custom: Array<BtSourceRule> = state.rules
+      .filter((rule: BtSourceRule): boolean => rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID)
+      .map((rule: BtSourceRule): BtSourceRule => this.withCategories(rule, effectiveBtSourceCategories(rule, state.categoryOverrides)));
+    const subscribed: Array<BtSourceRule> = state.rules
+      .filter((rule: BtSourceRule): boolean => rule.subscriptionId !== CUSTOM_SITE_SUBSCRIPTION_ID)
+      .map((rule: BtSourceRule): BtSourceRule => this.withCategories(rule, effectiveBtSourceCategories(rule, state.categoryOverrides)));
     return dedupeBtSourceRules([], custom.concat(subscribed));
   }
 
   ensureDefaultSubscription(): Promise<void> {
     if (this.seedPending !== undefined) return this.seedPending;
-    const task: Promise<void> = this.runDefaultSeed().finally((): void => {
-      if (this.seedPending === task) this.seedPending = undefined;
-    });
+    const task: Promise<void> = this.runDefaultSeed()
+      .then(async (): Promise<void> => {
+        await this.ensureMovieTvJsonPresets();
+      })
+      .finally((): void => {
+        if (this.seedPending === task) this.seedPending = undefined;
+      });
     this.seedPending = task;
     return task;
+  }
+
+  private async ensureMovieTvJsonPresets(): Promise<void> {
+    let initial: BtSubscriptionState;
+    try {
+      initial = await this.read();
+    } catch (_) {
+      return;
+    }
+    const initialVersion: number = initial.movieTvJsonSeedVersion ?? (initial.movieTvJsonSeeded === true ? 1 : 0);
+    if (initialVersion >= MOVIE_TV_JSON_SEED_VERSION) return;
+    try {
+      await this.update((state: BtSubscriptionState): void => {
+        const version: number = state.movieTvJsonSeedVersion ?? (state.movieTvJsonSeeded === true ? 1 : 0);
+        if (version >= MOVIE_TV_JSON_SEED_VERSION) return;
+        const existingIds: Set<string> = new Set(state.rules.map((rule: BtSourceRule): string => rule.id));
+        if (version < 1) {
+          for (const preset of DEFAULT_MOVIE_TV_JSON_RULES) {
+            if (!existingIds.has(preset.id)) {
+              state.rules.push(preset);
+              existingIds.add(preset.id);
+            }
+          }
+        } else {
+          for (let i: number = 0; i < state.rules.length; i++) {
+            const rule: BtSourceRule = state.rules[i];
+            if (rule.id === 'preset:yts-movies') {
+              const nextSearch: string = rule.searchUrl.replace(/^https:\/\/yts\.mx\//i, 'https://yts.lt/');
+              const nextLatest: string | undefined = rule.latestUrl !== undefined
+                ? rule.latestUrl.replace(/^https:\/\/yts\.mx\//i, 'https://yts.lt/')
+                : undefined;
+              if (nextSearch !== rule.searchUrl || nextLatest !== rule.latestUrl) {
+                state.rules[i] = {
+                  id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
+                  factoryId: rule.factoryId, searchUrl: nextSearch, latestUrl: nextLatest, tier: rule.tier,
+                  nsfw: rule.nsfw, supported: rule.supported, enabled: rule.enabled,
+                  categories: rule.categories, jsonAdapter: rule.jsonAdapter
+                };
+              }
+            }
+          }
+          const v2NewIds: Set<string> = new Set<string>(['preset:apibay-movies', 'preset:apibay-tv', 'preset:apibay-other']);
+          for (const preset of DEFAULT_MOVIE_TV_JSON_RULES) {
+            if (v2NewIds.has(preset.id) && !existingIds.has(preset.id)) {
+              state.rules.push(preset);
+              existingIds.add(preset.id);
+            }
+          }
+        }
+        state.movieTvJsonSeeded = true;
+        state.movieTvJsonSeedVersion = MOVIE_TV_JSON_SEED_VERSION;
+      });
+    } catch (_) {
+      // Leave movieTvJsonSeedVersion unchanged so seeding/migration can retry later.
+    }
   }
 
   private async runDefaultSeed(): Promise<void> {
@@ -98,16 +171,43 @@ export class BtSubscriptionService {
   }
 
   async listCustomSites(): Promise<Array<BtSourceRule>> {
-    return (await this.read()).rules.filter((rule: BtSourceRule): boolean => rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID);
+    const state: BtSubscriptionState = await this.read();
+    return state.rules
+      .filter((rule: BtSourceRule): boolean => rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID)
+      .map((rule: BtSourceRule): BtSourceRule => this.withCategories(rule, effectiveBtSourceCategories(rule, state.categoryOverrides)));
   }
 
-  addCustomSite(rawName: string, rawSearchUrl: string): Promise<void> {
-    const urls: CustomRssSiteUrls | undefined = normalizeCustomRssSiteUrl(rawSearchUrl);
-    if (urls === undefined) return Promise.reject(new Error('BT_INVALID_URL'));
-    const host: string = urls.searchUrl.match(/^https:\/\/([^/?#:]+)/i)?.[1] ?? '自定义站点';
+  private resolveCustomSiteConfig(rawSearchUrl: string, options?: CustomBtSiteOptions): ResolvedCustomSiteConfig | undefined {
+    const factoryId: 'rss' | 'json' = options?.factoryId === 'json' ? 'json' : 'rss';
+    let jsonAdapter: BtJsonAdapterKind | undefined = undefined;
+    let urls: CustomRssSiteUrls | undefined = undefined;
+    if (factoryId === 'json') {
+      if (!isBtJsonAdapterKind(options?.jsonAdapter)) return undefined;
+      jsonAdapter = options!.jsonAdapter;
+      const trimmed: string = rawSearchUrl.trim();
+      const latest: string | undefined = buildRssSearchUrl(trimmed, '');
+      urls = latest !== undefined ? { searchUrl: trimmed, latestUrl: latest } : undefined;
+    } else {
+      urls = normalizeCustomRssSiteUrl(rawSearchUrl);
+    }
+    if (urls === undefined) return undefined;
+    const normalizedCategories: Array<BtSourceCategory> = normalizeBtSourceCategories(options?.categories);
+    return {
+      urls,
+      factoryId,
+      jsonAdapter,
+      categories: normalizedCategories.length > 0 ? normalizedCategories : undefined
+    };
+  }
+
+  addCustomSite(rawName: string, rawSearchUrl: string, options?: CustomBtSiteOptions): Promise<void> {
+    const config = this.resolveCustomSiteConfig(rawSearchUrl, options);
+    if (config === undefined) return Promise.reject(new Error('BT_INVALID_URL'));
+    const host: string = config.urls.searchUrl.match(/^https:\/\/([^/?#:]+)/i)?.[1] ?? '自定义站点';
     const name: string = rawName.trim() || host;
+    const description: string = config.factoryId === 'json' ? '自定义 JSON 站点' : '自定义 RSS 站点';
     return this.update((state: BtSubscriptionState): void => {
-      const key: string = urls.searchUrl.toLowerCase();
+      const key: string = config.urls.searchUrl.toLowerCase();
       if (state.rules.some((rule: BtSourceRule): boolean =>
         rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID && rule.searchUrl.toLowerCase() === key)) {
         throw new Error('BT_SITE_EXISTS');
@@ -116,46 +216,57 @@ export class BtSubscriptionService {
         id: 'custom:' + util.generateRandomUUID(),
         subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
         name,
-        description: '自定义 RSS 站点',
-        factoryId: 'rss',
-        searchUrl: urls.searchUrl,
-        latestUrl: urls.latestUrl,
+        description,
+        factoryId: config.factoryId,
+        searchUrl: config.urls.searchUrl,
+        latestUrl: config.urls.latestUrl,
         tier: 0,
         nsfw: false,
         supported: true,
-        enabled: true
+        enabled: true,
+        categories: config.categories,
+        jsonAdapter: config.jsonAdapter
       });
     });
   }
 
-  updateCustomSite(ruleId: string, rawName: string, rawSearchUrl: string): Promise<void> {
-    const urls: CustomRssSiteUrls | undefined = normalizeCustomRssSiteUrl(rawSearchUrl);
-    if (urls === undefined) return Promise.reject(new Error('BT_INVALID_URL'));
-    const host: string = urls.searchUrl.match(/^https:\/\/([^/?#:]+)/i)?.[1] ?? '自定义站点';
+  updateCustomSite(ruleId: string, rawName: string, rawSearchUrl: string, options?: CustomBtSiteOptions): Promise<void> {
+    const config = this.resolveCustomSiteConfig(rawSearchUrl, options);
+    if (config === undefined) return Promise.reject(new Error('BT_INVALID_URL'));
+    const host: string = config.urls.searchUrl.match(/^https:\/\/([^/?#:]+)/i)?.[1] ?? '自定义站点';
     const name: string = rawName.trim() || host;
     return this.update((state: BtSubscriptionState): void => {
       const index: number = state.rules.findIndex((rule: BtSourceRule): boolean =>
         rule.id === ruleId && rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID);
       if (index < 0) return;
-      const key: string = urls.searchUrl.toLowerCase();
+      const key: string = config.urls.searchUrl.toLowerCase();
       if (state.rules.some((rule: BtSourceRule): boolean =>
         rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID && rule.id !== ruleId && rule.searchUrl.toLowerCase() === key)) {
         throw new Error('BT_SITE_EXISTS');
       }
       const prev: BtSourceRule = state.rules[index];
+      const categories: Array<BtSourceCategory> | undefined = options?.categories !== undefined
+        ? config.categories : prev.categories;
+      const description: string = prev.factoryId === config.factoryId ? prev.description :
+        (config.factoryId === 'json' ? '自定义 JSON 站点' : '自定义 RSS 站点');
       state.rules[index] = {
         id: prev.id,
         subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
         name,
-        description: prev.description,
-        factoryId: 'rss',
-        searchUrl: urls.searchUrl,
-        latestUrl: urls.latestUrl,
+        description,
+        factoryId: config.factoryId,
+        searchUrl: config.urls.searchUrl,
+        latestUrl: config.urls.latestUrl,
         tier: prev.tier,
         nsfw: prev.nsfw,
         supported: true,
-        enabled: prev.enabled
+        enabled: prev.enabled,
+        categories,
+        jsonAdapter: config.jsonAdapter
       };
+      if (options?.categories !== undefined && state.categoryOverrides !== undefined) {
+        state.categoryOverrides = this.withoutCategoryOverrides(state.categoryOverrides, new Set<string>([ruleId]));
+      }
     });
   }
 
@@ -163,11 +274,30 @@ export class BtSubscriptionService {
     return this.update((state: BtSubscriptionState): void => {
       state.rules = state.rules.filter((rule: BtSourceRule): boolean =>
         !(rule.id === ruleId && rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID));
+      if (state.categoryOverrides !== undefined && Object.keys(state.categoryOverrides).includes(ruleId)) {
+        state.categoryOverrides = this.withoutCategoryOverrides(state.categoryOverrides, new Set<string>([ruleId]));
+      }
     });
   }
 
   async activeRssRules(): Promise<Array<BtSourceRule>> {
     return (await this.listRules()).filter((rule: BtSourceRule): boolean => rule.supported && rule.enabled);
+  }
+
+  async activeRulesForCategory(category?: BtSourceCategory): Promise<Array<BtSourceRule>> {
+    await this.ensureMovieTvJsonPresets();
+    const active: Array<BtSourceRule> = await this.activeRssRules();
+    if (category === undefined) return active;
+    return active.filter((rule: BtSourceRule): boolean => ruleMatchesCategory(rule, category));
+  }
+
+  setRuleCategories(ruleId: string, categories: Array<BtSourceCategory>): Promise<void> {
+    const normalized: Array<BtSourceCategory> = normalizeBtSourceCategories(categories);
+    const next: Array<BtSourceCategory> = normalized.length > 0 ? normalized : ['other'];
+    return this.update((state: BtSubscriptionState): void => {
+      if (state.categoryOverrides === undefined) state.categoryOverrides = {};
+      state.categoryOverrides[ruleId] = next;
+    });
   }
 
   addSubscription(rawUrl: string): Promise<void> {
@@ -232,8 +362,15 @@ export class BtSubscriptionService {
 
   removeSubscription(id: string): Promise<void> {
     return this.update((state: BtSubscriptionState): void => {
+      const removedIds: Set<string> = new Set();
+      for (const rule of state.rules) {
+        if (rule.subscriptionId === id) removedIds.add(rule.id);
+      }
       state.subscriptions = state.subscriptions.filter((record: BtSubscriptionRecord): boolean => record.id !== id);
       state.rules = state.rules.filter((rule: BtSourceRule): boolean => rule.subscriptionId !== id);
+      if (state.categoryOverrides !== undefined && removedIds.size > 0) {
+        state.categoryOverrides = this.withoutCategoryOverrides(state.categoryOverrides, removedIds);
+      }
     });
   }
 
@@ -244,10 +381,31 @@ export class BtSubscriptionService {
     });
   }
 
+  private withoutCategoryOverrides(
+    overrides: Record<string, Array<BtSourceCategory>>,
+    removedIds: Set<string>
+  ): Record<string, Array<BtSourceCategory>> {
+    const next: Record<string, Array<BtSourceCategory>> = {};
+    for (const key of Object.keys(overrides)) {
+      if (!removedIds.has(key)) next[key] = overrides[key];
+    }
+    return next;
+  }
+
   private withEnabled(rule: BtSourceRule, enabled: boolean): BtSourceRule {
-    return { id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
+    return {
+      id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
       factoryId: rule.factoryId, searchUrl: rule.searchUrl, latestUrl: rule.latestUrl, tier: rule.tier,
-      nsfw: rule.nsfw, supported: rule.supported, enabled };
+      nsfw: rule.nsfw, supported: rule.supported, enabled, categories: rule.categories, jsonAdapter: rule.jsonAdapter
+    };
+  }
+
+  private withCategories(rule: BtSourceRule, categories: Array<BtSourceCategory>): BtSourceRule {
+    return {
+      id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
+      factoryId: rule.factoryId, searchUrl: rule.searchUrl, latestUrl: rule.latestUrl, tier: rule.tier,
+      nsfw: rule.nsfw, supported: rule.supported, enabled: rule.enabled, categories, jsonAdapter: rule.jsonAdapter
+    };
   }
 
   private record(id: string, name: string, url: string, rules: ReadonlyArray<BtSourceRule>): BtSubscriptionRecord {
@@ -278,7 +436,17 @@ export class BtSubscriptionService {
   }
 
   private async read(): Promise<BtSubscriptionState> {
-    if (!(await fs.access(this.path))) return { subscriptions: [], rules: [], builtInEnabled: {}, defaultSeeded: false };
+    if (!(await fs.access(this.path))) {
+      return {
+        subscriptions: [],
+        rules: [],
+        builtInEnabled: {},
+        defaultSeeded: false,
+        movieTvJsonSeeded: false,
+        movieTvJsonSeedVersion: 0,
+        categoryOverrides: {}
+      };
+    }
     return decodeBtSubscriptionState(await fs.readText(this.path));
   }
 

@@ -242,7 +242,7 @@ export struct FloatingSidebar {
           }
           ListItem() { this.sectionTitle('在线资源') }
           ListItem() {
-            ListRow({ symbol: $r('sys.symbol.compass_circle_fill'), title: 'BT 搜索', selected: this.btSection === 'bt-browse',
+            ListRow({ symbol: $r('sys.symbol.compass_circle_fill'), title: '聚合', selected: this.btSection === 'bt-browse',
               onTap: (): void => this.onBtSection('bt-browse') })
           }
           ListItem() {

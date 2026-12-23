@@ -3,7 +3,8 @@ import { fileIo } from '@kit.CoreFileKit';
 import { AudioTrack, Player, SubtitleTrack, VideoTrack } from '@mpv-ohos/mpv-arkts';
 import {
   AppPreferences, AudioChannelMode, AudioEffectPreset, DebandMode, DecodeMode, DeinterlaceMode,
-  InterpolationMode, MpvGpuBackend, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode
+  InterpolationMode, MpvGpuBackend, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode,
+  withPreferences
 } from '../data/PreferencesModel';
 import {
   audioDelaySeconds, clampAudioDelayMs, DEFAULT_MPV_VIDEO_COLOR, formatBitrate, formatMpvFps,
@@ -581,9 +582,12 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
 
   applySubtitleStyle(prefs: AppPreferences): void {
     this.subtitleStylePrefs = prefs;
+    const assOverride: 'no' | 'force' = prefs.subtitleAssOverride === true ? 'force' : 'no';
+    this.pendingSubAssOverride = assOverride;
     const player: Player | undefined = this.player;
     if (player === undefined) return;
     try {
+      player.native.setProperty('sub-ass-override', assOverride);
       player.native.setProperty('sub-font-size', prefs.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT);
       player.native.setProperty('sub-bold', prefs.subtitleBold === true ? 'yes' : 'no');
       player.native.setProperty('sub-color', prefs.subtitleColor ?? '#FFFFFF');
@@ -641,6 +645,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
 
   setSubtitleAssOverride(mode: 'no' | 'yes' | 'force'): boolean {
     this.pendingSubAssOverride = mode;
+    if (this.subtitleStylePrefs !== undefined) {
+      this.subtitleStylePrefs = withPreferences(this.subtitleStylePrefs, { subtitleAssOverride: mode !== 'no' });
+    }
     if (this.player === undefined) return false;
     try {
       this.player.native.setProperty('sub-ass-override', mode);

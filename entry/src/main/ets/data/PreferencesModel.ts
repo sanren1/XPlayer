@@ -143,6 +143,7 @@ export interface AppPreferences {
   readonly subtitleDelayMs?: number;
   readonly subtitleFontSize?: number;
   readonly subtitleBold?: boolean;
+  readonly subtitleAssOverride?: boolean;
   readonly subtitleColor?: string;
   readonly subtitleBorderSize?: number;
   readonly subtitleBorderColor?: string;
@@ -217,6 +218,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   subtitleDelayMs: 0,
   subtitleFontSize: SUBTITLE_FONT_SIZE_DEFAULT,
   subtitleBold: false,
+  subtitleAssOverride: false,
   subtitleColor: '#FFFFFF',
   subtitleBorderSize: 2,
   subtitleBorderColor: '#000000',
@@ -325,6 +327,7 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.subtitleFontSize === undefined || (Number.isInteger(settings.subtitleFontSize) &&
       settings.subtitleFontSize >= SUBTITLE_FONT_SIZE_MIN && settings.subtitleFontSize <= SUBTITLE_FONT_SIZE_MAX)) &&
     (settings.subtitleBold === undefined || typeof settings.subtitleBold === 'boolean') &&
+    (settings.subtitleAssOverride === undefined || typeof settings.subtitleAssOverride === 'boolean') &&
     (settings.subtitleColor === undefined || SUBTITLE_COLORS.includes(settings.subtitleColor)) &&
     (settings.subtitleBorderSize === undefined || (Number.isInteger(settings.subtitleBorderSize) &&
       settings.subtitleBorderSize >= 0 && settings.subtitleBorderSize <= 6)) &&
@@ -401,6 +404,7 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     subtitleDelayMs: settings.subtitleDelayMs ?? DEFAULT_PREFERENCES.subtitleDelayMs,
     subtitleFontSize: settings.subtitleFontSize ?? DEFAULT_PREFERENCES.subtitleFontSize,
     subtitleBold: settings.subtitleBold ?? DEFAULT_PREFERENCES.subtitleBold,
+    subtitleAssOverride: settings.subtitleAssOverride ?? DEFAULT_PREFERENCES.subtitleAssOverride,
     subtitleColor: settings.subtitleColor ?? DEFAULT_PREFERENCES.subtitleColor,
     subtitleBorderSize: settings.subtitleBorderSize ?? DEFAULT_PREFERENCES.subtitleBorderSize,
     subtitleBorderColor: settings.subtitleBorderColor ?? DEFAULT_PREFERENCES.subtitleBorderColor,
@@ -509,6 +513,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       subtitleDelayMs: inRange(data['subtitleDelayMs'], -60000, 60000, DEFAULT_PREFERENCES.subtitleDelayMs),
       subtitleFontSize: inRange(data['subtitleFontSize'], SUBTITLE_FONT_SIZE_MIN, SUBTITLE_FONT_SIZE_MAX, SUBTITLE_FONT_SIZE_DEFAULT),
       subtitleBold: typeof data['subtitleBold'] === 'boolean' ? data['subtitleBold'] as boolean : false,
+      subtitleAssOverride: typeof data['subtitleAssOverride'] === 'boolean' ? data['subtitleAssOverride'] as boolean : false,
       subtitleColor: typeof data['subtitleColor'] === 'string' && SUBTITLE_COLORS.includes(data['subtitleColor'] as string)
         ? data['subtitleColor'] as string : '#FFFFFF',
       subtitleBorderSize: inRange(data['subtitleBorderSize'], 0, 6, 2),
@@ -650,6 +655,7 @@ export interface PreferencesPatch {
   readonly subtitleDelayMs?: number;
   readonly subtitleFontSize?: number;
   readonly subtitleBold?: boolean;
+  readonly subtitleAssOverride?: boolean;
   readonly subtitleColor?: string;
   readonly subtitleBorderSize?: number;
   readonly subtitleBorderColor?: string;
@@ -722,6 +728,7 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     subtitleDelayMs: patch.subtitleDelayMs !== undefined ? patch.subtitleDelayMs : s.subtitleDelayMs,
     subtitleFontSize: patch.subtitleFontSize !== undefined ? patch.subtitleFontSize : s.subtitleFontSize,
     subtitleBold: patch.subtitleBold !== undefined ? patch.subtitleBold : s.subtitleBold,
+    subtitleAssOverride: patch.subtitleAssOverride !== undefined ? patch.subtitleAssOverride : s.subtitleAssOverride,
     subtitleColor: patch.subtitleColor !== undefined ? patch.subtitleColor : s.subtitleColor,
     subtitleBorderSize: patch.subtitleBorderSize !== undefined ? patch.subtitleBorderSize : s.subtitleBorderSize,
     subtitleBorderColor: patch.subtitleBorderColor !== undefined ? patch.subtitleBorderColor : s.subtitleBorderColor,

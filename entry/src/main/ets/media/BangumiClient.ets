@@ -1,12 +1,84 @@
 import http from '@ohos.net.http';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import { TmdbErrorCategory, classifyTmdbFailure } from './TmdbModel';
-import { BangumiSubjectResult, pickBangumiHint, pickBangumiStrictRating } from './BangumiModel';
+import {
+  BANGUMI_API_ORIGINS,
+  BANGUMI_IMAGE_ORIGINS,
+  BangumiCalendarDay,
+  BangumiCalendarEntry,
+  BangumiEpisodeItem,
+  BangumiSubjectDetail,
+  BangumiSubjectResult,
+  parseBangumiCalendar,
+  parseBangumiEpisodes,
+  parseBangumiSearchSubjects,
+  parseBangumiSubjectDetail,
+  pickBangumiHint,
+  pickBangumiStrictRating,
+  rewriteBangumiHost
+} from './BangumiModel';
 
 const BANGUMI_SEARCH_URL: string = 'https://api.bgm.tv/v0/search/subjects?limit=5';
+const BANGUMI_CALENDAR_URL: string = 'https://api.bgm.tv/calendar';
+const BANGUMI_DISCOVERY_SEARCH_URL: string = 'https://api.bgm.tv/v0/search/subjects?limit=20';
+const BANGUMI_SUBJECT_DETAIL_BASE_URL: string = 'https://api.bgm.tv/v0/subjects/';
+const BANGUMI_EPISODES_BASE_URL: string = 'https://api.bgm.tv/v0/episodes?subject_id=';
 const BANGUMI_TIMEOUT_MS: number = 8000;
 const BANGUMI_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
+const CALENDAR_CACHE_FILE: string = 'aggregate-bgm-calendar.json';
+const CALENDAR_CACHE_TTL_MS: number = 6 * 60 * 60 * 1000;
+const MAX_POSTER_BYTES: number = 5 * 1024 * 1024;
+const MAX_POSTER_CONCURRENCY: number = 3;
+
+let preferredApiIndex: number = 0;
+let preferredImageIndex: number = 0;
+let activePosterDownloads: number = 0;
+const posterWaitQueue: Array<() => void> = [];
+const inFlightPosters: Map<string, Promise<string | undefined>> = new Map<string, Promise<string | undefined>>();
+
+function orderedOriginIndices(count: number, preferred: number): Array<number> {
+  const safeStart: number = preferred >= 0 && preferred < count ? preferred : 0;
+  const order: Array<number> = [safeStart];
+  for (let i: number = 0; i < count; i++) {
+    if (i !== safeStart) order.push(i);
+  }
+  return order;
+}
+
+function hashPosterKey(input: string): string {
+  let h: number = 0x811c9dc5;
+  for (let i: number = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function acquirePosterSlot(): Promise<void> {
+  if (activePosterDownloads < MAX_POSTER_CONCURRENCY) {
+    activePosterDownloads += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve: () => void): void => {
+    posterWaitQueue.push(resolve);
+  });
+}
+
+function releasePosterSlot(): void {
+  const next: (() => void) | undefined = posterWaitQueue.shift();
+  if (next !== undefined) {
+    next();
+  } else if (activePosterDownloads > 0) {
+    activePosterDownloads -= 1;
+  }
+}
+
+interface CachedCalendarEnvelope {
+  readonly savedAtMs: number;
+  readonly raw: string;
+}
 
 export interface BangumiSubjectHint {
   readonly name: string;
@@ -45,42 +117,142 @@ function readErrorMessage(error: Object | undefined | null): string | undefined 
   return typeof raw === 'string' ? raw : undefined;
 }
 
-async function queryBangumiRaw(keyword: string, subjectTypes: Array<number>): Promise<string | undefined> {
+async function queryBangumiRaw(
+  keyword: string,
+  subjectTypes: Array<number>,
+  requestUrl: string = BANGUMI_SEARCH_URL,
+  minLen: number = 2
+): Promise<string | undefined> {
   const cleaned: string = keyword.trim();
-  if (cleaned.length < 2) return undefined;
-  const task: http.HttpRequest = http.createHttp();
-  try {
-    const payload: BangumiSearchBody = { keyword: cleaned, sort: 'rank', filter: { type: subjectTypes } };
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'User-Agent': BANGUMI_USER_AGENT
-    };
-    const response: http.HttpResponse = await task.request(BANGUMI_SEARCH_URL, {
-      method: http.RequestMethod.POST,
-      expectDataType: http.HttpDataType.STRING,
-      header: headers as Object,
-      extraData: JSON.stringify(payload),
-      usingCache: false,
-      connectTimeout: BANGUMI_TIMEOUT_MS,
-      readTimeout: BANGUMI_TIMEOUT_MS,
-      maxRedirects: 0
-    });
-    const rawStatus: number = Number(response.responseCode);
-    const status: number = Number.isSafeInteger(rawStatus) && rawStatus > 0 ? rawStatus : 0;
-    if (status !== 200 || typeof response.result !== 'string') {
+  if (cleaned.length < minLen) return undefined;
+  const payload: BangumiSearchBody = { keyword: cleaned, sort: 'rank', filter: { type: subjectTypes } };
+  const bodyJson: string = JSON.stringify(payload);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': BANGUMI_USER_AGENT
+  };
+  const order: Array<number> = orderedOriginIndices(BANGUMI_API_ORIGINS.length, preferredApiIndex);
+  for (let i: number = 0; i < order.length; i++) {
+    const idx: number = order[i];
+    const targetUrl: string = rewriteBangumiHost(requestUrl, BANGUMI_API_ORIGINS[idx]);
+    const task: http.HttpRequest = http.createHttp();
+    try {
+      const response: http.HttpResponse = await task.request(targetUrl, {
+        method: http.RequestMethod.POST,
+        expectDataType: http.HttpDataType.STRING,
+        header: headers as Object,
+        extraData: bodyJson,
+        usingCache: false,
+        usingProxy: true,
+        connectTimeout: BANGUMI_TIMEOUT_MS,
+        readTimeout: BANGUMI_TIMEOUT_MS,
+        maxRedirects: 0
+      });
+      const rawStatus: number = Number(response.responseCode);
+      const status: number = Number.isSafeInteger(rawStatus) && rawStatus > 0 ? rawStatus : 0;
+      if (status === 200 && typeof response.result === 'string') {
+        preferredApiIndex = idx;
+        report(status);
+        return response.result;
+      }
       report(status, classifyTmdbFailure(status));
-      return undefined;
+    } catch (error) {
+      const errObj: Object = error as Object;
+      const errCode: number | undefined = readErrorCode(errObj);
+      const errMsg: string | undefined = readErrorMessage(errObj);
+      report(errCode ?? 0, classifyTmdbFailure(0, errCode, errMsg));
+    } finally {
+      task.destroy();
     }
-    report(status);
-    return response.result;
-  } catch (error) {
-    const errObj: Object = error as Object;
-    const errCode: number | undefined = readErrorCode(errObj);
-    const errMsg: string | undefined = readErrorMessage(errObj);
-    report(errCode ?? 0, classifyTmdbFailure(0, errCode, errMsg));
+  }
+  return undefined;
+}
+
+async function getBangumiRaw(requestUrl: string): Promise<string | undefined> {
+  const headers: Record<string, string> = {
+    'Accept': 'application/json',
+    'User-Agent': BANGUMI_USER_AGENT
+  };
+  const order: Array<number> = orderedOriginIndices(BANGUMI_API_ORIGINS.length, preferredApiIndex);
+  for (let i: number = 0; i < order.length; i++) {
+    const idx: number = order[i];
+    const targetUrl: string = rewriteBangumiHost(requestUrl, BANGUMI_API_ORIGINS[idx]);
+    const task: http.HttpRequest = http.createHttp();
+    try {
+      const response: http.HttpResponse = await task.request(targetUrl, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING,
+        header: headers as Object,
+        usingCache: false,
+        usingProxy: true,
+        connectTimeout: BANGUMI_TIMEOUT_MS,
+        readTimeout: BANGUMI_TIMEOUT_MS,
+        maxRedirects: 0
+      });
+      const rawStatus: number = Number(response.responseCode);
+      const status: number = Number.isSafeInteger(rawStatus) && rawStatus > 0 ? rawStatus : 0;
+      if (status === 200 && typeof response.result === 'string') {
+        preferredApiIndex = idx;
+        report(status);
+        return response.result;
+      }
+      report(status, classifyTmdbFailure(status));
+    } catch (error) {
+      const errObj: Object = error as Object;
+      const errCode: number | undefined = readErrorCode(errObj);
+      const errMsg: string | undefined = readErrorMessage(errObj);
+      report(errCode ?? 0, classifyTmdbFailure(0, errCode, errMsg));
+    } finally {
+      task.destroy();
+    }
+  }
+  return undefined;
+}
+
+async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalendarDay> | undefined> {
+  if (cacheDir.length === 0) return undefined;
+  const target: string = `${cacheDir}/${CALENDAR_CACHE_FILE}`;
+  try {
+    if (!(await fs.access(target))) return undefined;
+    const text: string = await fs.readText(target);
+    const parsed: Object = JSON.parse(text) as Object;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const env: Record<string, Object> = parsed as Record<string, Object>;
+    const savedAtMs: Object | undefined = env['savedAtMs'];
+    const raw: Object | undefined = env['raw'];
+    if (typeof savedAtMs !== 'number' || typeof raw !== 'string') return undefined;
+    const age: number = Date.now() - savedAtMs;
+    if (!Number.isFinite(age) || age < 0 || age >= CALENDAR_CACHE_TTL_MS) return undefined;
+    const days: Array<BangumiCalendarDay> = parseBangumiCalendar(raw);
+    return days.length > 0 ? days : undefined;
+  } catch (_) {
     return undefined;
-  } finally {
-    task.destroy();
+  }
+}
+
+async function writeCalendarCache(cacheDir: string, raw: string): Promise<void> {
+  const target: string = `${cacheDir}/${CALENDAR_CACHE_FILE}`;
+  const part: string = `${target}.part`;
+  const envelope: CachedCalendarEnvelope = { savedAtMs: Date.now(), raw };
+  try {
+    try {
+      await fs.mkdir(cacheDir);
+    } catch (_) {
+      // already exists
+    }
+    const file: fs.File = await fs.open(part, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      await fs.write(file.fd, JSON.stringify(envelope));
+    } finally {
+      await fs.close(file);
+    }
+    await fs.rename(part, target);
+  } catch (_) {
+    try {
+      await fs.unlink(part);
+    } catch (_) {
+      // best-effort cleanup
+    }
   }
 }
 
@@ -136,4 +308,133 @@ export async function fetchBangumiRating(
     if (hit !== undefined) return hit;
   }
   return undefined;
+}
+
+/** Fetches the public weekly anime broadcast calendar (`GET /calendar`) with a 6-hour disk cache. */
+export async function fetchBangumiCalendar(cacheDir: string): Promise<Array<BangumiCalendarDay>> {
+  const cached: Array<BangumiCalendarDay> | undefined = await readCalendarCache(cacheDir);
+  if (cached !== undefined) return cached;
+  const raw: string | undefined = await getBangumiRaw(BANGUMI_CALENDAR_URL);
+  if (raw === undefined) return [];
+  const days: Array<BangumiCalendarDay> = parseBangumiCalendar(raw);
+  if (days.length > 0 && cacheDir.length > 0) {
+    await writeCalendarCache(cacheDir, raw);
+  }
+  return days;
+}
+
+/** Searches Bangumi anime subjects (`type: [2]`, up to 20 items) for the aggregate discovery page. */
+export async function searchBangumiAnime(keyword: string): Promise<Array<BangumiCalendarEntry>> {
+  const raw: string | undefined = await queryBangumiRaw(keyword, [2], BANGUMI_DISCOVERY_SEARCH_URL, 1);
+  return raw === undefined ? [] : parseBangumiSearchSubjects(raw);
+}
+
+/** Fetches Bangumi subject detail (`GET /v0/subjects/{id}`) to enrich summary and aliases. */
+export async function fetchBangumiSubjectDetail(id: number): Promise<BangumiSubjectDetail | undefined> {
+  if (!Number.isInteger(id) || id <= 0) return undefined;
+  const raw: string | undefined = await getBangumiRaw(`${BANGUMI_SUBJECT_DETAIL_BASE_URL}${Math.trunc(id)}`);
+  return raw === undefined ? undefined : parseBangumiSubjectDetail(raw);
+}
+
+/** Fetches Bangumi main episodes (`GET /v0/episodes?subject_id={id}&type=0&limit=100`). */
+export async function fetchBangumiEpisodes(subjectId: number): Promise<Array<BangumiEpisodeItem>> {
+  if (!Number.isInteger(subjectId) || subjectId <= 0) return [];
+  const raw: string | undefined = await getBangumiRaw(`${BANGUMI_EPISODES_BASE_URL}${Math.trunc(subjectId)}&type=0&limit=100`);
+  return raw === undefined ? [] : parseBangumiEpisodes(raw);
+}
+
+async function downloadPosterToCache(canonicalUrl: string, cacheDir: string, target: string): Promise<string | undefined> {
+  await acquirePosterSlot();
+  try {
+    try {
+      if (await fs.access(target)) return target;
+    } catch (_) {
+      // not cached yet
+    }
+    const headers: Record<string, string> = {
+      'Accept': 'image/*',
+      'User-Agent': BANGUMI_USER_AGENT
+    };
+    const postersDir: string = `${cacheDir}/posters`;
+    const part: string = `${target}.part`;
+    const order: Array<number> = orderedOriginIndices(BANGUMI_IMAGE_ORIGINS.length, preferredImageIndex);
+    for (let i: number = 0; i < order.length; i++) {
+      const idx: number = order[i];
+      const targetUrl: string = rewriteBangumiHost(canonicalUrl, BANGUMI_IMAGE_ORIGINS[idx]);
+      const task: http.HttpRequest = http.createHttp();
+      try {
+        const response: http.HttpResponse = await task.request(targetUrl, {
+          method: http.RequestMethod.GET,
+          expectDataType: http.HttpDataType.ARRAY_BUFFER,
+          header: headers as Object,
+          usingCache: false,
+          usingProxy: true,
+          connectTimeout: BANGUMI_TIMEOUT_MS,
+          readTimeout: BANGUMI_TIMEOUT_MS,
+          maxRedirects: 2
+        });
+        const rawStatus: number = Number(response.responseCode);
+        const status: number = Number.isSafeInteger(rawStatus) && rawStatus > 0 ? rawStatus : 0;
+        if (status !== 200 || !(response.result instanceof ArrayBuffer)) {
+          report(status, classifyTmdbFailure(status));
+          continue;
+        }
+        const bytes: ArrayBuffer = response.result as ArrayBuffer;
+        if (bytes.byteLength <= 0 || bytes.byteLength > MAX_POSTER_BYTES) {
+          continue;
+        }
+        try {
+          await fs.mkdir(postersDir);
+        } catch (_) {
+          // already exists
+        }
+        const file: fs.File = await fs.open(part, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          await fs.write(file.fd, bytes);
+        } finally {
+          await fs.close(file);
+        }
+        await fs.rename(part, target);
+        preferredImageIndex = idx;
+        report(status);
+        return target;
+      } catch (error) {
+        const errObj: Object = error as Object;
+        const errCode: number | undefined = readErrorCode(errObj);
+        const errMsg: string | undefined = readErrorMessage(errObj);
+        report(errCode ?? 0, classifyTmdbFailure(0, errCode, errMsg));
+        try {
+          await fs.unlink(part);
+        } catch (_) {
+          // best-effort cleanup
+        }
+      } finally {
+        task.destroy();
+      }
+    }
+    return undefined;
+  } finally {
+    releasePosterSlot();
+  }
+}
+
+/** Downloads and caches a Bangumi cover poster locally with mirror fallback and bounded concurrency (max 3, max 5 MB). */
+export async function fetchBangumiPoster(posterUrl: string, cacheDir: string): Promise<string | undefined> {
+  if (cacheDir.length === 0 || posterUrl.trim().length === 0) return undefined;
+  const canonicalOrigin: string = BANGUMI_IMAGE_ORIGINS[0];
+  const canonicalUrl: string = rewriteBangumiHost(posterUrl, canonicalOrigin);
+  if (!canonicalUrl.toLowerCase().startsWith(`${canonicalOrigin}/`)) return undefined;
+  const target: string = `${cacheDir}/posters/bgm_${hashPosterKey(canonicalUrl)}.jpg`;
+  try {
+    if (await fs.access(target)) return target;
+  } catch (_) {
+    // not cached yet
+  }
+  const existing: Promise<string | undefined> | undefined = inFlightPosters.get(target);
+  if (existing !== undefined) return existing;
+  const task: Promise<string | undefined> = downloadPosterToCache(canonicalUrl, cacheDir, target).finally((): void => {
+    inFlightPosters.delete(target);
+  });
+  inFlightPosters.set(target, task);
+  return task;
 }

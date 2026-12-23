@@ -2,6 +2,7 @@
   "src": [
     "pages/HomePage",
     "pages/PlayerPage",
-    "pages/PosterDetailPage"
+    "pages/PosterDetailPage",
+    "pages/AggregateDetailPage"
   ]
 }

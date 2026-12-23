@@ -122,6 +122,8 @@ export type MediaServerItemType =
 export interface MediaServerItem {
   readonly id: string;
   readonly name: string;
+  readonly originalTitle?: string;
+  readonly tmdbId?: number;
   readonly type: MediaServerItemType;
   readonly overview?: string;
   readonly productionYear?: number;
@@ -213,6 +215,8 @@ interface MutableUserData {
 interface MutableMediaServerItem {
   id: string;
   name: string;
+  originalTitle?: string;
+  tmdbId?: number;
   type: MediaServerItemType;
   overview?: string;
   productionYear?: number;
@@ -719,6 +723,20 @@ export function parseItem(raw: Object): MediaServerItem | undefined {
 
   const overview: string | undefined = readNonEmptyString(obj, 'Overview');
   if (overview !== undefined) item.overview = overview;
+
+  const originalTitle: string | undefined = readNonEmptyString(obj, 'OriginalTitle');
+  if (originalTitle !== undefined) item.originalTitle = originalTitle;
+
+  const providerIds: Record<string, Object> | undefined = asRecord(obj['ProviderIds']);
+  if (providerIds !== undefined) {
+    const rawTmdb: Object | undefined = providerIds['Tmdb'] ?? providerIds['tmdb'];
+    if (typeof rawTmdb === 'string' && /^\d+$/.test(rawTmdb.trim())) {
+      const parsedTmdb: number = Number(rawTmdb.trim());
+      if (Number.isInteger(parsedTmdb) && parsedTmdb > 0) item.tmdbId = parsedTmdb;
+    } else if (typeof rawTmdb === 'number' && Number.isInteger(rawTmdb) && rawTmdb > 0) {
+      item.tmdbId = rawTmdb;
+    }
+  }
 
   const productionYear: number | undefined = readInteger(obj, 'ProductionYear');
   if (productionYear !== undefined) item.productionYear = productionYear;

@@ -2,7 +2,9 @@ import torrentNapi from 'libxplayer_torrent.so';
 import type { ReadOnlyNetworkRange } from './ReadOnlyNetworkSource';
 import { LoopbackWebDavRangeProxy } from './LoopbackWebDavRangeProxy';
 
-const BT_RANGE_TIMEOUT_MS: number = 15_000;
+const BT_RANGE_TIMEOUT_MS: number = 25_000;
+const BT_PROXY_BUFFER_BYTES: number = 12 * 1024 * 1024;
+const BT_PROXY_CHUNK_BYTES: number = 1024 * 1024;
 
 export class LoopbackBtRangeProxy {
   private readonly server: LoopbackWebDavRangeProxy = new LoopbackWebDavRangeProxy();
@@ -13,7 +15,7 @@ export class LoopbackBtRangeProxy {
       readAt: (range: ReadOnlyNetworkRange): Promise<ArrayBuffer> =>
         torrentNapi.readFileRange(taskId, fileIndex, range.offset, range.length, BT_RANGE_TIMEOUT_MS),
       close: (): Promise<void> => Promise.resolve()
-    }, { btStream: true });
+    }, { btStream: true, bufferBytes: BT_PROXY_BUFFER_BYTES, chunkBytes: BT_PROXY_CHUNK_BYTES });
   }
 
   close(): Promise<void> {

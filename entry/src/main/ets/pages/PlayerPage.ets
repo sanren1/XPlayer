@@ -441,6 +441,7 @@ struct PlayerPage {
         this.screenshotIncludeSubtitles = loaded.settings.screenshotIncludeSubtitles ?? false;
         this.showStatsOverlay = loaded.settings.showStatsOverlay ?? false;
         this.subtitleFontSize = loaded.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
+        this.subtitleAssOverride = loaded.settings.subtitleAssOverride ?? false;
         this.subtitleFontName = loaded.settings.subtitleFontName ?? '';
         this.trackCommandPort.setPreferredDecodeMode(this.decodeMode);
         this.trackCommandPort.applySubtitleStyle(loaded.settings);
@@ -3063,6 +3064,13 @@ struct PlayerPage {
         onToggleSubtitleAssOverride: (on: boolean) => {
           this.subtitleAssOverride = on;
           this.trackCommandPort.setSubtitleAssOverride(on ? 'force' : 'no');
+          const nextPrefs: AppPreferences = withPreferences(this.prefs, { subtitleAssOverride: on });
+          this.prefs = nextPrefs;
+          const hostContext = this.getUIContext().getHostContext();
+          if (hostContext !== undefined) {
+            void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+          }
+          this.refreshAutoHide(true);
         },
         onSelectSubtitleCodepage: (cp: string) => {
           this.subtitleCodepage = cp;

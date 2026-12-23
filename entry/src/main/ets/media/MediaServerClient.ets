@@ -36,7 +36,7 @@ const DEFAULT_RESUME_LIMIT: number = 12;
 const MAX_REDIRECTS: number = 5;
 const WRITE_BUFFER_BYTES: number = 1024 * 1024;
 
-const ITEM_FIELDS: string = 'Overview,Genres,MediaSources,ProductionYear,CommunityRating,RunTimeTicks,UserData';
+const ITEM_FIELDS: string = 'Overview,OriginalTitle,ProviderIds,Genres,MediaSources,ProductionYear,CommunityRating,RunTimeTicks,UserData';
 const RESUME_FIELDS: string = 'Overview,MediaSources,RunTimeTicks,UserData';
 const SEASON_FIELDS: string = 'Overview,UserData';
 const EPISODE_FIELDS: string = 'Overview,MediaSources,RunTimeTicks,UserData';
@@ -50,6 +50,7 @@ export interface MediaServerItemsQuery {
   readonly sortOrder?: 'Ascending' | 'Descending';
   readonly startIndex?: number;
   readonly limit?: number;
+  readonly timeoutMs?: number;
 }
 
 export interface MediaServerProbeResult {
@@ -382,6 +383,10 @@ export class MediaServerClient {
     if (query.limit !== undefined && Number.isFinite(query.limit) && query.limit > 0) {
       params.push(`Limit=${Math.floor(query.limit)}`);
     }
+    const effectiveTimeout: number =
+      query.timeoutMs !== undefined && Number.isFinite(query.timeoutMs) && query.timeoutMs > 0
+        ? Math.floor(query.timeoutMs)
+        : METADATA_TIMEOUT_MS;
     const res: RawHttpResult = await this.send({
       protocol: diagnosticProtocol(server),
       operation: 'listItems',
@@ -389,7 +394,7 @@ export class MediaServerClient {
       method: http.RequestMethod.GET,
       headers: this.authHeaders(server, token),
       expectDataType: http.HttpDataType.STRING,
-      timeoutMs: METADATA_TIMEOUT_MS
+      timeoutMs: effectiveTimeout
     });
     this.assertOkStatus(res.status, 'listItems');
     if (res.text === undefined) {

@@ -32,14 +32,14 @@ assert.doesNotMatch(ui, /READ_IMAGEVIDEO|ACCESS_USER_FULL_DISK|PhotoAccessHelper
 
 // The home never drives a player engine directly: no AVPlayer/mpv imports, no controller, no engine switch.
 assert.doesNotMatch(ui, /@ohos\.multimedia\.media|@kit\.MediaKit|(?:from\s*|import\s*|import\s*\(\s*)['"]@mpv-ohos\/mpv-arkts['"]|PlayerController|PlayerEngineFactory|new Player\(/);
-assert.deepEqual([...ui.matchAll(/from '[^']*\/player\/([^']+)'/g)].map((m) => m[1]), ['PlayerEngine', 'PlayerEngine', 'PlayerUiModel', 'SubtitleFontFiles', 'PlayerUiModel']); // HomePage, HomePlayback (PlayerEngineId) and SettingsContent (SubtitleFontFiles)
+assert.deepEqual([...ui.matchAll(/from '[^']*\/player\/([^']+)'/g)].map((m) => m[1]), ['PlayerEngine', 'PlayerEngine', 'PlayerUiModel', 'SubtitleFontFiles', 'PlayerUiModel', 'SubtitleFontFiles']); // HomePage, HomePlayback (PlayerEngineId), SettingsContent and SubtitlesSettingsPage (SubtitleFontFiles)
 assert.match(home, /import \{ PlayerEngineId \} from '\.\.\/player\/PlayerEngine'/);
 assert.doesNotMatch(ui, /switchEngine\(|auto\w*Fallback|autoPlay(?!Next)/i, 'no silent engine fallback from the home');
 assert.match(home, /onPlay: \(p: string\) => this\.play\(p, this\.settings\.defaultEngine\)/);
 assert.match(home, /onPlayWith: \(p: string, engine: 'avplayer' \| 'mpv'\) => this\.play\(p, engine\)/);
 
 // Routing: the three registered pages only, and the home only ever pushes the player or poster detail route.
-assert.deepEqual(routes.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(routes.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 assert.match(ability, /loadContent\('pages\/HomePage'\)/);
 const pushes = [...ui.matchAll(/pushUrl\(/g)].length;
 assert.equal(pushes, 2, 'two push sites (player and poster detail)');

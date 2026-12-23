@@ -14,6 +14,7 @@ export interface BtResourceItem {
   readonly resolution?: string;
   readonly episodeLabel?: string;
   readonly sizeBytes?: number;
+  readonly seeders?: number;
   readonly pubDateMs?: number;
   readonly magnetUrl?: string;
   readonly torrentUrl?: string;
@@ -26,6 +27,7 @@ export interface BtResourceOffer {
   readonly magnetUrl?: string;
   readonly torrentUrl?: string;
   readonly sizeBytes?: number;
+  readonly seeders?: number;
   readonly pubDateMs?: number;
 }
 
@@ -37,6 +39,7 @@ export interface BtMergedResourceItem {
   readonly resolution?: string;
   readonly episodeLabel?: string;
   readonly sizeBytes?: number;
+  readonly seeders?: number;
   readonly pubDateMs?: number;
   readonly offers: Array<BtResourceOffer>;
 }
@@ -73,6 +76,10 @@ interface RssItem {
   enclosureLength: string;
   torrentMagnet: string;
   torrentHash: string;
+  seeders: string;
+  torznabSize: string;
+  torznabMagnet: string;
+  torznabHash: string;
 }
 
 export function decodeXmlEntities(raw: string): string {
@@ -89,8 +96,10 @@ export function decodeXmlEntities(raw: string): string {
 }
 
 function emptyItem(): RssItem {
-  return { title: '', link: '', pubDate: '', torrentPubDate: '', author: '', contentLength: '', enclosureUrl: '',
-    enclosureLength: '', torrentMagnet: '', torrentHash: '' };
+  return {
+    title: '', link: '', pubDate: '', torrentPubDate: '', author: '', contentLength: '', enclosureUrl: '',
+    enclosureLength: '', torrentMagnet: '', torrentHash: '', seeders: '', torznabSize: '', torznabMagnet: '', torznabHash: ''
+  };
 }
 
 function addText(item: RssItem, stack: Array<string>, text: string): void {
@@ -155,6 +164,15 @@ function parseFeed(xml: string): Array<RssItem> {
       } else if (current !== undefined && stack.length === 3 && name === 'enclosure' && current.enclosureUrl === '') {
         current.enclosureUrl = attribute(hit[4], 'url');
         current.enclosureLength = attribute(hit[4], 'length');
+      } else if (current !== undefined && stack.length === 3 && (name === 'torznab:attr' || name === 'newznab:attr')) {
+        const attrName: string = attribute(hit[4], 'name').trim().toLowerCase();
+        const attrValue: string = attribute(hit[4], 'value').trim();
+        if (attrValue.length > 0) {
+          if (attrName === 'size' && current.torznabSize === '') current.torznabSize = attrValue;
+          else if (attrName === 'seeders' && current.seeders === '') current.seeders = attrValue;
+          else if (attrName === 'magneturl' && current.torznabMagnet === '') current.torznabMagnet = attrValue;
+          else if (attrName === 'infohash' && current.torznabHash === '') current.torznabHash = attrValue;
+        }
       }
       if (!selfClosing) stack.push(name);
     }
@@ -170,7 +188,7 @@ function httpsLink(raw: string, baseUrl: string): string | undefined {
   return url.length > 0 ? url : undefined;
 }
 
-function magnetHash(url: string): string | undefined {
+export function magnetHash(url: string): string | undefined {
   const match: RegExpMatchArray | null = /^magnet:\?xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&[^\s<>"\\]*)?$/i.exec(url);
   if (match === null) return undefined;
   const hash: string = match[1];
@@ -201,8 +219,8 @@ function parseItems(xml: string, baseUrl: string, site: BtSiteId, sourceName?: s
     const torrentUrl: string | undefined = site !== 'dmhy' && /\.torrent(?:\?|$)/i.test(sourceLink)
       ? httpsLink(sourceLink, baseUrl) : undefined;
     const match: RegExpMatchArray | null | undefined = torrentUrl?.match(/\/([a-f0-9]{40})\.torrent(?:\?|$)/i);
-    const explicitHash: string = raw.torrentHash.trim().toLowerCase();
-    const candidates: Array<string> = [enclosure, raw.torrentMagnet.trim(), raw.link.trim()];
+    const explicitHash: string = (raw.torrentHash.trim() || raw.torznabHash.trim()).toLowerCase();
+    const candidates: Array<string> = [enclosure, raw.torrentMagnet.trim(), raw.torznabMagnet.trim(), raw.link.trim()];
     const magnet: string | undefined = candidates.find((value: string): boolean => magnetHash(value) !== undefined);
     const hash: string | undefined = (magnet === undefined ? undefined : magnetHash(magnet)) ??
       match?.[1]?.toLowerCase() ?? (/^[a-f0-9]{40}$/.test(explicitHash) ? explicitHash : undefined);
@@ -212,7 +230,9 @@ function parseItems(xml: string, baseUrl: string, site: BtSiteId, sourceName?: s
     const parsed = parseAnitomy(title);
     const itemDate: number = Date.parse(raw.pubDate);
     const date: number = !Number.isFinite(itemDate) ? Date.parse(raw.torrentPubDate) : itemDate;
-    const size: number = Number(raw.enclosureLength || raw.contentLength);
+    const size: number = Number(raw.enclosureLength || raw.contentLength || raw.torznabSize);
+    const parsedSeeders: number = raw.seeders.length > 0 ? Number(raw.seeders) : Number.NaN;
+    const seeders: number | undefined = Number.isSafeInteger(parsedSeeders) && parsedSeeders >= 0 ? parsedSeeders : undefined;
     const part: number | undefined = parsed.episode;
     const last: number | undefined = parsed.episodeEnd;
     items.push({
@@ -220,6 +240,7 @@ function parseItems(xml: string, baseUrl: string, site: BtSiteId, sourceName?: s
       resolution: parsed.resolution?.toLowerCase(),
       episodeLabel: part === undefined ? undefined : last === undefined ? String(part) : part + '–' + last,
       sizeBytes: Number.isSafeInteger(size) && size > 0 ? size : undefined,
+      seeders,
       pubDateMs: Number.isFinite(date) ? date : undefined,
       magnetUrl: magnet ?? (hash === undefined ? undefined : 'magnet:?xt=urn:btih:' + hash),
       torrentUrl, detailUrl: httpsLink(raw.link, baseUrl)
@@ -244,6 +265,12 @@ function normalizeResourceText(value: string | undefined): string {
   return (value ?? '').normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
 }
 
+function maxOptionalCount(current: number | undefined, candidate: number | undefined): number | undefined {
+  if (candidate === undefined) return current;
+  if (current === undefined) return candidate;
+  return candidate > current ? candidate : current;
+}
+
 export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array<BtMergedResourceItem> {
   const merged: Map<string, BtMergedResourceItem> = new Map();
   for (const item of items) {
@@ -256,22 +283,56 @@ export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array
     ]);
     let group: BtMergedResourceItem | undefined = merged.get(key);
     if (group === undefined) {
-      group = { key, infoHash, title: item.title, subgroup: item.subgroup, resolution: item.resolution,
-        episodeLabel: item.episodeLabel, sizeBytes: item.sizeBytes, pubDateMs: item.pubDateMs, offers: [] };
+      group = {
+        key, infoHash, title: item.title, subgroup: item.subgroup, resolution: item.resolution,
+        episodeLabel: item.episodeLabel, sizeBytes: item.sizeBytes, seeders: item.seeders,
+        pubDateMs: item.pubDateMs, offers: []
+      };
       merged.set(key, group);
     } else if (infoHash !== undefined) {
       const sizeBytes: number | undefined = group.sizeBytes ?? item.sizeBytes;
       const pubDateMs: number | undefined = group.pubDateMs ?? item.pubDateMs;
-      if (sizeBytes !== group.sizeBytes || pubDateMs !== group.pubDateMs) {
-        group = { ...group, sizeBytes, pubDateMs };
+      const seeders: number | undefined = maxOptionalCount(group.seeders, item.seeders);
+      if (sizeBytes !== group.sizeBytes || pubDateMs !== group.pubDateMs || seeders !== group.seeders) {
+        group = {
+          key: group.key,
+          infoHash: group.infoHash,
+          title: group.title,
+          subgroup: group.subgroup,
+          resolution: group.resolution,
+          episodeLabel: group.episodeLabel,
+          sizeBytes,
+          seeders,
+          pubDateMs,
+          offers: group.offers
+        };
+        merged.set(key, group);
+      }
+    } else {
+      const seeders: number | undefined = maxOptionalCount(group.seeders, item.seeders);
+      if (seeders !== group.seeders) {
+        group = {
+          key: group.key,
+          infoHash: group.infoHash,
+          title: group.title,
+          subgroup: group.subgroup,
+          resolution: group.resolution,
+          episodeLabel: group.episodeLabel,
+          sizeBytes: group.sizeBytes,
+          seeders,
+          pubDateMs: group.pubDateMs,
+          offers: group.offers
+        };
         merged.set(key, group);
       }
     }
     if (!group.offers.some((offer: BtResourceOffer): boolean =>
       offer.sourceId === item.site && offer.magnetUrl === item.magnetUrl && offer.torrentUrl === item.torrentUrl)) {
       const sourceName: string = item.sourceName ?? (item.site === 'mikan' ? '蜜柑' : item.site === 'dmhy' ? '动漫花园' : item.site);
-      group.offers.push({ sourceId: item.site, sourceName, magnetUrl: item.magnetUrl, torrentUrl: item.torrentUrl,
-        sizeBytes: item.sizeBytes, pubDateMs: item.pubDateMs });
+      group.offers.push({
+        sourceId: item.site, sourceName, magnetUrl: item.magnetUrl, torrentUrl: item.torrentUrl,
+        sizeBytes: item.sizeBytes, seeders: item.seeders, pubDateMs: item.pubDateMs
+      });
     }
   }
   const groups: Array<BtMergedResourceItem> = Array.from(merged.values());

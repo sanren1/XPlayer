@@ -11,7 +11,7 @@ export struct AboutSettingsPage {
   @Prop autoCheckUpdate: boolean = true;
   @Prop updateChecking: boolean = false;
   @Prop updateStatusText: string = '';
-  @State private versionName: string = '1.1.3';
+  @State private versionName: string = '1.2.0';
   onSection: (section: string) => void = () => {};
   onCheckUpdate: () => void = () => {};
   onAutoCheckUpdateChange: (enabled: boolean) => void = () => {};
@@ -27,7 +27,7 @@ export struct AboutSettingsPage {
         await bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       if (info.versionName !== '') this.versionName = info.versionName;
     } catch (_) {
-      this.versionName = '1.1.3';
+      this.versionName = '1.2.0';
     }
   }
 

@@ -169,7 +169,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
     btMaxConcurrentDownloads: 3, btUploadLimitKbps: 0, btDownloadLimitKbps: 10240,
     btEnableDht: false, btEnableLsd: false, btUseSystemProxy: true, btPrebufferMb: 4,
     defaultSpeed: 1.5, seekStepSeconds: 15, subtitleScalePercent: 120,
-    subtitleDelayMs: 100, subtitleFontSize: 56, subtitleBold: true, subtitleColor: '#FFE066',
+    subtitleDelayMs: 100, subtitleFontSize: 56, subtitleBold: true, subtitleAssOverride: true, subtitleColor: '#FFE066',
     subtitleBorderSize: 3, subtitleBorderColor: '#1E293B', subtitleShadowOffset: 2,
     subtitleFontName: 'CustomFont', subtitleCustomFontFile: 'CustomFont.ttf',
     gesturesEnabled: false,
@@ -202,6 +202,10 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
   assert.deepEqual(withPreferences(full, { autoLoadSubtitles: true }), { ...full, autoLoadSubtitles: true });
   // false must survive a patch that does not mention it
   assert.equal(withPreferences(full, { defaultEngine: 'mpv' }).autoLoadSubtitles, false);
+  assert.equal(withPreferences(full, { subtitleAssOverride: false }).subtitleAssOverride, false);
+  assert.equal(withPreferences(full, { defaultEngine: 'mpv' }).subtitleAssOverride, true);
+  assert.equal(decodePreferences(JSON.stringify({ ...full, subtitleAssOverride: 'yes' })).settings.subtitleAssOverride, false);
+  assert.equal(v1.settings.subtitleAssOverride, false);
   assert.equal(encodePreferences({ ...full, longPressSpeed: 2.5 }), undefined);
   assert.equal(decodePreferences(JSON.stringify({ ...full, longPressSpeed: 2.5 })).settings.longPressSpeed, 2);
   assert.equal(decodePreferences(JSON.stringify({ ...full, autoLoadSubtitles: 'x' })).settings.autoLoadSubtitles, true);

@@ -77,22 +77,6 @@ function ensureFontsDir(fontsDir: string): boolean {
   }
 }
 
-function removeOtherFontFiles(fontsDir: string, keepFileName: string): void {
-  try {
-    const entries: Array<string> = fileIo.listFileSync(fontsDir);
-    for (const entry of entries) {
-      if (entry === keepFileName || entry === '.' || entry === '..') continue;
-      try {
-        fileIo.unlinkSync(`${fontsDir}/${entry}`);
-      } catch (_) {
-        // Best-effort cleanup of stale imported fonts.
-      }
-    }
-  } catch (_) {
-    // Ignore listing errors.
-  }
-}
-
 function isSupportedSfntVersion(version: number): boolean {
   return version === 0x00010000 || version === 0x4F54544F || version === 0x74727565 || version === 0x74797031;
 }
@@ -255,7 +239,8 @@ export function extractFontFamilyName(filePath: string): string | undefined {
 
 /**
  * Atomically copies a user-selected `.ttf`/`.otf`/`.ttc` font into `${filesDir}/fonts`
- * via a `.part` file + rename, removes previously imported font files, and returns
+ * via a `.part` file + rename while preserving previously imported font files
+ * (overwriting only if the same safe file name already exists), and returns
  * both the saved file name and the parsed family name (falling back to stem).
  */
 export function importSubtitleFontWithFamily(
@@ -322,18 +307,53 @@ export function importSubtitleFontWithFamily(
     return undefined;
   }
 
-  removeOtherFontFiles(fontsDir, safeName);
   const fallbackName: string = safeName.replace(FONT_EXTENSION_RE, '').trim() || safeName;
   const familyName: string = extractFontFamilyName(dstPath) ?? fallbackName;
   return { fileName: safeName, familyName };
 }
 
 /**
- * Copies a user-selected `.ttf`/`.otf`/`.ttc` font into `${filesDir}/fonts`,
- * removes previously imported font files, and returns the saved file name.
+ * Copies a user-selected `.ttf`/`.otf`/`.ttc` font into `${filesDir}/fonts`
+ * while preserving previously imported font files, and returns the saved file name.
  */
 export function importSubtitleFont(filesDir: string, sourceUri: string, displayName?: string): string | undefined {
   return importSubtitleFontWithFamily(filesDir, sourceUri, displayName)?.fileName;
+}
+
+/**
+ * Lists all imported `.ttf`/`.otf`/`.ttc` font files inside `${filesDir}/fonts`
+ * (ignoring `.part` temporary files), returning their parsed family names sorted by name.
+ */
+export async function listImportedSubtitleFonts(filesDir: string): Promise<Array<ImportedSubtitleFont>> {
+  const fontsDir: string = getSubtitleFontsDir(filesDir);
+  if (fontsDir.length === 0) return [];
+  const results: Array<ImportedSubtitleFont> = [];
+  try {
+    if (!await fileIo.access(fontsDir)) return results;
+    const entries: Array<string> = await fileIo.listFile(fontsDir);
+    for (const entry of entries) {
+      if (entry === '.' || entry === '..' || entry.endsWith('.part') || !FONT_EXTENSION_RE.test(entry)) {
+        continue;
+      }
+      const fullPath: string = `${fontsDir}/${entry}`;
+      try {
+        const stat: fileIo.Stat = await fileIo.stat(fullPath);
+        if (!stat.isFile() || stat.size <= 0) continue;
+        const fallbackName: string = entry.replace(FONT_EXTENSION_RE, '').trim() || entry;
+        const familyName: string = extractFontFamilyName(fullPath) ?? fallbackName;
+        results.push({ fileName: entry, familyName });
+      } catch (_) {
+        // Ignore unreadable or vanished entries.
+      }
+    }
+  } catch (_) {
+    return [];
+  }
+  results.sort((a: ImportedSubtitleFont, b: ImportedSubtitleFont): number => {
+    const cmp: number = a.familyName.localeCompare(b.familyName);
+    return cmp !== 0 ? cmp : a.fileName.localeCompare(b.fileName);
+  });
+  return results;
 }
 
 /** Removes all imported font files from `${filesDir}/fonts`. */

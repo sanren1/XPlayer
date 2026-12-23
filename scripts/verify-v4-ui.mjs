@@ -9,7 +9,7 @@ const repository = read('entry/src/main/ets/media/HomeMediaRepository.ets');
 const manifest = JSON.parse(read('entry/src/main/resources/base/profile/main_pages.json'));
 const prefs = read('entry/src/main/ets/data/PreferencesModel.ts');
 
-assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 // UI rebuild plan 1 replaced the V4 shell: text tabs, 本地/网络 segmented capsule, settings/network
 // overlays, swipe folder list, sort/layout cycle, card overflow menu and their exact geometry are gone
 // (the new sidebar/folder view/settings panel are checked by verify-home-ui.mjs). Behaviour that still

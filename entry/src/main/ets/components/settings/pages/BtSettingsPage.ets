@@ -13,7 +13,8 @@ import {
 import { displayNameFromUri, LocalFolderRepository } from '../../../media/LocalFolderRepository';
 import { trimBtStreamCache } from '../../../media/BtStreamSession';
 import {
-  BtSourceRule, BtSubscriptionRecord, DEFAULT_XPLAYER_SUBSCRIPTION_URL
+  BT_SOURCE_CATEGORIES, BtSourceCategory, BtSourceRule, BtSubscriptionRecord,
+  DEFAULT_XPLAYER_SUBSCRIPTION_URL, effectiveBtSourceCategories
 } from '../../../media/BtSubscriptionModel';
 import { BtSubscriptionService } from '../../../media/BtSubscriptionService';
 import { TrackerListService, TrackerRefreshResult } from '../../../media/TrackerListService';
@@ -153,6 +154,170 @@ const CONCURRENCY_LABELS: Array<string> = ['1', '2', '3'];
 const UPLOAD_LABELS: Array<string> = ['不限速', '512 KB/s', '1 MB/s', '2 MB/s'];
 const DOWNLOAD_LABELS: Array<string> = ['不限速', '5 MB/s', '10 MB/s', '20 MB/s'];
 const PREBUFFER_LABELS: Array<string> = ['1 MB', '2 MB', '4 MB'];
+const SOURCE_CATEGORY_FILTERS: Array<string> = ['all', 'anime', 'tv', 'movie', 'other'];
+
+function sourceCategoryLabel(category: string): string {
+  if (category === 'anime') return '动漫';
+  if (category === 'tv') return '剧集';
+  if (category === 'movie') return '电影';
+  if (category === 'other') return '其他';
+  return '全部';
+}
+
+@CustomDialog
+struct BtRuleCategoryDialog {
+  controller: CustomDialogController = new CustomDialogController({ builder: undefined });
+  title: string = '';
+  initial: Array<BtSourceCategory> = ['other'];
+  onSave: (categories: Array<BtSourceCategory>) => void = () => {};
+  @State private selected: Array<BtSourceCategory> = ['other'];
+
+  aboutToAppear(): void {
+    this.selected = this.initial.length > 0 ? this.initial.slice() : ['other'];
+  }
+
+  private toggle(category: BtSourceCategory): void {
+    if (this.selected.includes(category)) {
+      if (this.selected.length <= 1) return;
+      this.selected = this.selected.filter((item: BtSourceCategory): boolean => item !== category);
+    } else {
+      this.selected = this.selected.concat([category]);
+    }
+  }
+
+  build() {
+    SheetDialog({
+      title: this.title,
+      panelMotion: true,
+      primaryLabel: '保存',
+      onClose: (): void => this.controller.close(),
+      onPrimary: (): void => {
+        const result: Array<BtSourceCategory> = this.selected.length > 0 ? this.selected.slice() : ['other'];
+        this.controller.close();
+        this.onSave(result);
+      }
+    }) {
+      Column({ space: Tokens.space2 }) {
+        ForEach(Array.from(BT_SOURCE_CATEGORIES), (category: BtSourceCategory) => {
+          Button({ type: ButtonType.Normal, stateEffect: false }) {
+            Row({ space: 12 }) {
+              Text(sourceCategoryLabel(category))
+                .fontSize(Tokens.fontBody)
+                .fontColor(Tokens.text)
+                .layoutWeight(1)
+              if (this.selected.includes(category)) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                  .fontSize(20)
+                  .fontColor([Tokens.accent])
+              }
+            }
+            .width('100%')
+            .height(Tokens.touchMin)
+            .padding({ left: 16, right: 16 })
+          }
+          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .width('100%')
+          .padding(0)
+          .borderRadius(Tokens.radiusM)
+          .backgroundColor(this.selected.includes(category) ? Tokens.accentSoft : Tokens.card)
+          .onClick((): void => this.toggle(category))
+        }, (category: BtSourceCategory): string => category + ':' + (this.selected.includes(category) ? '1' : '0'))
+      }
+      .width('100%')
+    }
+  }
+}
+
+@Component
+struct BtSourceRuleRow {
+  @Prop name: string = '';
+  @Prop detail: string = '';
+  @Prop factoryId: string = 'rss';
+  @Prop categories: Array<BtSourceCategory> = ['other'];
+  @Prop on: boolean = true;
+  @Prop isEnabled: boolean = true;
+  @Prop canEditCategory: boolean = true;
+  onEditCategories: () => void = () => {};
+  onToggle: (value: boolean) => void = () => {};
+  private touchFeedback: TouchFeedback | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  private ensureTouchFeedback(): TouchFeedback {
+    if (this.touchFeedback === undefined) {
+      this.touchFeedback = new TouchFeedback(this.getUIContext());
+    }
+    return this.touchFeedback;
+  }
+
+  build() {
+    Row({ space: 8 }) {
+      Column({ space: 4 }) {
+        Row({ space: 6 }) {
+          Text(this.name)
+            .fontSize(Tokens.fontBody)
+            .fontColor(Tokens.text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: '68%' })
+          if (this.factoryId === 'json') {
+            Text('JSON')
+              .fontSize(10)
+              .fontColor(Tokens.accent)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor(Tokens.accentSoft)
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+        Row({ space: 4 }) {
+          ForEach(this.categories, (category: BtSourceCategory) => {
+            Text(sourceCategoryLabel(category))
+              .fontSize(10)
+              .fontColor(Tokens.textSecondary)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              .borderRadius(6)
+              .backgroundColor(Tokens.surface)
+          }, (category: BtSourceCategory): string => category)
+        }
+        if (this.detail.length > 0) {
+          Text(this.detail)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      .padding({ top: 10, bottom: 10 })
+
+      Button('分类', { type: ButtonType.Capsule, stateEffect: false })
+        .attributeModifier(this.ensureTouchFeedback())
+        .height(30)
+        .padding({ left: 10, right: 10 })
+        .fontSize(Tokens.fontCaption)
+        .fontColor(Tokens.accent)
+        .backgroundColor(Tokens.accentSoft)
+        .enabled(this.canEditCategory)
+        .onClick((): void => this.onEditCategories())
+
+      Toggle({ type: ToggleType.Switch, isOn: this.on })
+        .selectedColor(Tokens.accentFill)
+        .accessibilityText(this.name)
+        .enabled(this.isEnabled)
+        .onChange((value: boolean): void => {
+          if (value !== this.on) this.onToggle(value);
+        })
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 60 })
+    .padding({ left: 16, right: 16 })
+    .opacity(this.isEnabled ? 1 : 0.65)
+  }
+}
 
 @CustomDialog
 struct BtConfirmDialog {
@@ -203,6 +368,7 @@ export struct BtSettingsPage {
   @State private subscriptions: Array<BtSubscriptionRecord> = [];
   @State private customSites: Array<BtSourceRule> = [];
   @State private rules: Array<BtSourceRule> = [];
+  @State private selectedCategory: string = 'all';
   @State private webSourceCount: number = 0;
   @State private trackerSources: Array<TrackerListSource> = [];
   @State private updatingSources: boolean = false;
@@ -213,6 +379,7 @@ export struct BtSettingsPage {
   private confirmationDialog: CustomDialogController | undefined;
   private subscriptionDialog: CustomDialogController | undefined;
   private customSiteDialog: CustomDialogController | undefined;
+  private categoryDialog: CustomDialogController | undefined;
   private trackerDialog: CustomDialogController | undefined;
 
   aboutToAppear(): void {
@@ -226,6 +393,7 @@ export struct BtSettingsPage {
     this.confirmationDialog?.close();
     this.subscriptionDialog?.close();
     this.customSiteDialog?.close();
+    this.categoryDialog?.close();
     this.trackerDialog?.close();
   }
 
@@ -258,7 +426,8 @@ export struct BtSettingsPage {
       if (!this.alive) return;
       this.subscriptions = subscriptions;
       this.customSites = customSites;
-      this.rules = rules.filter((rule: BtSourceRule): boolean => rule.factoryId === 'rss');
+      this.rules = rules.filter((rule: BtSourceRule): boolean =>
+        rule.factoryId === 'rss' || rule.factoryId === 'json');
       this.webSourceCount = rules.filter((rule: BtSourceRule): boolean => rule.factoryId === 'web-selector').length;
     } catch (_) {
       if (this.alive) this.getUIContext().getPromptAction().showToast({ message: '无法读取数据源设置' });
@@ -394,6 +563,28 @@ export struct BtSettingsPage {
       '已恢复 XPlayer 官方订阅源',
       '无法恢复官方订阅源，请检查网络'
     );
+  }
+
+  private filteredRules(): Array<BtSourceRule> {
+    if (this.selectedCategory === 'all') return this.rules;
+    const cat: BtSourceCategory = this.selectedCategory as BtSourceCategory;
+    return this.rules.filter((rule: BtSourceRule): boolean =>
+      effectiveBtSourceCategories(rule).includes(cat));
+  }
+
+  private editRuleCategories(rule: BtSourceRule): void {
+    this.categoryDialog = new CustomDialogController({
+      builder: BtRuleCategoryDialog({
+        title: rule.name,
+        initial: effectiveBtSourceCategories(rule),
+        onSave: (categories: Array<BtSourceCategory>): void => {
+          void this.updateSources((): Promise<void> => this.sourceService().setRuleCategories(rule.id, categories));
+        }
+      }),
+      customStyle: true,
+      alignment: this.narrow ? DialogAlignment.Bottom : DialogAlignment.Center
+    });
+    this.categoryDialog.open();
   }
 
   private addCustomSite(): void {
@@ -650,11 +841,33 @@ export struct BtSettingsPage {
   }
 
   @Builder private rulesContent() {
+    ListItem() {
+      Scroll() {
+        Row({ space: Tokens.space2 }) {
+          ForEach(SOURCE_CATEGORY_FILTERS, (cat: string) => {
+            Button(sourceCategoryLabel(cat), { type: ButtonType.Capsule, stateEffect: false })
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .height(34)
+              .padding({ left: 14, right: 14 })
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(this.selectedCategory === cat ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.selectedCategory === cat ? Color.White : Tokens.textSecondary)
+              .backgroundColor(this.selectedCategory === cat ? Tokens.accentFill : Tokens.card)
+              .onClick((): void => { this.selectedCategory = cat; })
+          }, (cat: string): string => cat + ':' + (this.selectedCategory === cat ? '1' : '0'))
+        }
+        .padding({ top: 4, bottom: 4 })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+    }
+
     settingsGroupHeader('自定义数据源')
     ListItemGroup() {
       ListItem() {
         ListRow({
-          title: '手动添加 RSS 数据源',
+          title: '手动添加数据源',
           chevron: true,
           isEnabled: !this.updatingSources,
           onTap: (): void => this.addCustomSite()
@@ -670,35 +883,51 @@ export struct BtSettingsPage {
             onTap: (): void => this.editCustomSite(site)
           })
         }
-      }, (site: BtSourceRule): string => site.id + ':' + site.name + ':' + site.searchUrl)
+      }, (site: BtSourceRule): string =>
+        site.id + ':' + site.name + ':' + site.searchUrl + ':' + site.factoryId + ':' + (site.categories ?? []).join(','))
     }
     .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
     .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
 
-    settingsGroupHeader('全部 RSS 数据源')
+    settingsGroupHeader('全部数据源')
     ListItemGroup() {
       if (this.rules.length === 0) {
         ListItem() {
-          Text('暂无可用数据源，请返回「订阅源管理」添加规范订阅源，或在上方手动添加单个 RSS 数据源。')
+          Text('暂无可用数据源，请返回「订阅源管理」添加规范订阅源，或在上方手动添加数据源。')
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.textSecondary)
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        }
+      } else if (this.filteredRules().length === 0) {
+        ListItem() {
+          Text('当前分类下暂无数据源')
             .fontSize(Tokens.fontCaption)
             .fontColor(Tokens.textSecondary)
             .width('100%')
             .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
       } else {
-        ForEach(this.rules, (rule: BtSourceRule) => {
+        ForEach(this.filteredRules(), (rule: BtSourceRule) => {
           ListItem() {
-            SwitchRow({
-              title: rule.name,
+            BtSourceRuleRow({
+              name: rule.name,
+              factoryId: rule.factoryId,
+              categories: effectiveBtSourceCategories(rule),
               on: rule.enabled,
               isEnabled: rule.supported && !this.updatingSources,
-              detail: !rule.supported ? '需要 HTTPS RSS 地址' : rule.nsfw ? '成人内容' : rule.description,
+              canEditCategory: !this.updatingSources,
+              detail: !rule.supported
+                ? (rule.factoryId === 'json' ? '需要合法 HTTPS 地址与适配器' : '需要 HTTPS RSS 地址')
+                : rule.nsfw ? '成人内容' : rule.description,
+              onEditCategories: (): void => this.editRuleCategories(rule),
               onToggle: (enabled: boolean): void => {
                 void this.updateSources((): Promise<void> => this.sourceService().setRuleEnabled(rule.id, enabled));
               }
             })
           }
-        }, (rule: BtSourceRule): string => rule.id + ':' + rule.enabled)
+        }, (rule: BtSourceRule): string =>
+          rule.id + ':' + rule.enabled + ':' + effectiveBtSourceCategories(rule).join(','))
       }
       if (this.webSourceCount > 0) {
         ListItem() {

@@ -139,7 +139,9 @@ assert.match(cpp, /lt::settings_pack::announce_to_all_tiers, true/);
 assert.match(cpp, /lt::settings_pack::dht_bootstrap_nodes,\s*"dht\.libtorrent\.org:25401,router\.bittorrent\.com:6881,router\.utorrent\.com:6881,dht\.transmissionbt\.com:6881"/);
 assert.match(cpp, /\{"updateSettings", nullptr, Call<UpdateSettings>/);
 assert.match(cpp, /task->cancelled = true;\s*Wake\(\);\s*const std::unique_lock lock\(task->workers\);[\s\S]*session\.remove_torrent/);
-assert.match(cpp, /tasks_\.erase\(id\);[\s\S]*if \(tasks_\.empty\(\)\) \{\s*SetDiscovery\(false\);/);
+assert.match(cpp, /enable_dht, enableDht_/);
+assert.match(cpp, /enable_lsd, enableLsd_/);
+assert.doesNotMatch(cpp, /if \(tasks_\.empty\(\)\) \{\s*SetDiscovery\(false\);/);
 assert.match(cpp, /signal_\.wait_until\([\s\S]*task\.cancelled \|\| version != signalVersion_/);
 assert.match(cpp, /duplicate_torrent[\s\S]*isolatedSession->add_torrent/);
 assert.match(cpp, /UpdateUploadBudget\(true\);\s*task->handle\.resume\(\);/);
@@ -191,8 +193,9 @@ const subscriptionModule = new URL('../entry/src/main/ets/media/BtSubscriptionMo
 assert.ok(existsSync(subscriptionModule), 'Animeko subscription parser is available');
 const {
   parseAnimekoSubscription, parseBtSubscription, buildRssSearchUrl, decodeBtSubscriptionState, dedupeBtSourceRules,
-  normalizeCustomRssSiteUrl, CUSTOM_SITE_SUBSCRIPTION_ID, DEFAULT_XPLAYER_SUBSCRIPTION_NAME,
-  DEFAULT_XPLAYER_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES, XPLAYER_SUBSCRIPTION_MIRRORS
+  effectiveBtSourceCategories, isBtJsonAdapterKind, normalizeBtSourceCategories, normalizeCustomRssSiteUrl,
+  ruleMatchesCategory, CUSTOM_SITE_SUBSCRIPTION_ID, DEFAULT_MOVIE_TV_JSON_RULES, DEFAULT_XPLAYER_SUBSCRIPTION_NAME,
+  DEFAULT_XPLAYER_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES, MOVIE_TV_JSON_SEED_VERSION, XPLAYER_SUBSCRIPTION_MIRRORS
 } = await import(subscriptionModule);
 const { sanitizeBtTrackerUrl } = await import('../entry/src/main/ets/media/TrackerListModel.ts');
 const animekoSources = [
@@ -223,14 +226,21 @@ let uuidCounter = 0;
 const SubscriptionService = runInNewContext(stripTypeScriptTypes(read('ets/media/BtSubscriptionService.ets')
   .replace(/^import[\s\S]*?;\s*$/gm, '').replace(/^export /gm, '') + '\nBtSubscriptionService'), {
   CUSTOM_SITE_SUBSCRIPTION_ID,
+  DEFAULT_MOVIE_TV_JSON_RULES,
   DEFAULT_XPLAYER_SUBSCRIPTION_NAME,
   DEFAULT_XPLAYER_SUBSCRIPTION_URL,
   MAX_BT_SUBSCRIPTION_BYTES,
+  MOVIE_TV_JSON_SEED_VERSION,
   XPLAYER_SUBSCRIPTION_MIRRORS,
+  buildRssSearchUrl,
   decodeBtSubscriptionState,
   dedupeBtSourceRules,
+  effectiveBtSourceCategories,
+  isBtJsonAdapterKind,
+  normalizeBtSourceCategories,
   normalizeCustomRssSiteUrl,
   parseBtSubscription,
+  ruleMatchesCategory,
   sanitizeBtTrackerUrl,
   http: { HttpDataType: { STRING: 0 } },
   fetchBtHttp: async () => { throw new Error('offline'); },
@@ -246,11 +256,12 @@ const SubscriptionService = runInNewContext(stripTypeScriptTypes(read('ets/media
 });
 const subscriptions = SubscriptionService.forCache('/cache');
 const activeRuleIds = async () => Array.from(await subscriptions.activeRssRules(), rule => rule.id);
-assert.deepEqual(await activeRuleIds(), []);
+const presetIds = DEFAULT_MOVIE_TV_JSON_RULES.filter(rule => rule.enabled).map(rule => rule.id);
+assert.deepEqual(await activeRuleIds(), presetIds);
 const savedSubscription = { id: 's1', name: 'Animeko', url: 'https://example.org/sources.json',
   updatedMs: 1, rssCount: 2, webCount: 0 };
 subscriptionText = JSON.stringify({ subscriptions: [null, savedSubscription],
-  rules: [null, { ...parsedSources[0], enabled: 'true' }, parsedSources[1], parsedSources[3]], builtInEnabled: {}, defaultSeeded: true });
+  rules: [null, { ...parsedSources[0], enabled: 'true' }, parsedSources[1], parsedSources[3]], builtInEnabled: {}, defaultSeeded: true, movieTvJsonSeeded: true, movieTvJsonSeedVersion: MOVIE_TV_JSON_SEED_VERSION });
 assert.deepEqual(await activeRuleIds(), [parsedSources[1].id]);
 assert.deepEqual(Array.from(await subscriptions.listSubscriptions(), record => record.id), ['s1']);
 const dedupedRules = dedupeBtSourceRules([

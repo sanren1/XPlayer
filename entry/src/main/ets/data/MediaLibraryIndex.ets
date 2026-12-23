@@ -60,6 +60,27 @@ export interface DescendantDirsResult {
   readonly updatedAt: number;
 }
 
+export interface IndexedPosterLayoutSummary {
+  readonly sourceKind: 'local' | 'server';
+  readonly rootId: string;
+  readonly dirPath: string;
+  readonly groupsJson: string;
+  readonly titlesJson: string;
+}
+
+export interface IndexedDirEntrySummary {
+  readonly sourceKind: 'local' | 'server';
+  readonly rootId: string;
+  readonly dirPath: string;
+  readonly videosJson: string;
+}
+
+export interface IndexedMediaServerListSummary {
+  readonly serverId: string;
+  readonly kind: string;
+  readonly itemsJson: string;
+}
+
 interface PendingDirRow {
   readonly scopeHash: string;
   readonly dirPath: string;
@@ -721,6 +742,104 @@ export class MediaLibraryIndex {
     } catch (_) {
       // best effort cleanup
     }
+  }
+
+  /** Read-only summary of all cached poster layouts for local aggregate matching. */
+  async listAllPosterLayoutSummaries(): Promise<Array<IndexedPosterLayoutSummary>> {
+    if (this.store === undefined) {
+      return [];
+    }
+    const out: Array<IndexedPosterLayoutSummary> = [];
+    let resultSet: relationalStore.ResultSet | undefined = undefined;
+    try {
+      resultSet = await this.store.querySql(
+        'SELECT source_kind, root_id, dir_path, groups_json, titles_json FROM poster_layouts',
+        []
+      );
+      while (resultSet.goToNextRow()) {
+        const rawKind: string = resultSet.getString(0);
+        if (rawKind !== 'local' && rawKind !== 'server') {
+          continue;
+        }
+        out.push({
+          sourceKind: rawKind,
+          rootId: resultSet.getString(1),
+          dirPath: resultSet.getString(2),
+          groupsJson: resultSet.getString(3),
+          titlesJson: resultSet.getString(4)
+        });
+      }
+    } catch (_) {
+      return out;
+    } finally {
+      if (resultSet !== undefined) {
+        resultSet.close();
+      }
+    }
+    return out;
+  }
+
+  /** Read-only summary of all cached directory video lists for aggregate keyword matching. */
+  async listAllDirEntrySummaries(): Promise<Array<IndexedDirEntrySummary>> {
+    if (this.store === undefined) {
+      return [];
+    }
+    const out: Array<IndexedDirEntrySummary> = [];
+    let resultSet: relationalStore.ResultSet | undefined = undefined;
+    try {
+      resultSet = await this.store.querySql(
+        'SELECT source_kind, root_id, dir_path, videos_json FROM dir_entries',
+        []
+      );
+      while (resultSet.goToNextRow()) {
+        const rawKind: string = resultSet.getString(0);
+        if (rawKind !== 'local' && rawKind !== 'server') {
+          continue;
+        }
+        out.push({
+          sourceKind: rawKind,
+          rootId: resultSet.getString(1),
+          dirPath: resultSet.getString(2),
+          videosJson: resultSet.getString(3)
+        });
+      }
+    } catch (_) {
+      return out;
+    } finally {
+      if (resultSet !== undefined) {
+        resultSet.close();
+      }
+    }
+    return out;
+  }
+
+  /** Read-only summary of cached Jellyfin/Emby item lists for zero-network badge matching. */
+  async listAllMediaServerListSummaries(): Promise<Array<IndexedMediaServerListSummary>> {
+    if (this.store === undefined) {
+      return [];
+    }
+    const out: Array<IndexedMediaServerListSummary> = [];
+    let resultSet: relationalStore.ResultSet | undefined = undefined;
+    try {
+      resultSet = await this.store.querySql(
+        "SELECT server_id, kind, items_json FROM media_server_lists WHERE kind = 'items'",
+        []
+      );
+      while (resultSet.goToNextRow()) {
+        out.push({
+          serverId: resultSet.getString(0),
+          kind: resultSet.getString(1),
+          itemsJson: resultSet.getString(2)
+        });
+      }
+    } catch (_) {
+      return out;
+    } finally {
+      if (resultSet !== undefined) {
+        resultSet.close();
+      }
+    }
+    return out;
   }
 
   // ---- Internal Helpers ----

@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "name": "XPlayer 官方订阅源",
+  "description": "XPlayer 规范化公共 RSS 与公开 JSON 订阅源清单（v1 向下兼容，含分类标签）",
+  "updatedAt": "2026-12-23T00:00:00Z",
+  "sources": [
+    {
+      "id": "dmhy",
+      "name": "动漫花园",
+      "description": "动漫花园 RSS（直连可能超时，需代理）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://share.dmhy.org/topics/rss/rss.xml?keyword={keyword}",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "acgnx-cc",
+      "name": "末日动漫资源库 1",
+      "description": "末日动漫资源库（share.acgnx.cc）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://share.acgnx.cc/rss.xml?keyword={keyword}",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "acgnx-se",
+      "name": "末日动漫资源库 2",
+      "description": "末日动漫资源库（share.acgnx.se，直连可能超时，需代理）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://share.acgnx.se/rss.xml?keyword={keyword}",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "mikan",
+      "name": "蜜柑计划",
+      "description": "直连，蜜柑计划中文站（mikanime.tv）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://mikanime.tv/RSS/Search?searchstr={keyword}",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "animegarden",
+      "name": "AnimeGarden",
+      "description": "直连，动漫花园镜像（animes.garden）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://api.animes.garden/feed.xml?include={keyword}&type=动画",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "nyaa-cn",
+      "name": "Nyaa[CN]",
+      "description": "Nyaa.si 镜像站（nyaa.land，可能触发 Cloudflare 403）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://nyaa.land/?page=rss&q={keyword}&c=1_0&f=0",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "nyaa-h",
+      "name": "Nyaa[H]",
+      "description": "NSFW，Nyaa 里站（sukebei.nyaa.si，默认关闭）",
+      "type": "rss",
+      "categories": ["anime"],
+      "searchUrl": "https://sukebei.nyaa.si/?page=rss&q={keyword}&c=1_1&f=0&p={page}",
+      "tier": 1,
+      "nsfw": true,
+      "enabledByDefault": false
+    },
+    {
+      "id": "yts-movies",
+      "name": "YTS 电影",
+      "description": "YTS 公开电影 JSON 源（yts.lt）",
+      "type": "json",
+      "adapter": "yts",
+      "categories": ["movie"],
+      "searchUrl": "https://yts.lt/api/v2/list_movies.json?query_term={keyword}&limit=30",
+      "latestUrl": "https://yts.lt/api/v2/list_movies.json?sort_by=date_added&limit=30",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "apibay-movies",
+      "name": "APIBay 电影",
+      "description": "APIBay (TPB) 公开电影 JSON 源",
+      "type": "json",
+      "adapter": "apibay",
+      "categories": ["movie"],
+      "searchUrl": "https://apibay.org/q.php?q={keyword}&cat=201",
+      "latestUrl": "https://apibay.org/precompiled/data_top100_201.json",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "apibay-tv",
+      "name": "APIBay 剧集",
+      "description": "APIBay (TPB) 公开剧集 JSON 源",
+      "type": "json",
+      "adapter": "apibay",
+      "categories": ["tv"],
+      "searchUrl": "https://apibay.org/q.php?q={keyword}&cat=205",
+      "latestUrl": "https://apibay.org/precompiled/data_top100_205.json",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "eztv-tv",
+      "name": "EZTV 剧集",
+      "description": "EZTV 公开剧集 JSON 源（eztvx.to）",
+      "type": "json",
+      "adapter": "eztv",
+      "categories": ["tv"],
+      "searchUrl": "https://eztvx.to/api/get-torrents?limit=50&page={page}",
+      "latestUrl": "https://eztvx.to/api/get-torrents?limit=50&page=1",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "apibay-other",
+      "name": "APIBay 综合",
+      "description": "APIBay (TPB) 公开综合视频 JSON 源",
+      "type": "json",
+      "adapter": "apibay",
+      "categories": ["other"],
+      "searchUrl": "https://apibay.org/q.php?q={keyword}&cat=200",
+      "latestUrl": "https://apibay.org/precompiled/data_top100_200.json",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": true
+    },
+    {
+      "id": "knaben-all",
+      "name": "Knaben 聚合",
+      "description": "Knaben 公开聚合 JSON 源（直连可能超时，需代理按需开启）",
+      "type": "json",
+      "adapter": "knaben",
+      "categories": ["movie", "tv", "anime", "other"],
+      "searchUrl": "https://api.knaben.org/v1",
+      "tier": 0,
+      "nsfw": false,
+      "enabledByDefault": false
+    }
+  ]
+}

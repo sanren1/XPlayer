@@ -273,7 +273,7 @@ export struct NarrowHome {
         TabContent() {
           if (this.tab === 'bt') { this.browseView() }
         }
-        .tabBar(this.tabStyle('资源', $r('sys.symbol.compass_circle_fill')))
+        .tabBar(this.tabStyle('聚合', $r('sys.symbol.compass_circle_fill')))
         // HomePage keeps the settings Navigation mounted across dock and tab layouts.
         TabContent() {}
         .tabBar(this.tabStyle('设置', $r('sys.symbol.gearshape_fill')))

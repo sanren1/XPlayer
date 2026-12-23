@@ -7,7 +7,7 @@ const player = read('../entry/src/main/ets/pages/PlayerPage.ets');
 const browser = read('../entry/src/main/ets/media/ServerBrowser.ets');
 const routes = JSON.parse(read('../entry/src/main/resources/base/profile/main_pages.json'));
 
-assert.deepEqual(routes.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(routes.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 assert.match(home, /new DocumentViewPickerAdapter/);
 // UI rebuild plan 1: the old shell structure (openMedia/openSettings/openNetworkForm, 本地/网络 glyph tabs,
 // session-only network form, SMB 尚未启用, 当前关联码) is gone. Its safety contracts live on:

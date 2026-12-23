@@ -12,7 +12,7 @@ const matrix = read('docs/design/ui-reference-matrix.md');
 const routes = JSON.parse(read('entry/src/main/resources/base/profile/main_pages.json'));
 
 // UI rebuild plan 3 retired legacy HomeTheme.ets (replaced by theme/Tokens.ets).
-assert.deepEqual(routes.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(routes.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 // UI rebuild plan 1 replaced the old shell (首页/设置 text tabs, 本地/网络 glyph tabs, settings/network overlays,
 // SMB 尚未启用, 当前关联码). Cleartext-HTTP confirmation now lives in ServerSheet (verify-home-ui.mjs);
 // the no-fake-media and single-route rules stay here.

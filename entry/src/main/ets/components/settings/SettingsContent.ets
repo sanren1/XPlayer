@@ -162,6 +162,7 @@ export struct SettingsContent {
   @State @Watch('emit') autoLoadSubtitles: boolean = true;
   @State @Watch('emit') subFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
   @State @Watch('emit') subBold: boolean = false;
+  @State @Watch('emit') subAssOverride: boolean = false;
   @State @Watch('emit') subColor: string = '#FFFFFF';
   @State @Watch('emit') subBorderSize: number = 2;
   @State @Watch('emit') subBorderColor: string = '#000000';
@@ -515,6 +516,7 @@ export struct SettingsContent {
     this.autoLoadSubtitles = this.settings.autoLoadSubtitles ?? true;
     this.subFontSize = this.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
     this.subBold = this.settings.subtitleBold ?? false;
+    this.subAssOverride = this.settings.subtitleAssOverride ?? false;
     this.subColor = this.settings.subtitleColor ?? '#FFFFFF';
     this.subBorderSize = this.settings.subtitleBorderSize ?? 2;
     this.subBorderColor = this.settings.subtitleBorderColor ?? '#000000';
@@ -615,6 +617,7 @@ export struct SettingsContent {
       this.autoLoadSubtitles === (this.settings.autoLoadSubtitles ?? true) &&
       this.subFontSize === (this.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT) &&
       this.subBold === (this.settings.subtitleBold ?? false) &&
+      this.subAssOverride === (this.settings.subtitleAssOverride ?? false) &&
       this.subColor === (this.settings.subtitleColor ?? '#FFFFFF') &&
       this.subBorderSize === (this.settings.subtitleBorderSize ?? 2) &&
       this.subBorderColor === (this.settings.subtitleBorderColor ?? '#000000') &&
@@ -656,6 +659,7 @@ export struct SettingsContent {
       autoLoadSubtitles: this.autoLoadSubtitles,
       subtitleFontSize: this.subFontSize,
       subtitleBold: this.subBold,
+      subtitleAssOverride: this.subAssOverride,
       subtitleColor: this.subColor,
       subtitleBorderSize: this.subBorderSize,
       subtitleBorderColor: this.subBorderColor,
@@ -722,17 +726,15 @@ export struct SettingsContent {
     }
   }
 
-  private resetSubtitleFont(): void {
-    const host: common.Context | undefined = this.getUIContext().getHostContext();
-    if (host !== undefined) {
-      clearSubtitleFonts((host as common.UIAbilityContext).filesDir);
-    }
+  private selectSubtitleFont(fileName: string, familyName: string): void {
+    const nextFile: string = fileName.length === 0 ? '' : fileName;
+    const nextName: string = fileName.length === 0 ? '' : familyName;
+    if (this.subCustomFontFile === nextFile && this.subFontName === nextName) return;
     this.syncing = true;
-    this.subCustomFontFile = '';
-    this.subFontName = '';
+    this.subCustomFontFile = nextFile;
+    this.subFontName = nextName;
     this.syncing = false;
     this.emit();
-    promptAction.showToast({ message: '已恢复默认字体' });
   }
 
   private confirmResetDefaults(): void {
@@ -862,11 +864,13 @@ export struct SettingsContent {
         autoLoadSubtitles: this.autoLoadSubtitles,
         subFontSize: this.subFontSize,
         subBold: this.subBold,
+        subAssOverride: this.subAssOverride,
         subColor: this.subColor,
         subBorderSize: this.subBorderSize,
         subBorderColor: this.subBorderColor,
         subShadowOffset: this.subShadowOffset,
         subFontName: this.subFontName,
+        subCustomFontFile: this.subCustomFontFile,
         subLang0: this.subLang0,
         subLang1: this.subLang1,
         subLang2: this.subLang2,
@@ -876,7 +880,7 @@ export struct SettingsContent {
         onChoice: this.onChoice,
         onSection: this.onSection,
         onPickFont: (): void => { void this.pickSubtitleFont(); },
-        onResetFont: (): void => { this.resetSubtitleFont(); },
+        onSelectFont: (fileName: string, familyName: string): void => { this.selectSubtitleFont(fileName, familyName); },
         confirmResetStyle: (): void => {
           this.openConfirmation('恢复默认字幕样式？', (): void => { this.resetSubtitleStyle(); }, '恢复');
         },

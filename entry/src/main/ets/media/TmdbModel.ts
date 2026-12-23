@@ -721,3 +721,148 @@ export function formatCacheSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
   return bytes < 1024 * 1024 ? '<1 MB' : `${Math.round(bytes / (1024 * 1024))} MB`;
 }
+
+export interface TmdbDiscoveryItem {
+  readonly kind: TmdbKind;
+  readonly id: number;
+  readonly title: string;
+  readonly originalTitle: string;
+  readonly year?: number;
+  readonly posterPath?: string;
+  readonly rating?: number;
+  readonly overview?: string;
+  readonly releaseDate?: string;
+}
+
+interface RawTmdbDiscoveryEntry {
+  readonly id?: number;
+  readonly title?: string;
+  readonly name?: string;
+  readonly original_title?: string;
+  readonly original_name?: string;
+  readonly poster_path?: string | null;
+  readonly release_date?: string;
+  readonly first_air_date?: string;
+  readonly vote_average?: number;
+  readonly overview?: string;
+}
+
+/** Parses TMDB discovery / search list responses (`{ results: [...] }`) into normalized items. */
+export function parseTmdbDiscoveryList(kind: TmdbKind, rawJson: string): Array<TmdbDiscoveryItem> {
+  let results: Array<Object> | undefined = undefined;
+  try {
+    const parsed: Object = JSON.parse(rawJson) as Object;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    const rawResults: Object | undefined = (parsed as Record<string, Object>)['results'];
+    if (!Array.isArray(rawResults)) return [];
+    results = rawResults as Array<Object>;
+  } catch (_) {
+    return [];
+  }
+  const out: Array<TmdbDiscoveryItem> = [];
+  const seen: Set<number> = new Set<number>();
+  for (let i: number = 0; i < results.length; i++) {
+    const row: Object = results[i];
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) continue;
+    const entry: RawTmdbDiscoveryEntry = row as RawTmdbDiscoveryEntry;
+    const id: number = typeof entry.id === 'number' && Number.isInteger(entry.id) && entry.id > 0 ? entry.id : 0;
+    if (id <= 0 || seen.has(id)) continue;
+    const primaryTitle: string | undefined = kind === 'movie' ? entry.title : entry.name;
+    const origRaw: string | undefined = kind === 'movie' ? entry.original_title : entry.original_name;
+    const titleText: string = typeof primaryTitle === 'string' && primaryTitle.trim().length > 0
+      ? primaryTitle.trim()
+      : (typeof origRaw === 'string' ? origRaw.trim() : '');
+    if (titleText.length === 0) continue;
+    const originalTitle: string = typeof origRaw === 'string' && origRaw.trim().length > 0
+      ? origRaw.trim()
+      : titleText;
+    const dateRaw: string | undefined = kind === 'movie' ? entry.release_date : entry.first_air_date;
+    const releaseDate: string | undefined = typeof dateRaw === 'string' && dateRaw.trim().length > 0
+      ? dateRaw.trim()
+      : undefined;
+    let year: number | undefined = undefined;
+    if (releaseDate !== undefined && /^\d{4}/.test(releaseDate)) {
+      const parsedYear: number = Number(releaseDate.slice(0, 4));
+      if (Number.isInteger(parsedYear) && parsedYear >= 1880 && parsedYear <= 2200) {
+        year = parsedYear;
+      }
+    }
+    const posterPath: string | undefined = typeof entry.poster_path === 'string' && POSTER_PATH.test(entry.poster_path)
+      ? entry.poster_path
+      : undefined;
+    const rawVote: number | undefined = entry.vote_average;
+    const rating: number | undefined = typeof rawVote === 'number' && Number.isFinite(rawVote) && rawVote > 0 && rawVote <= 10
+      ? Math.round(rawVote * 10) / 10
+      : undefined;
+    const overview: string | undefined = typeof entry.overview === 'string' && entry.overview.trim().length > 0
+      ? entry.overview.trim()
+      : undefined;
+    seen.add(id);
+    out.push({
+      kind,
+      id,
+      title: titleText,
+      originalTitle,
+      year,
+      posterPath,
+      rating,
+      overview,
+      releaseDate
+    });
+  }
+  return out;
+}
+
+/** Builds TMDB v3 `/3/trending/{kind}/week` URL. */
+export function discoveryTrendingUrl(kind: TmdbKind, language: string, apiKey: string | undefined, apiBase?: string): string {
+  const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  let url: string = `${base}/3/trending/${kind}/week?language=${encodeURIComponent(language)}`;
+  if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  return url;
+}
+
+/** Builds TMDB v3 `/3/tv/on_the_air` URL. */
+export function discoveryOnTheAirUrl(language: string, apiKey: string | undefined, apiBase?: string): string {
+  const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  let url: string = `${base}/3/tv/on_the_air?language=${encodeURIComponent(language)}`;
+  if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  return url;
+}
+
+/** Builds TMDB v3 `/3/movie/now_playing` URL. */
+export function discoveryNowPlayingUrl(language: string, apiKey: string | undefined, apiBase?: string): string {
+  const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  let url: string = `${base}/3/movie/now_playing?language=${encodeURIComponent(language)}`;
+  if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  return url;
+}
+
+/** Builds TMDB v3 `/3/discover/{kind}?sort_by=popularity.desc&vote_count.gte=50&page={page}` URL. */
+export function discoveryDiscoverUrl(
+  kind: TmdbKind,
+  language: string,
+  apiKey: string | undefined,
+  apiBase?: string,
+  page: number = 1
+): string {
+  const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+  let url: string = `${base}/3/discover/${kind}?sort_by=popularity.desc&vote_count.gte=50&page=${safePage}&language=${encodeURIComponent(language)}`;
+  if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  return url;
+}
+
+/** Builds TMDB v3 `/3/{kind}/top_rated?page={page}` URL. */
+export function discoveryTopRatedUrl(
+  kind: TmdbKind,
+  language: string,
+  apiKey: string | undefined,
+  apiBase?: string,
+  page: number = 1
+): string {
+  const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+  let url: string = `${base}/3/${kind}/top_rated?page=${safePage}&language=${encodeURIComponent(language)}`;
+  if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  return url;
+}

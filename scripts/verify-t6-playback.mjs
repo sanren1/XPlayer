@@ -19,7 +19,7 @@ const packageProfile = JSON.parse(read('../entry/oh-package.json5'));
 // V4 replaces the old multi-page shell with Home + Player routes.
 assert.match(ability, /loadContent\('pages\/HomePage'\)/);
 assert.doesNotMatch(ability, /loadContent\('pages\/Index'\)/);
-assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 // pages/Index.ets (P0 harness, never routed) was deleted in UI rebuild plan 1; its hash pin is retired.
 
 // Only real items reach the PlayerPage route (the rebuilt home has no preview items at all, and the

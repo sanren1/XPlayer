@@ -23,7 +23,7 @@ const p2Sources = [repository, picker, continueModel].join('\n');
 
 // pages/Index.ets (P0 harness, never routed) was deleted in UI rebuild plan 1; its hash pin is retired.
 assert.match(ability, /loadContent\('pages\/HomePage'\)/, 'T6 HomePage must be the default launch page');
-assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(manifest.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 assert.equal(manifest.src.filter((page) => page === 'pages/PlayerPage').length, 1,
   'P3 player route must remain registered');
 assert.deepEqual(moduleProfile.module.requestPermissions.map((item) => item.name),

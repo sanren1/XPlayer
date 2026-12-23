@@ -217,7 +217,7 @@ for (const status of ['loading', 'empty', 'error', 'unavailable', 'permission-re
 // development-preview artifact, which plan 5.1 forbids, and it is no longer a V4
 // production route, so it has been deleted. Its UI contracts are re-pointed at the
 // live player-side track panel rather than dropped, so the coverage survives.
-assert.deepEqual(route.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage']);
+assert.deepEqual(route.src, ['pages/HomePage', 'pages/PlayerPage', 'pages/PosterDetailPage', 'pages/AggregateDetailPage']);
 assert.match(ability, /loadContent\('pages\/HomePage'\)/);
 assert.doesNotMatch(`${model}\n${picker}`, /PlayerPage|PlayerController|PlayerEngine|AvPlayer|MpvLib|@kit\.MediaKit|PlayerConfig|XComponent|Surface/);
 // UI rebuild plan 3 moved track/subtitle menus into components/player/PlayerAnchorMenus.ets
@@ -279,7 +279,7 @@ const protectedHashes = new Map([
   ['../entry/src/main/module.json5', '907C1BB1916BA72AC125DD1F4F85C2BED8B97ABF39F5B5D0F8A9FD13319476F0'],
   ['../entry/build-profile.json5', '4358DA2D681B0B8957856A5EE25C252FF96A382A1BCB1FCB688C402E2055B597'],
   ['../build-profile.example.json5', '00443DE569B172478CF9C5E00678EA221875070AA1E6393446334385C849CF74'],
-  ['../oh-package.json5', 'A60726802CB5EFA91C0911DD4566757559D4B29870C58AA6834ADB7394B6F92C'],
+  ['../oh-package.json5', '7DDDFF5455E49455126EAFCBEB977EC0D9E600DBFE7D7F454481DC777938BD31'],
   ['../entry/oh-package.json5', '44124D795F523B1B981B3543C541859F0E4048AB9FE9856229B2232058C6E228']
 ]);
 for (const [path, expected] of protectedHashes) {

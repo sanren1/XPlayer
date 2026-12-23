@@ -11,8 +11,9 @@ import {
 } from './TmdbDetailModel';
 import {
   AsyncLimiter, DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, ParsedTitle, PosterMatch,
-  PickContext, SearchStep, TmdbAuth, TmdbErrorCategory, TmdbImageSize, TmdbKind, TmdbResult, TmdbTestResult,
-  authOf, classifyTmdbFailure, externalPosterFileName, findByImdbUrl, matchSource, rankCandidates, TmdbCandidate,
+  PickContext, SearchStep, TmdbAuth, TmdbDiscoveryItem, TmdbErrorCategory, TmdbImageSize, TmdbKind, TmdbResult, TmdbTestResult,
+  authOf, classifyTmdbFailure, discoveryDiscoverUrl, discoveryNowPlayingUrl, discoveryOnTheAirUrl, discoveryTopRatedUrl, discoveryTrendingUrl,
+  externalPosterFileName, findByImdbUrl, matchSource, parseTmdbDiscoveryList, rankCandidates, TmdbCandidate,
   configurationUrl, imageUrl, normalizeHttpsBase, pickResult, posterFileName, requiresExactPosterTitle,
   sanitizeExternalPosterUrl, searchSequence, searchUrl, withTitle, withYear
 } from './TmdbModel';
@@ -27,6 +28,13 @@ const MAX_CONCURRENT: number = 2;
 const MAX_IMAGE_CONCURRENT: number = 2;
 const TIMEOUT_MS: number = 10000;
 const FALLBACK_LANGUAGE: string = 'en-US'; // detail, season, and Latin-query search fallback
+const DISCOVERY_CACHE_TTL_MS: number = 6 * 60 * 60 * 1000;
+
+interface CachedDiscoveryEnvelope {
+  readonly savedAtMs: number;
+  readonly language: string;
+  readonly raw: string;
+}
 
 export interface TmdbEndpoints {
   readonly apiBase: string;
@@ -240,6 +248,148 @@ export class TmdbClient {
       this.inFlightSeasons.set(key, pending);
     }
     return pending;
+  }
+
+  /** Fetches TMDB weekly trending list (`/3/trending/{kind}/week`) with a 6-hour disk cache. */
+  async trending(kind: TmdbKind, cacheDir: string): Promise<Array<TmdbDiscoveryItem>> {
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return [];
+    const url: string = discoveryTrendingUrl(kind, this.language, auth.apiKey, this.apiBase);
+    return this.fetchDiscoveryList(kind, url, cacheDir, `aggregate-tmdb-trending-${kind}.json`);
+  }
+
+  /** Fetches TMDB TV shows currently on the air (`/3/tv/on_the_air`) with a 6-hour disk cache. */
+  async onTheAir(cacheDir: string): Promise<Array<TmdbDiscoveryItem>> {
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return [];
+    const url: string = discoveryOnTheAirUrl(this.language, auth.apiKey, this.apiBase);
+    return this.fetchDiscoveryList('tv', url, cacheDir, 'aggregate-tmdb-on-the-air.json');
+  }
+
+  /** Fetches TMDB movies currently playing in theaters (`/3/movie/now_playing`) with a 6-hour disk cache. */
+  async nowPlaying(cacheDir: string): Promise<Array<TmdbDiscoveryItem>> {
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return [];
+    const url: string = discoveryNowPlayingUrl(this.language, auth.apiKey, this.apiBase);
+    return this.fetchDiscoveryList('movie', url, cacheDir, 'aggregate-tmdb-now-playing.json');
+  }
+
+  /** Fetches TMDB popular discovery list (`/3/discover/{kind}`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
+  async discoverPopular(kind: TmdbKind, cacheDir: string, page: number = 1): Promise<Array<TmdbDiscoveryItem>> {
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return [];
+    const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+    const url: string = discoveryDiscoverUrl(kind, this.language, auth.apiKey, this.apiBase, safePage);
+    if (safePage === 1) {
+      return this.fetchDiscoveryList(kind, url, cacheDir, `aggregate-tmdb-discover-${kind}.json`);
+    }
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    return parseTmdbDiscoveryList(kind, reply.body);
+  }
+
+  /** Fetches TMDB top-rated list (`/3/{kind}/top_rated`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
+  async topRated(kind: TmdbKind, cacheDir: string, page: number = 1): Promise<Array<TmdbDiscoveryItem>> {
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return [];
+    const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+    const url: string = discoveryTopRatedUrl(kind, this.language, auth.apiKey, this.apiBase, safePage);
+    if (safePage === 1) {
+      return this.fetchDiscoveryList(kind, url, cacheDir, `aggregate-tmdb-top-rated-${kind}.json`);
+    }
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    return parseTmdbDiscoveryList(kind, reply.body);
+  }
+
+  /** Searches TMDB TV shows or movies (`/3/search/{kind}`) for the aggregate discovery page. */
+  async searchMedia(kind: TmdbKind, query: string): Promise<Array<TmdbDiscoveryItem>> {
+    const auth: TmdbAuth | undefined = this.auth;
+    const cleaned: string = query.trim();
+    if (auth === undefined || cleaned.length === 0) return [];
+    const url: string = searchUrl(kind, cleaned, undefined, this.language, auth.apiKey, this.apiBase);
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    return parseTmdbDiscoveryList(kind, reply.body);
+  }
+
+  private async fetchDiscoveryList(
+    kind: TmdbKind,
+    url: string,
+    cacheDir: string,
+    fileName: string
+  ): Promise<Array<TmdbDiscoveryItem>> {
+    const cached: Array<TmdbDiscoveryItem> | undefined = await this.readDiscoveryCache(cacheDir, fileName, kind);
+    if (cached !== undefined) return cached;
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return [];
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    const items: Array<TmdbDiscoveryItem> = parseTmdbDiscoveryList(kind, reply.body);
+    if (items.length > 0 && cacheDir.length > 0) {
+      await this.writeDiscoveryCache(cacheDir, fileName, reply.body);
+    }
+    return items;
+  }
+
+  private async readDiscoveryCache(
+    cacheDir: string,
+    fileName: string,
+    kind: TmdbKind
+  ): Promise<Array<TmdbDiscoveryItem> | undefined> {
+    if (cacheDir.length === 0) return undefined;
+    const target: string = `${cacheDir}/${fileName}`;
+    try {
+      if (!(await fs.access(target))) return undefined;
+      const text: string = await fs.readText(target);
+      const parsed: Object = JSON.parse(text) as Object;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      const env: Record<string, Object> = parsed as Record<string, Object>;
+      const savedAtMs: Object | undefined = env['savedAtMs'];
+      const language: Object | undefined = env['language'];
+      const raw: Object | undefined = env['raw'];
+      if (typeof savedAtMs !== 'number' || language !== this.language || typeof raw !== 'string') return undefined;
+      const age: number = Date.now() - savedAtMs;
+      if (!Number.isFinite(age) || age < 0 || age >= DISCOVERY_CACHE_TTL_MS) return undefined;
+      const items: Array<TmdbDiscoveryItem> = parseTmdbDiscoveryList(kind, raw);
+      return items.length > 0 ? items : undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private async writeDiscoveryCache(cacheDir: string, fileName: string, raw: string): Promise<void> {
+    const target: string = `${cacheDir}/${fileName}`;
+    const part: string = `${target}.part`;
+    const envelope: CachedDiscoveryEnvelope = {
+      savedAtMs: Date.now(),
+      language: this.language,
+      raw
+    };
+    try {
+      try {
+        await fs.mkdir(cacheDir);
+      } catch (_) {
+        // already exists
+      }
+      const file: fs.File = await fs.open(part, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        await fs.write(file.fd, JSON.stringify(envelope));
+      } finally {
+        await fs.close(file);
+      }
+      await fs.rename(part, target);
+    } catch (_) {
+      try {
+        await fs.unlink(part);
+      } catch (_) {
+        // best-effort cleanup
+      }
+    }
   }
 
   private async requestDetail(

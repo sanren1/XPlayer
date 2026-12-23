@@ -7,6 +7,7 @@ import { BtProgressStore } from '../data/BtProgressStore';
 import type { AppPreferences, PreferencesPatch } from '../data/PreferencesModel';
 import { BtDownloadManager, cleanBtDownloadCache } from './BtDownloadManager';
 import { TrackerListService } from './TrackerListService';
+import { FALLBACK_TRACKERS } from './TrackerListModel';
 import { LoopbackBtRangeProxy } from './LoopbackBtRangeProxy';
 import {
   BT_STREAM_CACHE_LIMIT_BYTES, BtCacheDirectory, findMatchingSubtitleFiles, planBtCacheEviction, sanitizeTorrentFileName
@@ -14,6 +15,37 @@ import {
 
 const MIB: number = 1024 * 1024;
 const BUFFER_TIMEOUT_MS: number = 60_000;
+const TRACKER_FETCH_TIMEOUT_MS: number = 3_500;
+const TAIL_TIMEOUT_MS: number = 12_000;
+const SUBTITLE_TIMEOUT_MS: number = 8_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: () => T): Promise<T> {
+  return new Promise<T>((resolve: (value: T) => void): void => {
+    let settled: boolean = false;
+    const timer: number = setTimeout((): void => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback());
+      }
+    }, timeoutMs);
+    promise.then(
+      (value: T): void => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      (): void => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback());
+        }
+      }
+    );
+  });
+}
 export { formatBtErrorMessage } from './BtStreamModel';
 const activeStreams: Map<string, BtStreamSession> = new Map();
 let cacheMaintenance: Promise<void> = Promise.resolve();
@@ -136,7 +168,11 @@ export class BtStreamSession {
 
   async prepare(source: BtSourceInput, trackerUrl: string): Promise<TorrentMetadata> {
     try {
-      const trackers: Array<string> = await TrackerListService.forCache(this.context.cacheDir).getTrackers(trackerUrl);
+      const trackers: Array<string> = await withTimeout<Array<string>>(
+        TrackerListService.forCache(this.context.cacheDir).getTrackers(trackerUrl),
+        TRACKER_FETCH_TIMEOUT_MS,
+        (): Array<string> => Array.from(FALLBACK_TRACKERS)
+      );
       if (this.downloadPickerRoot.length > 0) await cleanBtDownloadCache(this.context.cacheDir);
       else await cacheMaintenance;
       this.checkOpen();
@@ -170,24 +206,26 @@ export class BtStreamSession {
       const headBytes: number = Math.min(file.size, prebufferMb * MIB);
       const tailBytes: number = Math.min(file.size - headBytes, 512 * 1024);
       torrentNapi.prioritizeRange(this.taskId, fileIndex, 0, headBytes);
-      const start: Array<Promise<ArrayBuffer>> = [
-        torrentNapi.readFileRange(this.taskId, fileIndex, 0, headBytes, BUFFER_TIMEOUT_MS)
-      ];
-      if (tailBytes > 0) {
+      const headPromise: Promise<ArrayBuffer> =
+        torrentNapi.readFileRange(this.taskId, fileIndex, 0, headBytes, BUFFER_TIMEOUT_MS);
+      const tailPromise: Promise<void> = tailBytes > 0 ? ((): Promise<void> => {
         torrentNapi.prioritizeRange(this.taskId, fileIndex, file.size - tailBytes, tailBytes);
-        start.push(torrentNapi.readFileRange(this.taskId, fileIndex, file.size - tailBytes, tailBytes, BUFFER_TIMEOUT_MS));
-      }
-      await Promise.all(start);
+        return torrentNapi.readFileRange(this.taskId, fileIndex, file.size - tailBytes, tailBytes, TAIL_TIMEOUT_MS)
+          .then((): void => {}, (): void => {});
+      })() : Promise.resolve();
+      const subtitlePromise: Promise<Array<string>> = subtitles.length > 0
+        ? Promise.all(subtitles.map((subtitle: TorrentFileInfo): Promise<string> =>
+          torrentNapi.readFileRange(this.taskId, subtitle.index, 0, subtitle.size, SUBTITLE_TIMEOUT_MS)
+            .then(
+              (): string => this.context.cacheDir + '/bt-stream/' + this.taskId + '/' + subtitle.path,
+              (): string => ''
+            )
+        )).then((paths: Array<string>): Array<string> => paths.filter((p: string): boolean => p.length > 0))
+        : Promise.resolve([]);
+      await Promise.all([headPromise, tailPromise]);
       this.checkOpen();
-      const subtitleFiles: Array<string> = [];
-      for (const subtitle of subtitles) {
-        try {
-          await torrentNapi.readFileRange(this.taskId, subtitle.index, 0, subtitle.size, BUFFER_TIMEOUT_MS);
-          subtitleFiles.push(this.context.cacheDir + '/bt-stream/' + this.taskId + '/' + subtitle.path);
-        } catch (_) {
-          this.checkOpen();
-        }
-      }
+      const subtitleFiles: Array<string> = await subtitlePromise;
+      this.checkOpen();
       const resumePositionMs: number = remember ? await this.progressStore.read(metadata.infoHash, fileIndex).catch((): number => 0) : 0;
       this.checkOpen();
       const streamUrl: string = await this.proxy.start(this.taskId, fileIndex, file.size);
