@@ -1,3 +1,4 @@
+import { UIUtils } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
 import torrentNapi from 'libxplayer_torrent.so';
@@ -355,6 +356,12 @@ struct EpisodeSourcesSheet {
   @State private stremioLoading: boolean = false;
   @State private stremioFailures: Array<string> = [];
   private alive: boolean = false;
+  private cachedFilteredRef: Array<BtMergedResourceItem> | undefined = undefined;
+  private cachedFilteredKey: string = '';
+  private cachedFilteredList: Array<BtMergedResourceItem> = [];
+  private cachedTagCountRef: Array<BtMergedResourceItem> | undefined = undefined;
+  private cachedTagCountSeeded: boolean = false;
+  private cachedTagCounts: Map<string, number> = new Map<string, number>();
 
   aboutToAppear(): void {
     this.alive = true;
@@ -408,12 +415,42 @@ struct EpisodeSourcesSheet {
   }
 
   private filteredSortedItems(): Array<BtMergedResourceItem> {
-    const filtered: Array<BtMergedResourceItem> = this.displayBtItems.filter(
+    const rawItems: Array<BtMergedResourceItem> = UIUtils.getTarget(this.displayBtItems);
+    const key: string = `${this.tagFilter}|${this.onlySeeded ? '1' : '0'}|${this.sortMode}`;
+    if (this.cachedFilteredRef === rawItems && this.cachedFilteredKey === key) {
+      return this.cachedFilteredList;
+    }
+    const filtered: Array<BtMergedResourceItem> = rawItems.filter(
       (item: BtMergedResourceItem): boolean =>
         matchesBtTagFilter(item, this.tagFilter) &&
         (!this.onlySeeded || (item.seeders !== undefined && item.seeders > 0))
     );
-    return sortBtMergedItems(filtered, this.sortMode);
+    const sorted: Array<BtMergedResourceItem> = sortBtMergedItems(filtered, this.sortMode);
+    this.cachedFilteredRef = rawItems;
+    this.cachedFilteredKey = key;
+    this.cachedFilteredList = sorted;
+    return sorted;
+  }
+
+  private tagCount(key: string): number {
+    if (key === 'all') return 0;
+    const rawItems: Array<BtMergedResourceItem> = UIUtils.getTarget(this.displayBtItems);
+    if (this.cachedTagCountRef !== rawItems || this.cachedTagCountSeeded !== this.onlySeeded) {
+      this.cachedTagCountRef = rawItems;
+      this.cachedTagCountSeeded = this.onlySeeded;
+      this.cachedTagCounts = new Map<string, number>();
+    }
+    const hit: number | undefined = this.cachedTagCounts.get(key);
+    if (hit !== undefined) return hit;
+    const count: number = countMatchingTagItems(rawItems, key, this.onlySeeded);
+    this.cachedTagCounts.set(key, count);
+    return count;
+  }
+
+  private tagChipLabel(opt: BtOptionItem): string {
+    if (opt.key === 'all') return opt.label;
+    const count: number = this.tagCount(opt.key);
+    return count > 0 ? `${opt.label} ${count}` : opt.label;
   }
 
   private hasActiveFilter(): boolean {
@@ -446,7 +483,7 @@ struct EpisodeSourcesSheet {
     Scroll() {
       Row({ space: Tokens.space1 }) {
         ForEach(BT_TAG_FILTER_OPTIONS, (opt: BtOptionItem) => {
-          Button(formatTagChipLabel(opt, this.displayBtItems, this.onlySeeded), { type: ButtonType.Capsule, stateEffect: false })
+          Button(this.tagChipLabel(opt), { type: ButtonType.Capsule, stateEffect: false })
             .height(28)
             .padding({ left: 10, right: 10 })
             .fontSize(Tokens.fontCaption)
@@ -454,7 +491,7 @@ struct EpisodeSourcesSheet {
             .fontColor(this.tagFilter === opt.key ? Color.White : Tokens.textSecondary)
             .backgroundColor(this.tagFilter === opt.key ? Tokens.accentFill : Tokens.card)
             .onClick((): void => { this.tagFilter = parseTagFilter(opt.key); })
-        }, (opt: BtOptionItem): string => `ef:${opt.key}:${this.tagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${countMatchingTagItems(this.displayBtItems, opt.key, this.onlySeeded)}`)
+        }, (opt: BtOptionItem): string => `ef:${opt.key}:${this.tagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${this.tagCount(opt.key)}`)
         if (hasSeededAndDeadMix(this.displayBtItems)) {
           Button('仅看有种', { type: ButtonType.Capsule, stateEffect: false })
             .height(28)
@@ -870,6 +907,16 @@ struct AggregateDetailPage {
   private filesDialog: CustomDialogController | undefined = undefined;
   private bufferDialog: CustomDialogController | undefined = undefined;
   private targetDialog: CustomDialogController | undefined = undefined;
+  private initSessionTimer: number = -1;
+  private batchFlushTimer: number = -1;
+  private pendingBatchResult: BtSearchResult | undefined = undefined;
+  private pendingBatchDone: boolean = false;
+  private cachedMovieRef: Array<BtMergedResourceItem> | undefined = undefined;
+  private cachedMovieKey: string = '';
+  private cachedMovieList: Array<BtMergedResourceItem> = [];
+  private cachedTagCountRef: Array<BtMergedResourceItem> | undefined = undefined;
+  private cachedTagCountSeeded: boolean = false;
+  private cachedTagCounts: Map<string, number> = new Map<string, number>();
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
 
   aboutToAppear(): void {
@@ -892,7 +939,11 @@ struct AggregateDetailPage {
     this.hasPayload = true;
 
     const cacheDir: string = this.context().cacheDir;
-    try { torrentNapi.initSession(cacheDir); } catch (_) {}
+    this.initSessionTimer = setTimeout((): void => {
+      this.initSessionTimer = -1;
+      if (!this.alive) return;
+      try { torrentNapi.initSession(cacheDir); } catch (_) {}
+    }, 150);
 
     const builtKeywords: Array<string> = buildBtSearchKeywords(loaded.work);
     this.keywords = builtKeywords;
@@ -906,6 +957,11 @@ struct AggregateDetailPage {
 
   aboutToDisappear(): void {
     this.alive = false;
+    if (this.initSessionTimer >= 0) {
+      clearTimeout(this.initSessionTimer);
+      this.initSessionTimer = -1;
+    }
+    this.clearPendingBatch();
     this.queryId += 1;
     this.metaQueryId += 1;
     this.episodeSheetDialog?.close();
@@ -1272,8 +1328,18 @@ struct AggregateDetailPage {
     );
   }
 
+  private clearPendingBatch(): void {
+    if (this.batchFlushTimer >= 0) {
+      clearTimeout(this.batchFlushTimer);
+      this.batchFlushTimer = -1;
+    }
+    this.pendingBatchResult = undefined;
+    this.pendingBatchDone = false;
+  }
+
   private async queryBt(): Promise<void> {
     const id: number = ++this.queryId;
+    this.clearPendingBatch();
     this.btLoading = true;
     this.items = [];
     this.mergedBtItems = [];
@@ -1300,14 +1366,14 @@ struct AggregateDetailPage {
         this.context().cacheDir,
         (batch: BtSearchResult, completed: number, total: number): boolean => {
           if (!this.alive || this.queryId !== id) return false;
-          this.showBatch(batch);
+          this.showBatch(batch, false);
           this.btProgress = `已查询 ${completed} / ${total} 个数据源`;
           return true;
         },
         searchContext
       );
       if (!this.alive || this.queryId !== id) return;
-      this.showBatch(result);
+      this.showBatch(result, true);
     } catch (_) {
       if (this.alive && this.queryId === id) this.failures = ['数据源'];
     } finally {
@@ -1315,13 +1381,32 @@ struct AggregateDetailPage {
     }
   }
 
-  private showBatch(result: BtSearchResult): void {
+  private applyBatch(result: BtSearchResult): void {
     this.items = result.items;
     this.sources = result.sources;
     this.mergedBtItems = mergeCrossSiteItems(result.items);
     this.failures = result.failedSites.map((site: string): string =>
       result.sources.find((rule: BtSourceRule): boolean => rule.id === site)?.name ?? '数据源');
     this.rebuildEpisodeCards();
+  }
+
+  private showBatch(result: BtSearchResult, done: boolean = true): void {
+    if (done) {
+      this.clearPendingBatch();
+      this.applyBatch(result);
+      return;
+    }
+    this.pendingBatchResult = result;
+    this.pendingBatchDone = false;
+    if (this.batchFlushTimer >= 0) return;
+    this.batchFlushTimer = setTimeout((): void => {
+      this.batchFlushTimer = -1;
+      const pending: BtSearchResult | undefined = this.pendingBatchResult;
+      this.pendingBatchResult = undefined;
+      this.pendingBatchDone = false;
+      if (!this.alive || pending === undefined) return;
+      this.applyBatch(pending);
+    }, 150);
   }
 
   private selectKeyword(word: string): void {
@@ -1680,12 +1765,42 @@ struct AggregateDetailPage {
   }
 
   private movieFilteredSortedItems(): Array<BtMergedResourceItem> {
-    const filtered: Array<BtMergedResourceItem> = this.mergedBtItems.filter(
+    const rawItems: Array<BtMergedResourceItem> = UIUtils.getTarget(this.mergedBtItems);
+    const key: string = `${this.btTagFilter}|${this.onlySeeded ? '1' : '0'}|${this.btSortMode}`;
+    if (this.cachedMovieRef === rawItems && this.cachedMovieKey === key) {
+      return this.cachedMovieList;
+    }
+    const filtered: Array<BtMergedResourceItem> = rawItems.filter(
       (item: BtMergedResourceItem): boolean =>
         matchesBtTagFilter(item, this.btTagFilter) &&
         (!this.onlySeeded || (item.seeders !== undefined && item.seeders > 0))
     );
-    return sortBtMergedItems(filtered, this.btSortMode);
+    const sorted: Array<BtMergedResourceItem> = sortBtMergedItems(filtered, this.btSortMode);
+    this.cachedMovieRef = rawItems;
+    this.cachedMovieKey = key;
+    this.cachedMovieList = sorted;
+    return sorted;
+  }
+
+  private movieTagCount(key: string): number {
+    if (key === 'all') return 0;
+    const rawItems: Array<BtMergedResourceItem> = UIUtils.getTarget(this.mergedBtItems);
+    if (this.cachedTagCountRef !== rawItems || this.cachedTagCountSeeded !== this.onlySeeded) {
+      this.cachedTagCountRef = rawItems;
+      this.cachedTagCountSeeded = this.onlySeeded;
+      this.cachedTagCounts = new Map<string, number>();
+    }
+    const hit: number | undefined = this.cachedTagCounts.get(key);
+    if (hit !== undefined) return hit;
+    const count: number = countMatchingTagItems(rawItems, key, this.onlySeeded);
+    this.cachedTagCounts.set(key, count);
+    return count;
+  }
+
+  private movieTagChipLabel(opt: BtOptionItem): string {
+    if (opt.key === 'all') return opt.label;
+    const count: number = this.movieTagCount(opt.key);
+    return count > 0 ? `${opt.label} ${count}` : opt.label;
   }
 
   private hasMovieActiveFilter(): boolean {
@@ -2252,7 +2367,7 @@ struct AggregateDetailPage {
       Scroll() {
         Row({ space: Tokens.space1 }) {
           ForEach(BT_TAG_FILTER_OPTIONS, (opt: BtOptionItem) => {
-            Button(formatTagChipLabel(opt, this.mergedBtItems, this.onlySeeded), { type: ButtonType.Capsule, stateEffect: false })
+            Button(this.movieTagChipLabel(opt), { type: ButtonType.Capsule, stateEffect: false })
               .height(30)
               .padding({ left: 11, right: 11 })
               .fontSize(Tokens.fontCaption)
@@ -2260,7 +2375,7 @@ struct AggregateDetailPage {
               .fontColor(this.btTagFilter === opt.key ? Color.White : HERO_TEXT_SECONDARY)
               .backgroundColor(this.btTagFilter === opt.key ? Tokens.accentFill : DETAIL_CARD_BG)
               .onClick((): void => { this.btTagFilter = parseTagFilter(opt.key); })
-          }, (opt: BtOptionItem): string => `mf:${opt.key}:${this.btTagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${countMatchingTagItems(this.mergedBtItems, opt.key, this.onlySeeded)}`)
+          }, (opt: BtOptionItem): string => `mf:${opt.key}:${this.btTagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${this.movieTagCount(opt.key)}`)
           if (hasSeededAndDeadMix(this.mergedBtItems)) {
             Button('仅看有种', { type: ButtonType.Capsule, stateEffect: false })
               .height(30)

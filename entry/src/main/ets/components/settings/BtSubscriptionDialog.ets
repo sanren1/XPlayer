@@ -94,9 +94,20 @@ export struct BtSubscriptionDialog {
         .alignItems(HorizontalAlign.Start)
       }
       if (this.saving || this.message.length > 0) {
-        Text(this.saving ? (this.editing !== undefined ? '正在刷新订阅…' : '正在读取订阅…') : this.message)
-          .width('100%').padding(Tokens.space2)
-          .fontSize(Tokens.fontCaption).fontColor(this.saving ? Tokens.textSecondary : Tokens.danger)
+        Row({ space: Tokens.space2 }) {
+          if (this.saving) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color(Tokens.accent)
+          }
+          Text(this.saving ? (this.editing !== undefined ? '正在刷新订阅…' : '正在读取订阅…') : this.message)
+            .fontSize(Tokens.fontCaption).fontColor(this.saving ? Tokens.textSecondary : Tokens.danger)
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding(Tokens.space2)
+        .alignItems(VerticalAlign.Center)
       }
       if (this.editing !== undefined) {
         Button('删除订阅源', { type: ButtonType.Capsule, stateEffect: false })

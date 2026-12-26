@@ -231,8 +231,8 @@ console.log('verify-player-ui components ok');
 {
   const ov = rd('components/player/PlayerOverlay.ets');
   assert.match(ov, /else if \(\(showsLoading\(this\.phase\) \|\| this\.openingBoot\) && !this\.prioritizeHudActions\(\)\) \{\s*Stack\(\{ alignContent: Alignment\.Center \}\) \{\s*PlayerLoadingRing\(\)/, 'loading ring normally centered by layout');
-  assert.match(ov, /struct PlayerLoadingRing[\s\S]*?animateTo\(\{[^}]*iterations: -1[^}]*\}[\s\S]*?Circle\([\s\S]*?\.strokeWidth\(3\)[\s\S]*?\.strokeLineCap\(LineCapStyle\.Round\)[\s\S]*?\.strokeDashArray\([\s\S]*?\.rotate\(\{ angle: this\.angle \}\)/, 'drawn arc rotated by a render-service animateTo');
-  assert.ok(!ov.slice(ov.indexOf('struct PlayerLoadingRing'), ov.indexOf('export struct PlayerOverlay')).includes('LoadingProgress'), 'no LoadingProgress in the ring');
+  assert.match(ov, /struct PlayerLoadingRing[\s\S]*?LoadingProgress\(\)[\s\S]*?\.enableLoading\(true\)/, 'PlayerLoadingRing uses native LoadingProgress');
+  assert.ok(pageSrc.includes('seekLoading') && pageSrc.includes('beginSeekLoading'), 'PlayerPage tracks seekLoading via beginSeekLoading');
   assert.ok(!ov.includes('createAnimator') && !/onFrame\s*\(/.test(ov), 'no per-frame animator');
   assert.match(ov, /this\.playbackTapFeedback !== ''[\s\S]*?TransitionEffect\.OPACITY[\s\S]*?TransitionEffect\.scale[\s\S]*?HitTestMode\.None/);
   assert.match(ov, /new ReplaceSymbolEffect\(EffectScope\.WHOLE\), this\.trigger/, 'tap feedback uses the replace effect');
@@ -361,9 +361,10 @@ console.log('verify-player-ui components ok');
 
 {
   const mpvEngine = rd('player/MpvPlayerEngine.ets');
-  for (const token of ['readActiveMpvBufferedMs', 'demuxer-cache-time', 'applyLoopbackBuffer']) {
+  for (const token of ['readActiveMpvBufferedMs', 'readActiveMpvCacheSpeed', 'cache-speed', 'seekInProgress', 'demuxer-cache-time', 'applyLoopbackBuffer']) {
     assert.ok(mpvEngine.includes(token), `MpvPlayerEngine must contain ${token}`);
   }
+  assert.ok(avPage.includes('readActiveMpvCacheSpeed'), 'PlayerPage must import/use readActiveMpvCacheSpeed');
   const avEngine = rd('player/AvPlayerEngine.ets');
   for (const token of ['readActiveAvBufferedMs', 'BufferingInfoType.CACHED_DURATION']) {
     assert.ok(avEngine.includes(token), `AvPlayerEngine must contain ${token}`);

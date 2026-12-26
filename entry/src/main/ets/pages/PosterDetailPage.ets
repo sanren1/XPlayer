@@ -1830,9 +1830,16 @@ struct PosterDetailPage {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.space2), cross: LengthMetrics.vp(Tokens.space2) } }) {
             Button() {
               Row({ space: Tokens.space2 }) {
-                SymbolGlyph($r('sys.symbol.play_fill'))
-                  .fontSize(16)
-                  .fontColor([Color.White])
+                if (this.msItem.type === 'Series' && this.msEpisodesLoading && this.msEpisodes.length === 0) {
+                  LoadingProgress()
+                    .width(16)
+                    .height(16)
+                    .color(Color.White)
+                } else {
+                  SymbolGlyph($r('sys.symbol.play_fill'))
+                    .fontSize(16)
+                    .fontColor([Color.White])
+                }
                 Text(this.msPrimaryButtonLabel())
                   .fontSize(Tokens.fontTitle)
                   .fontWeight(FontWeight.Medium)
@@ -1852,11 +1859,18 @@ struct PosterDetailPage {
 
             Button() {
               Row({ space: Tokens.space1 }) {
-                SymbolGlyph(this.msItem.userData.played
-                  ? $r('sys.symbol.checkmark_circle_fill')
-                  : $r('sys.symbol.circle'))
-                  .fontSize(16)
-                  .fontColor([DETAIL_TEXT])
+                if (this.msActionBusy) {
+                  LoadingProgress()
+                    .width(16)
+                    .height(16)
+                    .color(DETAIL_TEXT)
+                } else {
+                  SymbolGlyph(this.msItem.userData.played
+                    ? $r('sys.symbol.checkmark_circle_fill')
+                    : $r('sys.symbol.circle'))
+                    .fontSize(16)
+                    .fontColor([DETAIL_TEXT])
+                }
                 Text(this.msItem.userData.played ? '标记未看' : '标记已看')
                   .fontSize(Tokens.fontBody)
                   .fontWeight(FontWeight.Medium)
@@ -2188,9 +2202,16 @@ struct PosterDetailPage {
               if (this.canCopyToLocal()) {
                 Button() {
                   Row({ space: Tokens.space1 }) {
-                    SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
-                      .fontSize(16)
-                      .fontColor([DETAIL_TEXT])
+                    if (this.copyBusy) {
+                      LoadingProgress()
+                        .width(16)
+                        .height(16)
+                        .color(DETAIL_TEXT)
+                    } else {
+                      SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
+                        .fontSize(16)
+                        .fontColor([DETAIL_TEXT])
+                    }
                     Text('选择复制')
                       .fontSize(Tokens.fontCaption)
                       .fontWeight(FontWeight.Medium)
@@ -2217,12 +2238,22 @@ struct PosterDetailPage {
                 .borderRadius(Tokens.radiusM)
                 .padding({ left: Tokens.space3, right: Tokens.space3 })
                 .onClick((): void => { this.toggleSelectAllCurrentTab(group); })
-              Button(this.selectedCount > 0 ? `复制到本地 (${this.selectedCount})` : '复制到本地')
+              Button() {
+                Row({ space: Tokens.space1 }) {
+                  if (this.copyBusy) {
+                    LoadingProgress()
+                      .width(16)
+                      .height(16)
+                      .color(Color.White)
+                  }
+                  Text(this.selectedCount > 0 ? `复制到本地 (${this.selectedCount})` : '复制到本地')
+                    .fontSize(Tokens.fontCaption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Color.White)
+                }
+              }
                 .attributeModifier(new TouchFeedback(this.getUIContext()))
                 .height(Tokens.touchMin)
-                .fontSize(Tokens.fontCaption)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Color.White)
                 .backgroundColor(this.selectedCount > 0 ? Tokens.accentFill : DETAIL_SURFACE)
                 .borderRadius(Tokens.radiusM)
                 .padding({ left: Tokens.space3, right: Tokens.space3 })
@@ -2505,9 +2536,16 @@ struct PosterDetailPage {
             if (!this.selectMode && this.canCopyToLocal() && this.msEpisodes.length > 0) {
               Button() {
                 Row({ space: Tokens.space1 }) {
-                  SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
-                    .fontSize(16)
-                    .fontColor([DETAIL_TEXT])
+                  if (this.copyBusy) {
+                    LoadingProgress()
+                      .width(16)
+                      .height(16)
+                      .color(DETAIL_TEXT)
+                  } else {
+                    SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
+                      .fontSize(16)
+                      .fontColor([DETAIL_TEXT])
+                  }
                   Text('选择复制')
                     .fontSize(Tokens.fontCaption)
                     .fontWeight(FontWeight.Medium)
@@ -2532,12 +2570,22 @@ struct PosterDetailPage {
                   .borderRadius(Tokens.radiusM)
                   .padding({ left: Tokens.space3, right: Tokens.space3 })
                   .onClick((): void => { this.toggleSelectAllMsEpisodes(); })
-                Button(this.selectedCount > 0 ? `复制到本地 (${this.selectedCount})` : '复制到本地')
+                Button() {
+                  Row({ space: Tokens.space1 }) {
+                    if (this.copyBusy) {
+                      LoadingProgress()
+                        .width(16)
+                        .height(16)
+                        .color(Color.White)
+                    }
+                    Text(this.selectedCount > 0 ? `复制到本地 (${this.selectedCount})` : '复制到本地')
+                      .fontSize(Tokens.fontCaption)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Color.White)
+                  }
+                }
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .height(Tokens.touchMin)
-                  .fontSize(Tokens.fontCaption)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Color.White)
                   .backgroundColor(this.selectedCount > 0 ? Tokens.accentFill : DETAIL_SURFACE)
                   .borderRadius(Tokens.radiusM)
                   .padding({ left: Tokens.space3, right: Tokens.space3 })
@@ -2603,9 +2651,16 @@ struct PosterDetailPage {
         if (this.canCopyToLocal()) {
           Button() {
             Row({ space: Tokens.space1 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
-                .fontSize(16)
-                .fontColor([DETAIL_TEXT])
+              if (this.copyBusy) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color(DETAIL_TEXT)
+              } else {
+                SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
+                  .fontSize(16)
+                  .fontColor([DETAIL_TEXT])
+              }
               Text('复制到本地')
                 .fontSize(Tokens.fontCaption)
                 .fontWeight(FontWeight.Medium)
@@ -2735,9 +2790,16 @@ struct PosterDetailPage {
         if (this.canCopyToLocal()) {
           Button() {
             Row({ space: Tokens.space1 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
-                .fontSize(16)
-                .fontColor([DETAIL_TEXT])
+              if (this.copyBusy) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color(DETAIL_TEXT)
+              } else {
+                SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill'))
+                  .fontSize(16)
+                  .fontColor([DETAIL_TEXT])
+              }
               Text('复制到本地')
                 .fontSize(Tokens.fontCaption)
                 .fontWeight(FontWeight.Medium)

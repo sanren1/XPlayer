@@ -132,32 +132,21 @@ struct TapMorphGlyph {
   }
 }
 
-// The property animation runs on the render service, so the ring keeps turning while the mpv binding blocks the UI thread.
+// Native HarmonyOS LoadingProgress ring keeps turning smoothly on the render service.
 @Component
 struct PlayerLoadingRing {
   @Prop compact: boolean = false;
-  @State angle: number = 0;
-
-  // Started once mounted (onAppear): an animateTo fired before the node exists may not play.
-  private spin(): void {
-    this.getUIContext().animateTo({ duration: 1000, curve: Curve.Linear, iterations: -1, playMode: PlayMode.Normal }, (): void => {
-      this.angle = 360;
-    });
-  }
 
   build() {
-    Stack() {
-      // Native-style ring: about 3/4 of a 36 vp circle (circumference ~113 vp) with round caps.
-      Circle({ width: this.compact ? 24 : 36, height: this.compact ? 24 : 36 })
-        .fill(Color.Transparent)
-        .stroke(Color.White)
-        .strokeWidth(3)
-        .strokeLineCap(LineCapStyle.Round)
-        .strokeDashArray(this.compact ? [56, 19] : [85, 28])
+    Stack({ alignContent: Alignment.Center }) {
+      LoadingProgress()
+        .width(this.compact ? 26 : 44)
+        .height(this.compact ? 26 : 44)
+        .color(Color.White)
+        .enableLoading(true)
     }
-    .width(this.compact ? 28 : 48).height(this.compact ? 28 : 48)
-    .rotate({ angle: this.angle })
-    .onAppear(() => this.spin())
+    .width(this.compact ? 28 : 48)
+    .height(this.compact ? 28 : 48)
   }
 }
 

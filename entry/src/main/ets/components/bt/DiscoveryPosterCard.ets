@@ -27,11 +27,14 @@ export struct DiscoveryPosterCard {
   @Prop title: string = '';
   @Prop @Watch('resolveCover') posterUrl: string | undefined = undefined;
   @Prop @Watch('resolveCover') tmdbPosterPath: string | undefined = undefined;
-  @Prop badge: OwnedBadgeKind = 'none';
+  @Prop @Watch('syncBadge') badge: OwnedBadgeKind = 'none';
+  @Consume('ownedSnapshotVersion') @Watch('syncBadge') private snapshotVersion: number = 0;
   @Prop rating: number | undefined = undefined;
   @Prop year: number | undefined = undefined;
+  @State private currentBadge: OwnedBadgeKind = 'none';
   @State private resolvedFilePath: string = '';
   @State private tapping: boolean = false;
+  resolveBadge: (() => OwnedBadgeKind) | undefined = undefined;
   resolvePoster: (posterPath: string) => Promise<string | undefined> = async (): Promise<string | undefined> => undefined;
   resolveRemotePoster: ((posterUrl: string) => Promise<string | undefined>) | undefined = undefined;
   onTap: () => void = () => {};
@@ -42,7 +45,16 @@ export struct DiscoveryPosterCard {
 
   aboutToAppear(): void {
     this.alive = true;
+    this.syncBadge();
     this.resolveCover();
+  }
+
+  private syncBadge(): void {
+    if (this.snapshotVersion >= 0 && this.resolveBadge !== undefined) {
+      this.currentBadge = this.resolveBadge();
+    } else {
+      this.currentBadge = this.badge;
+    }
   }
 
   aboutToDisappear(): void {
@@ -125,8 +137,8 @@ export struct DiscoveryPosterCard {
           .height('100%')
           .justifyContent(FlexAlign.Center)
         }
-        if (this.badge !== 'none') {
-          Text(badgeLabel(this.badge))
+        if (this.currentBadge !== 'none') {
+          Text(badgeLabel(this.currentBadge))
             .fontSize(Tokens.fontCaption)
             .fontWeight(FontWeight.Medium)
             .fontColor(Color.White)
@@ -167,7 +179,7 @@ export struct DiscoveryPosterCard {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .accessibilityText(this.badge !== 'none' ? `${this.title}，${badgeLabel(this.badge)}` : this.title)
+    .accessibilityText(this.currentBadge !== 'none' ? `${this.title}，${badgeLabel(this.currentBadge)}` : this.title)
     .scale({ x: this.tapping ? 0.97 : 1, y: this.tapping ? 0.97 : 1 })
     .animation({ curve: Motion.springQuick })
     .onTouch((e: TouchEvent): void => {

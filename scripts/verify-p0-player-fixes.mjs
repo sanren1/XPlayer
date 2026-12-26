@@ -88,11 +88,11 @@ test('playback errors leave the unlock control reachable', () => {
 });
 
 test('retry resumes from the controller position, including zero after a seek failure', () => {
-  assert.match(page, /private async retryCurrentPlayback\(\)[\s\S]*?const state: PlayerState = this\.controller\.getState\(\);\s*try \{\s*if \(state\.error\?\.operation === 'seek'\) \{\s*await this\.controller\.open\(this\.routeMedia, this\.routeEngineId, state\.positionMs\)/);
+  assert.match(page, /private async retryCurrentPlayback\(\)[\s\S]*?const state: PlayerState = this\.controller\.getState\(\);[\s\S]*?try \{[\s\S]*?if \(state\.error\?\.operation === 'seek'\) \{\s*await this\.controller\.open\(this\.routeMedia, this\.routeEngineId, state\.positionMs\)/);
 });
 
 test('retry excludes engine and playlist transitions and other retries', () => {
-  assert.match(page, /private async retryCurrentPlayback\(\)[\s\S]*?if \([^)]*this\.engineSwitchPending \|\| this\.playlistBusy \|\| this\.retryInFlight\) return;[\s\S]*?this\.retryInFlight = true;[\s\S]*?finally \{\s*this\.retryInFlight = false;/);
+  assert.match(page, /private async retryCurrentPlayback\(\)[\s\S]*?if \([^)]*this\.engineSwitchPending \|\| this\.playlistBusy \|\| this\.retryInFlight\) return;[\s\S]*?this\.retryInFlight = true;[\s\S]*?finally \{[\s\S]*?this\.retryInFlight = false;/);
 });
 
 test('system gesture guard respects asymmetric safe areas with a 24vp minimum', () => {

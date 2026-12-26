@@ -118,10 +118,8 @@ export class ReadOnlyRangeProxyCore {
       // Read the first piece before the header so a source failure can still answer 502.
       let piece: Uint8Array;
       try {
-        const firstResult: Uint8Array | undefined = await raceAbort(
-          this.readNextPiece(offset, end, isTailProbe),
-          aborted,
-          abortSignal
+        const firstResult: Uint8Array | undefined = await this.readPieceWithRetry(
+          offset, end, isTailProbe, aborted, abortSignal
         );
         if (firstResult === undefined) return 410;
         piece = firstResult;
@@ -142,10 +140,8 @@ export class ReadOnlyRangeProxyCore {
         offset += piece.length;
         if (offset >= end || !this.open || aborted()) return reply.status;
         if (!isTailProbe) this.lastDemandOffset = offset;
-        const nextPiece: Uint8Array | undefined = await raceAbort(
-          this.readNextPiece(offset, end, isTailProbe),
-          aborted,
-          abortSignal
+        const nextPiece: Uint8Array | undefined = await this.readPieceWithRetry(
+          offset, end, isTailProbe, aborted, abortSignal
         );
         if (nextPiece === undefined || !this.open || aborted()) return reply.status;
         piece = nextPiece;
@@ -155,6 +151,28 @@ export class ReadOnlyRangeProxyCore {
       return 0; // mid-stream failure: the caller closes the connection and the client sees a short body
     } finally {
       this.activeReads -= 1;
+    }
+  }
+
+  private async readPieceWithRetry(
+    offset: number,
+    end: number,
+    isTailProbe: boolean,
+    aborted: () => boolean,
+    abortSignal?: Promise<void>
+  ): Promise<Uint8Array | undefined> {
+    const maxRetries: number = 2;
+    for (let attempt: number = 0; ; attempt += 1) {
+      try {
+        return await raceAbort(this.readNextPiece(offset, end, isTailProbe), aborted, abortSignal);
+      } catch (err) {
+        if (aborted()) return undefined;
+        const msg: string = err instanceof Error ? err.message : (typeof err === 'string' ? err : '');
+        if (this.open && msg.includes('BT_RANGE_SUPERSEDED') && attempt < maxRetries) {
+          continue;
+        }
+        throw err;
+      }
     }
   }
 
@@ -321,6 +339,13 @@ export class ReadOnlyRangeProxyCore {
         `bytes ${range.offset}-${range.offset + range.length - 1}/${this.file.size}`, true),
       range
     };
+  }
+
+  resetCache(): void {
+    this.prefetchEpoch += 1;
+    this.prefetching = false;
+    this.prefetchAnchor = -1;
+    this.chunkCache.clear();
   }
 
   async close(): Promise<void> {

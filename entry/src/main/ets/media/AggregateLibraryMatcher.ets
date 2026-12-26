@@ -31,6 +31,11 @@ import {
 const SERVER_SEARCH_TIMEOUT_MS: number = 5000;
 const SERVER_SEARCH_LIMIT: number = 10;
 const DEFAULT_FILE_SEARCH_LIMIT: number = 30;
+const SNAPSHOT_YIELD_BATCH: number = 20;
+
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 0); });
+}
 
 interface IndexedOwnedWork {
   readonly candidate: AggregateMatchCandidate;
@@ -222,6 +227,7 @@ export async function buildOwnedSnapshot(context: common.UIAbilityContext): Prom
   const seenWorkIds: Set<string> = new Set<string>();
   const files: Array<IndexedOwnedFile> = [];
   const seenFileIds: Set<string> = new Set<string>();
+  let parsedRows: number = 0;
 
   for (let i: number = 0; i < layoutSummaries.length; i++) {
     const row: IndexedPosterLayoutSummary = layoutSummaries[i];
@@ -266,6 +272,10 @@ export async function buildOwnedSnapshot(context: common.UIAbilityContext): Prom
         }
       });
     }
+    parsedRows += 1;
+    if (parsedRows % SNAPSHOT_YIELD_BATCH === 0) {
+      await yieldToEventLoop();
+    }
   }
 
   for (let i: number = 0; i < msSummaries.length; i++) {
@@ -298,6 +308,10 @@ export async function buildOwnedSnapshot(context: common.UIAbilityContext): Prom
         });
       }
     }
+    parsedRows += 1;
+    if (parsedRows % SNAPSHOT_YIELD_BATCH === 0) {
+      await yieldToEventLoop();
+    }
   }
 
   for (let i: number = 0; i < dirSummaries.length; i++) {
@@ -327,6 +341,10 @@ export async function buildOwnedSnapshot(context: common.UIAbilityContext): Prom
           videoName: video.name
         }
       });
+    }
+    parsedRows += 1;
+    if (parsedRows % SNAPSHOT_YIELD_BATCH === 0) {
+      await yieldToEventLoop();
     }
   }
 

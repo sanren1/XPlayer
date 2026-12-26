@@ -95,6 +95,10 @@ export function readActiveMpvBufferedMs(positionMs: number, durationMs: number):
   return activeMpvEngine.readBufferedPositionMs(positionMs, durationMs);
 }
 
+export function readActiveMpvCacheSpeed(): number {
+  return activeMpvEngine?.readCacheSpeedBytesPerSec() ?? 0;
+}
+
 /**
  * Adapter over the verified mpv-arkts public API. The UI may bind an
  * XComponent controller to getSurfaceController(); this file does not create
@@ -132,6 +136,7 @@ export class MpvPlayerEngine implements PlayerEngine {
   private playIntent: boolean = true;
   private fileLoaded: boolean = false;
   private activeFileInMpv: boolean = false;
+  private seekInProgress: boolean = false;
   private pendingReopenStartSec: number = 0;
   /** Phase of the last mpv error log that was recorded; see the stream.error listener. */
   private lastMpvErrorPhase: string | undefined = undefined;
@@ -182,6 +187,7 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.player.native.addEventObserver(this.eventObserver);
     this.player.stream.playing.listen((playing: boolean): void => {
       if (this.released || !this.fileLoaded || playing !== this.playIntent) return;
+      if (this.seekInProgress) return;
       this.publish({ phase: playing ? 'playing' : 'paused' });
     });
     this.player.stream.position.listen((position: number): void => {
@@ -213,6 +219,10 @@ export class MpvPlayerEngine implements PlayerEngine {
     });
     this.player.stream.buffering.listen((buffering: boolean): void => {
       if (this.released || !this.fileLoaded) return;
+      if (this.seekInProgress) {
+        this.publish({ phase: 'buffering' });
+        return;
+      }
       if (buffering && this.playIntent) this.publish({ phase: 'buffering' });
       else this.publish({ phase: this.playIntent ? 'playing' : 'paused' });
     });
@@ -324,6 +334,19 @@ export class MpvPlayerEngine implements PlayerEngine {
     return 0;
   }
 
+  readCacheSpeedBytesPerSec(): number {
+    if (!this.mpvReady || this.released || this.player === undefined) return 0;
+    try {
+      const speed: number = this.player.native.getProperty('cache-speed');
+      if (Number.isFinite(speed) && speed > 0) {
+        return Math.round(speed);
+      }
+    } catch (_) {
+      // Property unavailable during opening/teardown.
+    }
+    return 0;
+  }
+
   private applyVideoTrackMode(enabled: boolean): void {
     this.setMpvProperty('vid', enabled ? 'auto' : 'no');
   }
@@ -401,6 +424,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       engine: 'mpv', state: 'opening', controllerGeneration: this.sessionGeneration });
     this.mediaOpenRequested = false;
     this.fileLoaded = false;
+    this.seekInProgress = false;
     this.pendingReopenStartSec = 0;
     this.lastMpvErrorPhase = undefined;
     // The page expects a freshly opened local file to start playing; a resume
@@ -455,6 +479,11 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.fail('MPV_PLAY_FAILED', 'play');
       throw new Error('MPV_PLAY_FAILED');
     }
+    if (this.seekInProgress) {
+      this.playIntent = true;
+      if (this.fileLoaded) this.publish({ phase: 'buffering' });
+      return;
+    }
     this.playIntent = true;
     if (this.fileLoaded) this.publish({ phase: 'playing' });
   }
@@ -467,6 +496,11 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.fail('MPV_PAUSE_FAILED', 'pause');
       throw new Error('MPV_PAUSE_FAILED');
     }
+    if (this.seekInProgress) {
+      this.playIntent = false;
+      if (this.fileLoaded) this.publish({ phase: 'buffering' });
+      return;
+    }
     this.playIntent = false;
     if (this.fileLoaded) this.publish({ phase: 'paused' });
   }
@@ -477,6 +511,12 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.player.seek(positionMs / 1000);
       this.lastSteadyPosMs = Math.max(0, positionMs);
       this.hasSteadyPos = true;
+      const isNetwork: boolean = this.source !== undefined && this.source.fd === undefined &&
+        /^https?:\/\//i.test(this.source.media.uri);
+      if (this.fileLoaded && isNetwork) {
+        this.seekInProgress = true;
+        this.publish({ phase: 'buffering' });
+      }
     } catch (_) {
       this.fail('MPV_SEEK_FAILED', 'seek');
       throw new Error('MPV_SEEK_FAILED');
@@ -499,6 +539,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.player.stop();
       this.activeFileInMpv = false;
       this.fileLoaded = false;
+      this.seekInProgress = false;
       this.publish({ phase: 'stopped', positionMs: 0 });
     } catch (_) {
       this.fail('MPV_STOP_FAILED', 'stop');
@@ -528,6 +569,7 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.mpvReady = false;
     this.activeFileInMpv = false;
     this.fileLoaded = false;
+    this.seekInProgress = false;
     this.sessionGeneration += 1;
     this.rejectPendingOpen(new Error('MPV_RELEASED'));
     this.player.setSurfaceAttachedListener(undefined);
@@ -569,7 +611,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.setMpvProperty('hr-seek', isLocalSource ? 'yes' : 'no');
       if (!isLocalSource) {
         this.setMpvProperty('stream-lavf-o',
-          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3');
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=502,503,reconnect_delay_max=3');
       }
       if (this.source.fd === undefined && /^http:\/\/127\.0\.0\.1:/i.test(uri)) {
         this.applyLoopbackBuffer(this.networkBufferMb);
@@ -606,6 +648,7 @@ export class MpvPlayerEngine implements PlayerEngine {
         : this.currentUpdate.durationMs;
       this.activeFileInMpv = true;
       this.fileLoaded = true;
+      this.seekInProgress = false;
       this.publish({ phase: 'ready', durationMs, outputInfo: readMpvOutputInfo(this.player),
         mediaPlaybackInfo: enrichWithMpvFacts(this.inputFacts, this.player) });
       const resolveOpen: (() => void) | undefined = this.pendingOpenResolve;
@@ -618,6 +661,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       // Authoritative "picture is moving again" signal. `stream.playing` is
       // edge-triggered and `pause` does not change again after a fresh load, so
       // this event is what keeps the phase out of a permanent 'ready'.
+      this.seekInProgress = false;
       this.syncPlaybackPhase();
       return;
     }
@@ -645,6 +689,7 @@ export class MpvPlayerEngine implements PlayerEngine {
       const prematureEnd: boolean = this.isPrematureEndOfFile();
       this.activeFileInMpv = false;
       this.fileLoaded = false;
+      this.seekInProgress = false;
       if (this.pendingOpenReject !== undefined && this.mediaOpenRequested) {
         this.fail('MPV_OPEN_FAILED', 'open');
         return;
@@ -708,6 +753,10 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.publish({ phase: 'ended' });
       return;
     }
+    if (this.seekInProgress) {
+      this.publish({ phase: 'buffering' });
+      return;
+    }
     if (state.buffering) {
       if (this.playIntent) this.publish({ phase: 'buffering' });
       else this.publish({ phase: 'paused' });
@@ -726,6 +775,7 @@ export class MpvPlayerEngine implements PlayerEngine {
   }
 
   private fail(code: string, operation: string): void {
+    this.seekInProgress = false;
     const error: PlayerError = { code, message: `MPV ${operation} failed`, operation };
     this.publish({ phase: 'error', error });
     this.rejectPendingOpen(new Error(code));

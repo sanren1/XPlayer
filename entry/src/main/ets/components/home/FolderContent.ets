@@ -50,6 +50,7 @@ const CHEVRON_VP: number = 12;
 const CRUMB_FADE_VP: number = 24;
 const SKELETON_COUNT: number = 8;
 const SCAN_BATCH_THROTTLE_MS: number = 800;
+const EMPTY_VIDEO_TILE_INFO: VideoTileInfo = { relativePath: '', subtitle: '', completed: false };
 
 export interface VideoTileInfo {
   relativePath: string;
@@ -115,6 +116,13 @@ export struct FolderContent {
   private readonly childViewCache: Map<string, Map<string, FolderView>> = new Map<string, Map<string, FolderView>>();
   private scanFrame: number = -1;
   private pendingChildViews: Map<string, FolderView> | undefined;
+  private cachedVideosRef: ReadonlyArray<VideoEntry> | undefined = undefined;
+  private cachedVideosKey: string = '';
+  private cachedVideosList: Array<VideoEntry> = [];
+  private cachedFoldersRef: ReadonlyArray<FolderEntry> | undefined = undefined;
+  private cachedFoldersChildrenRef: Map<string, FolderView> | undefined = undefined;
+  private cachedFoldersKey: string = '';
+  private cachedFoldersList: Array<FolderEntry> = [];
   @State private posterNetworkFailed: boolean = false;
   private session: PosterSession | undefined = undefined;
   private rematchDialog: CustomDialogController | undefined = undefined;
@@ -554,15 +562,39 @@ export struct FolderContent {
   }
 
   private shownVideos(): Array<VideoEntry> {
+    const rawVideos: ReadonlyArray<VideoEntry> = UIUtils.getTarget(this.view.videos);
+    const key: string = this.selectionMode
+      ? `sel|${this.scopePaths.join('\u0001')}`
+      : `q|${this.query}`;
+    if (this.cachedVideosRef === rawVideos && this.cachedVideosKey === key) {
+      return this.cachedVideosList;
+    }
     const scope: Set<string> | undefined = this.selectionMode ? new Set(this.scopePaths) : undefined;
-    return this.view.videos.filter((v: VideoEntry): boolean =>
+    const result: Array<VideoEntry> = rawVideos.filter((v: VideoEntry): boolean =>
       scope !== undefined ? scope.has(v.relativePath) : matchesQuery(v.name, this.query));
+    this.cachedVideosRef = rawVideos;
+    this.cachedVideosKey = key;
+    this.cachedVideosList = result;
+    return result;
   }
 
   private shownFolders(): Array<FolderEntry> {
     if (this.selectionMode) return [];
-    return this.view.folders.filter((f: FolderEntry): boolean =>
+    const rawFolders: ReadonlyArray<FolderEntry> = UIUtils.getTarget(this.view.folders);
+    const childrenRef: Map<string, FolderView> = UIUtils.getTarget(this.scannedChildViews);
+    const key: string = `${this.isNetwork ? '1' : '0'}|${this.query}`;
+    if (this.cachedFoldersRef === rawFolders &&
+      this.cachedFoldersChildrenRef === childrenRef &&
+      this.cachedFoldersKey === key) {
+      return this.cachedFoldersList;
+    }
+    const result: Array<FolderEntry> = rawFolders.filter((f: FolderEntry): boolean =>
       matchesQuery(f.name, this.query) && (!this.isNetwork || folderHasVideos(f.path, this.scannedChildViews) !== false));
+    this.cachedFoldersRef = rawFolders;
+    this.cachedFoldersChildrenRef = childrenRef;
+    this.cachedFoldersKey = key;
+    this.cachedFoldersList = result;
+    return result;
   }
 
   private folderVideoCount(folder: FolderEntry): number {
@@ -649,7 +681,7 @@ export struct FolderContent {
 
   private infoOf(relativePath: string): VideoTileInfo {
     const found: VideoTileInfo | undefined = this.tileIndex.get(relativePath);
-    return found ?? { relativePath: relativePath, subtitle: '', completed: false };
+    return found ?? EMPTY_VIDEO_TILE_INFO;
   }
 
   private effectiveSort(): 'name' | 'recent' | 'year' {
@@ -1458,40 +1490,7 @@ export struct FolderContent {
               GridCol({ span: this.layoutNow() === 'compact'
                 ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
                 : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
-                Stack({ alignContent: Alignment.TopEnd }) {
-                  VideoTile({
-                    title: v.name,
-                    subtitle: this.infoOf(v.relativePath).subtitle,
-                    badge: this.infoOf(v.relativePath).badge ?? '',
-                    audioBadge: this.infoOf(v.relativePath).audioBadge ?? '',
-                    durationText: this.infoOf(v.relativePath).durationText,
-                    thumbPath: this.infoOf(v.relativePath).thumbPath,
-                    progress: this.infoOf(v.relativePath).progress,
-                    completed: this.infoOf(v.relativePath).completed,
-                    showProgressBar: true,
-                    opening: this.openingVideoKey === v.relativePath,
-                    onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); }
-                  })
-                  if (this.selectionMode) {
-                    SymbolGlyph(this.selectedPaths.includes(v.relativePath)
-                      ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
-                      .fontSize(22).hitTestBehavior(HitTestMode.None)
-                      .accessibilityText(this.selectedPaths.includes(v.relativePath) ? '已选择' : '未选择')
-                      .backgroundColor(Tokens.textSecondary).borderRadius(12)
-                      .fontColor([this.selectedPaths.includes(v.relativePath) ? Tokens.accent : Color.White])
-                      .margin({ top: Tokens.space1, right: Tokens.space1 })
-                  } else {
-                    Button({ type: ButtonType.Circle }) {
-                      SymbolGlyph($r('sys.symbol.more')).fontSize(16).fontColor([Color.White])
-                    }
-                    .attributeModifier(new TouchFeedback(this.getUIContext()))
-                    .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
-                    .accessibilityText('更多操作')
-                    .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                  }
-                }
-                .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                this.renderVideoGridTile(v, this.infoOf(v.relativePath))
               }
             }, (v: VideoEntry) => this.entryKey(v.relativePath))
           }
@@ -1504,31 +1503,7 @@ export struct FolderContent {
               .transition(TransitionEffect.OPACITY)
           }, (f: FolderEntry) => f.path)
           ForEach(this.shownVideos(), (v: VideoEntry) => {
-            Row() {
-              ListRow({ symbol: $r('sys.symbol.video_fill'), title: v.name,
-                thumbPath: this.infoOf(v.relativePath).thumbPath, thumbWidth: 72, progress: this.infoOf(v.relativePath).progress ?? 0,
-                badge: this.infoOf(v.relativePath).badge || this.infoOf(v.relativePath).audioBadge || '',
-                detail: this.infoOf(v.relativePath).durationText ?? this.infoOf(v.relativePath).subtitle,
-                trailing: this.infoOf(v.relativePath).completed ? '已看完' : undefined,
-                selecting: this.selectionMode, checked: this.selectedPaths.includes(v.relativePath),
-                selected: this.selectedPaths.includes(v.relativePath),
-                onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); } })
-                .layoutWeight(1)
-              if (this.openingVideoKey === v.relativePath) {
-                LoadingProgress().width(24).height(24).color(Tokens.accent).accessibilityText('正在打开')
-              }
-              if (!this.selectionMode) {
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.more')).fontSize(20).fontColor([Tokens.textSecondary])
-                }
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
-                .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
-                .accessibilityText('更多操作')
-                .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-              }
-            }.width('100%')
-            .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-            .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+            this.renderVideoListRow(v, this.infoOf(v.relativePath))
           }, (v: VideoEntry) => this.entryKey(v.relativePath))
         }
       }
@@ -1544,6 +1519,73 @@ export struct FolderContent {
     .translate({ x: this.contentOffset })
     .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  @Builder
+  private renderVideoGridTile(v: VideoEntry, info: VideoTileInfo) {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      VideoTile({
+        title: v.name,
+        subtitle: info.subtitle,
+        badge: info.badge ?? '',
+        audioBadge: info.audioBadge ?? '',
+        durationText: info.durationText,
+        thumbPath: info.thumbPath,
+        progress: info.progress,
+        completed: info.completed,
+        showProgressBar: true,
+        opening: this.openingVideoKey === v.relativePath,
+        onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); }
+      })
+      if (this.selectionMode) {
+        SymbolGlyph(this.selectedPaths.includes(v.relativePath)
+          ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
+          .fontSize(22).hitTestBehavior(HitTestMode.None)
+          .accessibilityText(this.selectedPaths.includes(v.relativePath) ? '已选择' : '未选择')
+          .backgroundColor(Tokens.textSecondary).borderRadius(12)
+          .fontColor([this.selectedPaths.includes(v.relativePath) ? Tokens.accent : Color.White])
+          .margin({ top: Tokens.space1, right: Tokens.space1 })
+      } else {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.more')).fontSize(16).fontColor([Color.White])
+        }
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
+        .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText('更多操作')
+        .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+      }
+    }
+    .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+    .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+  }
+
+  @Builder
+  private renderVideoListRow(v: VideoEntry, info: VideoTileInfo) {
+    Row() {
+      ListRow({ symbol: $r('sys.symbol.video_fill'), title: v.name,
+        thumbPath: info.thumbPath, thumbWidth: 72, progress: info.progress ?? 0,
+        badge: info.badge || info.audioBadge || '',
+        detail: info.durationText ?? info.subtitle,
+        trailing: info.completed ? '已看完' : undefined,
+        selecting: this.selectionMode, checked: this.selectedPaths.includes(v.relativePath),
+        selected: this.selectedPaths.includes(v.relativePath),
+        onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); } })
+        .layoutWeight(1)
+      if (this.openingVideoKey === v.relativePath) {
+        LoadingProgress().width(24).height(24).color(Tokens.accent).accessibilityText('正在打开')
+      }
+      if (!this.selectionMode) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.more')).fontSize(20).fontColor([Tokens.textSecondary])
+        }
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
+        .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText('更多操作')
+        .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+      }
+    }.width('100%')
+    .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+    .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
   }
 
   // Placeholder cards with the shape of the current layout; they breathe while the listing loads.

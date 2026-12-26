@@ -168,7 +168,7 @@ export struct NarrowHome {
                     Stack({ alignContent: Alignment.TopEnd }) {
                       VideoTile({ title: this.current(item).title, subtitle: this.openingContinueId === item.id ? '准备中 · 再点取消' : this.current(item).detail ?? '',
                         badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
-                        showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
+                        showProgressBar: true, opening: this.openingContinueId === item.id, onTap: () => this.onOpenContinue(item.id) })
                         .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                         .bindContextMenuByResponseType(this.removeHistory(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                       this.cardMenuButton('continue', item.id)
@@ -176,7 +176,7 @@ export struct NarrowHome {
                   } else {
                     VideoTile({ title: this.current(item).title, subtitle: this.openingContinueId === item.id ? '准备中 · 再点取消' : this.current(item).detail ?? '',
                       badge: this.current(item).badge ?? '', thumbPath: this.current(item).thumbPath, progress: this.current(item).progress ?? 0,
-                      showProgressBar: true, onTap: () => this.onOpenContinue(item.id) })
+                      showProgressBar: true, opening: this.openingContinueId === item.id, onTap: () => this.onOpenContinue(item.id) })
                   }
                 }
               }, (item: SidebarEntry) => item.id)

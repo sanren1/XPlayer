@@ -82,6 +82,7 @@ export interface BtStreamPlayback {
   readonly title: string;
   readonly subtitleFiles: Array<string>;
   readonly resumePositionMs: number;
+  readonly reconnect?: (positionMs?: number, durationMs?: number) => Promise<void>;
   readonly stop: (positionMs?: number, durationMs?: number) => Promise<void>;
 }
 
@@ -243,7 +244,7 @@ export class BtStreamSession {
         : Math.min(safeDurationMs, Math.max(safePositionMs, safePositionMs + Math.round((aheadBytes / fileSize) * safeDurationMs)));
       const targetAheadBytes: number = Math.min(96 * MIB, Math.max(32 * MIB, Math.floor(fileSize / 10)));
       if (contiguousEnd < fileSize && aheadBytes < targetAheadBytes &&
-        (nowMs - session.lastPrioritizeAheadMs >= 5000 || contiguousEnd !== session.lastContiguousEnd)) {
+        nowMs - session.lastPrioritizeAheadMs >= 5000) {
         session.lastPrioritizeAheadMs = nowMs;
         session.lastContiguousEnd = contiguousEnd;
         try {
@@ -412,6 +413,7 @@ export class BtStreamSession {
         : (savedEntry?.trackers !== undefined && savedEntry.trackers.length > 0 ? savedEntry.trackers : undefined);
       const playback: BtStreamPlayback = {
         streamUrl, title, subtitleFiles, resumePositionMs,
+        reconnect: (positionMs?: number, durationMs?: number): Promise<void> => this.reconnect(positionMs, durationMs),
         stop: async (positionMs?: number, durationMs?: number): Promise<void> => {
           if (!this.closed && remember && positionMs !== undefined) {
             const entry: BtProgressEntry = persistedTrackers !== undefined
@@ -456,6 +458,44 @@ export class BtStreamSession {
       }
       throw error as Error;
     }
+  }
+
+  async reconnect(positionMs?: number, durationMs?: number): Promise<void> {
+    this.checkOpen();
+    if (this.taskId.length === 0 || this.activeFileIndex < 0 || this.activeFileSize <= 0) return;
+    this.proxy.resetCache();
+    torrentNapi.reconnectTask(this.taskId);
+    let targetOffset: number = 0;
+    if (positionMs !== undefined && durationMs !== undefined &&
+      Number.isFinite(positionMs) && positionMs > 5000 &&
+      Number.isFinite(durationMs) && durationMs > 0) {
+      targetOffset = Math.floor(Math.max(0.01, Math.min(0.98, positionMs / durationMs)) * this.activeFileSize);
+    }
+    const prebufLen: number = Math.min(2 * MIB, Math.max(1, this.activeFileSize - targetOffset));
+    torrentNapi.prioritizeRange(this.taskId, this.activeFileIndex, targetOffset, prebufLen);
+    torrentNapi.prioritizeAhead(this.taskId, this.activeFileIndex, targetOffset);
+    let contiguousEnd: number = 0;
+    try {
+      contiguousEnd = torrentNapi.getContiguousEndOffset(this.taskId, this.activeFileIndex, targetOffset);
+    } catch (_) {
+      contiguousEnd = 0;
+    }
+    if (contiguousEnd < this.activeFileSize) {
+      const waitDeadline: number = Date.now() + 8_000;
+      while (Date.now() < waitDeadline) {
+        const st: TorrentStatus | undefined = this.status();
+        if ((st?.numPeers ?? 0) >= 2 || (st?.downloadRate ?? 0) >= 4096) break;
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 400); });
+        this.checkOpen();
+      }
+    }
+    await withTimeout<boolean>(
+      torrentNapi.readFileRange(this.taskId, this.activeFileIndex, targetOffset, prebufLen, 15_000)
+        .then((): boolean => true, (): boolean => false),
+      15_000,
+      (): boolean => false
+    );
+    this.checkOpen();
   }
 
   async stop(): Promise<void> {

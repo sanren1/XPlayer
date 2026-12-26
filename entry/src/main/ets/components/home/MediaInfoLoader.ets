@@ -78,17 +78,41 @@ export class MediaInfoLoader {
     const probe: MediaInfoProbe | undefined = this.probe;
     if (probe === undefined) return;
     const active: Array<PlaybackHistoryRecord> = records.filter((r: PlaybackHistoryRecord): boolean => !r.completed).slice(0, MAX_CONTINUE_THUMBS);
-    await Promise.all(active.map(async (record: PlaybackHistoryRecord): Promise<void> => {
-      const uri: string = record.uri;
-      const frame: string | undefined = await probe.continueFrame(record.mediaId);
-      if (!isCurrent()) return;
-      if (frame !== undefined) this.frames.set(uri, frame);
-      else this.frames.delete(uri);
-      onUpdate();
-      if (this.facts.has(uri)) return;
-      const facts: MediaFacts | undefined = await probe.cached(uri);
-      if (isCurrent() && facts !== undefined) { this.putFact(uri, facts); onUpdate(); }
-    }));
+    let flushQueued: boolean = false;
+    let dirty: boolean = false;
+    const flush = (): void => {
+      if (!dirty) return;
+      dirty = false;
+      if (isCurrent()) onUpdate();
+    };
+    const scheduleUpdate = (): void => {
+      dirty = true;
+      if (flushQueued) return;
+      flushQueued = true;
+      void Promise.resolve().then((): void => {
+        flushQueued = false;
+        flush();
+      });
+    };
+    try {
+      await Promise.all(active.map(async (record: PlaybackHistoryRecord): Promise<void> => {
+        const uri: string = record.uri;
+        const frame: string | undefined = await probe.continueFrame(record.mediaId);
+        if (!isCurrent()) return;
+        if (frame !== undefined) this.frames.set(uri, frame);
+        else this.frames.delete(uri);
+        if (this.facts.has(uri)) {
+          scheduleUpdate();
+          return;
+        }
+        const facts: MediaFacts | undefined = await probe.cached(uri);
+        if (!isCurrent()) return;
+        if (facts !== undefined) this.putFact(uri, facts);
+        scheduleUpdate();
+      }));
+    } finally {
+      flush();
+    }
   }
 
   reset(): void {

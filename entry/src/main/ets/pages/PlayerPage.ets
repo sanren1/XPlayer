@@ -10,7 +10,7 @@ import { Player } from '@mpv-ohos/mpv-arkts';
 import { MediaItem } from '../media/MediaItem';
 import { BtBufferProgressSnapshot, BtStreamPlayback, BtStreamSession, btPlayerPlayback, noteBtPlayerPosition, stopBtPlayerPlayback } from '../media/BtStreamSession';
 import { readActiveAvBufferedMs } from '../player/AvPlayerEngine';
-import { readActiveMpvBufferedMs } from '../player/MpvPlayerEngine';
+import { readActiveMpvBufferedMs, readActiveMpvCacheSpeed } from '../player/MpvPlayerEngine';
 import {
   AutoHideBlockers,
   autoNextState,
@@ -238,6 +238,8 @@ struct PlayerPage {
   private shaderFiles: Anime4kShaderFiles | undefined = undefined;
   private statsTimerId: number | undefined = undefined;
   private onlineBufferTimerId: number | undefined = undefined;
+  private lastBufferPollingPhase: string = '';
+  private lastObservedControllerPhase: string = '';
   @State private aspectMode: VideoAspectMode = 'fit';
   @State private audioDelayMs: number = 0;
   @State private mpvAudio: MpvPlaybackAudio = DEFAULT_MPV_PLAYBACK_AUDIO;
@@ -261,6 +263,12 @@ struct PlayerPage {
   @State private mpvSurfaceReady: boolean = false;
   @State private mpvSurfaceEpoch: number = 0;
   @State private openingBoot: boolean = false;
+  @State private btReconnecting: boolean = false;
+  @State private seekLoading: boolean = false;
+  private seekLoadingDelayTimer: number = -1;
+  private seekLoadingSafetyTimer: number = -1;
+  private pendingSeekTargetMs: number = -1;
+  private seekCommitFinished: boolean = false;
   @State private bufferedMs: number = 0;
   @State private bufferSpeedText: string = '';
   private gestureOsdTimer: number = -1;
@@ -299,8 +307,8 @@ struct PlayerPage {
   @State private pipLayout: boolean = false;
   private pipRequested: boolean = false;
   private pageShown: boolean = true;
-  private engineSwitchPending: boolean = false;
-  private retryInFlight: boolean = false;
+  @State private engineSwitchPending: boolean = false;
+  @State private retryInFlight: boolean = false;
   private leavingPlayback: boolean = false;
   private readonly avSessionAdapter: PlayerAvSessionAdapter = new PlayerAvSessionAdapter();
   private readonly trackCommandPort: MpvTrackSubtitlePort = new MpvTrackSubtitlePort();
@@ -437,7 +445,14 @@ struct PlayerPage {
         onSeek: (positionMs: number) => {
           if (!this.canUseSystemPlayback() || !Number.isFinite(positionMs) || positionMs < 0) return;
           this.notifyMediaServerSeek(positionMs);
-          void this.presenter.commitSeek(positionMs).catch((): void => {});
+          this.beginSeekLoading(positionMs);
+          void this.presenter.commitSeek(positionMs).catch((): void => {}).finally((): void => {
+            if (this.pendingSeekTargetMs !== positionMs) return;
+            this.seekCommitFinished = true;
+            if (!this.isNetworkMedia() && !this.seekLoading) {
+              this.clearSeekLoading();
+            }
+          });
         },
         onAbilityBackgroundChange: (background: boolean): void => this.handleAbilityBackgroundChange(background)
       });
@@ -597,6 +612,18 @@ struct PlayerPage {
       }
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) void this.persistNetworkProgress(state).catch((): void => {});
       this.syncMediaServerProgress(state);
+      const previousPhase: string = this.lastObservedControllerPhase;
+      this.lastObservedControllerPhase = state.phase;
+      if (this.seekLoading || this.pendingSeekTargetMs >= 0) {
+        if (state.phase === 'error' || state.phase === 'ended' || state.phase === 'stopped') {
+          this.clearSeekLoading();
+        } else if (previousPhase === 'buffering' && (state.phase === 'playing' || state.phase === 'paused')) {
+          this.clearSeekLoading();
+        } else if (this.seekLoading && this.seekCommitFinished && state.phase === 'playing' &&
+          this.pendingSeekTargetMs >= 0 && state.positionMs > this.pendingSeekTargetMs + 150) {
+          this.clearSeekLoading();
+        }
+      }
       this.syncOnlineBufferPolling();
       this.syncForegroundMpvState(state);
       if (state.phase === 'error') {
@@ -652,7 +679,48 @@ struct PlayerPage {
     }
   }
 
+  private beginSeekLoading(targetMs: number): void {
+    this.clearSeekLoading();
+    this.pendingSeekTargetMs = targetMs;
+    this.seekCommitFinished = false;
+    if (this.isNetworkMedia()) {
+      this.seekLoading = true;
+      if (this.onlineBufferTimerId === undefined) {
+        this.syncOnlineBufferPolling();
+      } else {
+        this.refreshOnlineBufferProgress();
+      }
+    } else {
+      this.seekLoadingDelayTimer = setTimeout((): void => {
+        this.seekLoadingDelayTimer = -1;
+        if (this.pageActive && !this.teardownCompleted && this.pendingSeekTargetMs >= 0) {
+          this.seekLoading = true;
+        }
+      }, 120);
+    }
+    const safetyMs: number = this.isNetworkMedia() ? 15000 : 2500;
+    this.seekLoadingSafetyTimer = setTimeout((): void => {
+      this.seekLoadingSafetyTimer = -1;
+      this.clearSeekLoading();
+    }, safetyMs);
+  }
+
+  private clearSeekLoading(): void {
+    if (this.seekLoadingDelayTimer !== -1) {
+      clearTimeout(this.seekLoadingDelayTimer);
+      this.seekLoadingDelayTimer = -1;
+    }
+    if (this.seekLoadingSafetyTimer !== -1) {
+      clearTimeout(this.seekLoadingSafetyTimer);
+      this.seekLoadingSafetyTimer = -1;
+    }
+    this.seekLoading = false;
+    this.pendingSeekTargetMs = -1;
+    this.seekCommitFinished = false;
+  }
+
   private cancelActiveSeek(): void {
+    this.clearSeekLoading();
     this.sliderDragging = false;
     this.resumeAfterSliderDrag = false;
     this.wasPlayingBeforeSeek = false;
@@ -686,6 +754,7 @@ struct PlayerPage {
     this.handleLongPressEnd();
     this.stopStatsPolling();
     this.stopOnlineBufferPolling();
+    this.clearSeekLoading();
     this.clearOsdTimer();
     this.cancelActiveSeek();
     if (!this.subtitlePickerInFlight && !this.pipRequested) {
@@ -823,6 +892,7 @@ struct PlayerPage {
     }
     this.stopStatsPolling();
     this.stopOnlineBufferPolling();
+    this.clearSeekLoading();
     this.captureContinueFrame();
     void this.persistCurrentPlaybackHistory(true);
     if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
@@ -1234,11 +1304,18 @@ struct PlayerPage {
     this.menuState = CLOSED_MENU;
     this.ended = false;
     this.notifyMediaServerSeek(chapter.timeMs);
+    this.beginSeekLoading(chapter.timeMs);
     void this.presenter.commitSeek(chapter.timeMs).then((): void => {
       if (this.pageActive && state.generation === this.controller.getState().generation && !this.playlistBusy) {
         this.showTransientOsd(chapter.title);
       }
-    }).catch((): void => { this.openingBoot = false; });
+    }).catch((): void => { this.openingBoot = false; }).finally((): void => {
+      if (this.pendingSeekTargetMs !== chapter.timeMs) return;
+      this.seekCommitFinished = true;
+      if (!this.isNetworkMedia() && !this.seekLoading) {
+        this.clearSeekLoading();
+      }
+    });
     this.refreshAutoHide(true);
   }
 
@@ -1600,6 +1677,7 @@ struct PlayerPage {
   }
 
   private hasPlaybackError(): boolean {
+    if (this.btReconnecting) return false;
     return this.routeError.length > 0 || this.historyRouteError || this.presentation.phase === 'error';
   }
 
@@ -1866,11 +1944,38 @@ struct PlayerPage {
     this.routeError = '';
     this.ended = false;
     const state: PlayerState = this.controller.getState();
+    const resumePos: number | undefined = state.positionMs > 0 ? state.positionMs : this.routeResumePositionMs;
     try {
+      if (this.btStream) {
+        const btPlayback: BtStreamPlayback | undefined = btPlayerPlayback(this.routeMedia.uri);
+        if (btPlayback === undefined) {
+          this.getUIContext().getPromptAction().showToast({ message: 'BT 会话已结束，请重新打开片源' });
+          void this.leavePlayback();
+          return;
+        }
+        if (btPlayback.reconnect !== undefined) {
+          this.btReconnecting = true;
+          this.bufferSpeedText = '正在重新连接节点…';
+          const reconnectTimer: number = setInterval((): void => {
+            const st = BtStreamSession.activeStatus();
+            if (st !== undefined) {
+              this.bufferSpeedText = `重连节点 · ${formatSize(st.downloadRate)}/s · ${st.numPeers} 节点`;
+            }
+          }, 500);
+          try {
+            await btPlayback.reconnect(resumePos, state.durationMs);
+          } finally {
+            clearInterval(reconnectTimer);
+          }
+          if (this.teardownCompleted || !this.pageActive) {
+            this.btReconnecting = false;
+            return;
+          }
+        }
+      }
       if (state.error?.operation === 'seek') {
         await this.controller.open(this.routeMedia, this.routeEngineId, state.positionMs);
       } else {
-        const resumePos: number | undefined = state.positionMs > 0 ? state.positionMs : this.routeResumePositionMs;
         await this.openWithIntro(this.routeMedia, this.routeEngineId, resumePos);
       }
       if (!this.teardownCompleted && this.pageActive && this.controller.getState().phase === 'ready') {
@@ -1879,6 +1984,7 @@ struct PlayerPage {
     } catch (_) {
       // Controller publishes error state.
     } finally {
+      this.btReconnecting = false;
       this.retryInFlight = false;
     }
   }
@@ -2448,11 +2554,11 @@ struct PlayerPage {
       this.stopOnlineBufferPolling();
       return;
     }
+    const phaseChanged: boolean = state.phase !== this.lastBufferPollingPhase;
+    this.lastBufferPollingPhase = state.phase;
     if (this.onlineBufferTimerId !== undefined) {
-      if (state.phase === 'playing' || state.phase === 'paused') {
+      if (phaseChanged) {
         this.refreshOnlineBufferProgress();
-      } else if (state.phase !== 'opening' && state.phase !== 'buffering' && this.bufferSpeedText.length > 0) {
-        this.bufferSpeedText = '';
       }
       return;
     }
@@ -2476,18 +2582,32 @@ struct PlayerPage {
     const engineBufferedMs: number = engineId === 'mpv'
       ? readActiveMpvBufferedMs(pos, dur)
       : (engineId === 'avplayer' ? readActiveAvBufferedMs(pos, dur) : 0);
+    const loadingNow: boolean = state.phase === 'opening' || state.phase === 'buffering' || this.seekLoading;
     let nextBuffered: number = engineBufferedMs;
     if (this.btStream) {
       const btProgress: BtBufferProgressSnapshot | undefined = BtStreamSession.activeBufferProgress(pos, dur);
       const btBufferedMs: number = btProgress?.bufferedMs ?? 0;
       nextBuffered = Math.max(engineBufferedMs, btBufferedMs);
-      if ((state.phase === 'opening' || state.phase === 'buffering') && btProgress !== undefined) {
+      if (loadingNow && btProgress !== undefined) {
         this.bufferSpeedText = formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
       } else if ((state.phase === 'playing' || state.phase === 'paused') && btProgress !== undefined) {
         if (dur > 0 && nextBuffered >= dur) {
           this.bufferSpeedText = '已全部缓存';
         } else if (btProgress.downloadRate > 0 || btProgress.numPeers > 0) {
           this.bufferSpeedText = '缓存 ' + formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
+        } else {
+          this.bufferSpeedText = '';
+        }
+      } else if (this.bufferSpeedText.length > 0) {
+        this.bufferSpeedText = '';
+      }
+    } else if (this.isNetworkMedia()) {
+      if (loadingNow) {
+        const speedBytes: number = engineId === 'mpv' ? readActiveMpvCacheSpeed() : 0;
+        if (speedBytes > 0) {
+          this.bufferSpeedText = formatSize(speedBytes) + '/s';
+        } else if (nextBuffered > pos) {
+          this.bufferSpeedText = `已缓冲 ${Math.max(1, Math.round((nextBuffered - pos) / 1000))}s`;
         } else {
           this.bufferSpeedText = '';
         }
@@ -2508,6 +2628,7 @@ struct PlayerPage {
   }
 
   private stopOnlineBufferPolling(): void {
+    this.lastBufferPollingPhase = '';
     if (this.onlineBufferTimerId !== undefined) {
       clearInterval(this.onlineBufferTimerId);
       this.onlineBufferTimerId = undefined;
@@ -2650,6 +2771,7 @@ struct PlayerPage {
       const target: number | undefined = this.seekCoordinator.complete(snapped.timeMs, duration, current);
       if (target !== undefined) {
         this.notifyMediaServerSeek(target);
+        this.beginSeekLoading(target);
         void this.presenter.commitSeek(target).then((): void => {
           if (shouldResume && !this.teardownCompleted && !this.ended) {
             void this.controller.play().catch((): void => {});
@@ -2657,6 +2779,12 @@ struct PlayerPage {
         }).catch((): void => {
           if (shouldResume && !this.teardownCompleted && !this.ended) {
             void this.controller.play().catch((): void => {});
+          }
+        }).finally((): void => {
+          if (this.pendingSeekTargetMs !== target) return;
+          this.seekCommitFinished = true;
+          if (!this.isNetworkMedia() && !this.seekLoading) {
+            this.clearSeekLoading();
           }
         });
         if (mode === SliderChangeMode.Click && snapped.snappedChapter !== undefined) {
@@ -2948,7 +3076,14 @@ struct PlayerPage {
           const resumePlay: boolean = this.wasPlayingBeforeSeek;
           this.wasPlayingBeforeSeek = false;
           this.notifyMediaServerSeek(targetMs);
+          this.beginSeekLoading(targetMs);
           void this.presenter.commitSeek(targetMs).finally((): void => {
+            if (this.pendingSeekTargetMs === targetMs) {
+              this.seekCommitFinished = true;
+              if (!this.isNetworkMedia() && !this.seekLoading) {
+                this.clearSeekLoading();
+              }
+            }
             if (resumePlay && this.pageActive) void this.controller.play().catch((): void => {});
           });
           this.osdText = '';
@@ -2995,7 +3130,7 @@ struct PlayerPage {
 
       PlayerOverlay({
         snapshot: this.presentation,
-        openingBoot: this.openingBoot,
+        openingBoot: this.openingBoot || this.btReconnecting || this.seekLoading || this.playlistBusy || this.engineSwitchPending || this.retryInFlight,
         bufferedMs: this.bufferedMs,
         bufferSpeedText: this.bufferSpeedText,
         infoLine: this.infoLine,

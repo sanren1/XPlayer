@@ -77,13 +77,26 @@ export struct FloatingSidebar {
 
   @Builder
   private continueRow(item: SidebarEntry) {
-    ListRow({
-      symbol: $r('sys.symbol.clock_fill'),
-      title: item.title,
-      detail: this.openingContinueId === item.id ? '准备中 · 再点取消' : item.detail, badge: item.badge ?? '', thumbPath: item.thumbPath, progress: item.progress ?? 0, thumbWidth: 48,
-      selected: false,
-      onTap: () => this.onOpenContinue(item.id)
-    })
+    Row() {
+      ListRow({
+        symbol: $r('sys.symbol.clock_fill'),
+        title: item.title,
+        detail: this.openingContinueId === item.id ? '准备中 · 再点取消' : item.detail, badge: item.badge ?? '', thumbPath: item.thumbPath, progress: item.progress ?? 0, thumbWidth: 48,
+        selected: false,
+        onTap: () => this.onOpenContinue(item.id)
+      })
+      .layoutWeight(1)
+      if (this.openingContinueId === item.id) {
+        LoadingProgress()
+          .width(16)
+          .height(16)
+          .color(Tokens.accent)
+          .margin({ right: Tokens.space3 })
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -166,7 +179,7 @@ export struct FloatingSidebar {
                 }
               }
             }, (item: SidebarEntry) =>
-              `${item.id}|${item.title}|${item.detail ?? ''}|${item.badge ?? ''}|${item.thumbPath ?? ''}|${Math.round((item.progress ?? 0) * 100)}|${item.removable !== false}`)
+              `${item.id}|${item.title}|${item.detail ?? ''}|${item.badge ?? ''}|${item.thumbPath ?? ''}|${Math.round((item.progress ?? 0) * 100)}|${item.removable !== false}|${this.openingContinueId === item.id ? 1 : 0}`)
             if ((this.showAllContinue || this.continueItems.length <= 3) &&
               this.continueItems.some((item: SidebarEntry): boolean => item.removable !== false)) {
               ListItem() {

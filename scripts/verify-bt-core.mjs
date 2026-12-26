@@ -809,5 +809,42 @@ console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wi
   assert.match(session, /selectFiles\(this\.taskId, selected, true\);[\s\S]*?state === 'checking'/);
   assert.ok(read('ets/components/bt/BtBufferDialog.ets').includes('正在校验本地缓存 ${pct}%…'),
     'BtBufferDialog.ets must display checking percentage');
+
+  // Batch 4: seek backward probe tolerance, BT_RANGE_SUPERSEDED retry, and reconnect flow
+  for (const tokenStr of ['BackwardProbeTolerancePieces', 'ReconnectTask', 'reconnectTask', 'clear_peers()']) {
+    assert.ok(cpp.includes(tokenStr), `torrent_napi.cpp must contain ${tokenStr}`);
+  }
+  assert.ok(torrentDts.includes('export function reconnectTask('),
+    'libxplayer_torrent/index.d.ts must export reconnectTask');
+  const rangeCoreSrc = read('ets/media/ReadOnlyRangeProxyCore.ts');
+  assert.ok(rangeCoreSrc.includes('resetCache(): void'),
+    'ReadOnlyRangeProxyCore.ts must expose resetCache()');
+  assert.ok(read('ets/media/LoopbackWebDavRangeProxy.ets').includes('resetCache(): void'),
+    'LoopbackWebDavRangeProxy.ets must expose resetCache()');
+  assert.ok(proxy.includes('resetCache(): void'),
+    'LoopbackBtRangeProxy.ets must expose resetCache()');
+  assert.ok(session.includes('reconnectTask') && session.includes('reconnect('),
+    'BtStreamSession.ets must wire reconnectTask and reconnect()');
+  assert.ok(player.includes('btReconnecting') && player.includes('btPlayback.reconnect('),
+    'PlayerPage.ets must manage btReconnecting and call btPlayback.reconnect()');
+  assert.ok(mpvEngineSrc.includes('reconnect_on_http_error=502,503'),
+    'MpvPlayerEngine.ets must enable reconnect_on_http_error=502,503');
+
+  let supersededCalls = 0;
+  const retryProxy = new ReadOnlyRangeProxyCore({
+    size: 256,
+    readAt: async ({ offset, length }) => {
+      supersededCalls += 1;
+      if (supersededCalls === 1) throw new Error('BT_RANGE_SUPERSEDED');
+      return Uint8Array.from({ length }, (_, i) => (offset + i) & 0xff).buffer;
+    },
+    close: async () => {}
+  }, token, { btStream: true });
+  const retryReply = await retryProxy.handleRequest(req('0-15'));
+  assert.match(decode(retryReply), /^HTTP\/1\.1 206 /, 'BT_RANGE_SUPERSEDED must retry instead of returning 502');
+  assert.equal(supersededCalls, 2, 'BT_RANGE_SUPERSEDED should succeed on second attempt');
+  assert.deepEqual([...retryReply.slice(-4)], [12, 13, 14, 15]);
+  await retryProxy.close();
+
   console.log('PASS: BT continue trackers, prefetch epoch jump abort, and native/engine contracts.');
 }

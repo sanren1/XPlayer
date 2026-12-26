@@ -86,6 +86,10 @@ export class LoopbackWebDavRangeProxy {
     return this.core?.getLastReadOffset() ?? 0;
   }
 
+  resetCache(): void {
+    this.core?.resetCache();
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;

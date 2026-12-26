@@ -1,3 +1,4 @@
+import { UIUtils } from '@kit.ArkUI';
 import { TouchFeedback } from '../TouchFeedback';
 import { common } from '@kit.AbilityKit';
 import type { MediaItem } from '../../media/MediaItem';
@@ -254,7 +255,7 @@ export struct BtBrowseContent {
   @State private discoveryPage: number = 1;
   @State private discoveryLoadingMore: boolean = false;
   @State private discoveryHasMore: boolean = false;
-  @State private snapshotVersion: number = 0;
+  @Provide('ownedSnapshotVersion') private snapshotVersion: number = 0;
   @State private subBarVisible: boolean = true;
 
   @State private selectedSites: Array<BtSiteId> = [];
@@ -297,13 +298,24 @@ export struct BtBrowseContent {
   private addLinkDialog: CustomDialogController | undefined;
   private bufferDialog: CustomDialogController | undefined;
   private targetDialog: CustomDialogController | undefined;
+  private initSessionTimer: number = -1;
+  private cachedFilteredRef: Array<BtResourceItem> | undefined = undefined;
+  private cachedFilteredKey: string = '';
+  private cachedFilteredList: Array<BtMergedResourceItem> = [];
+  private cachedDiscoveryRef: Array<DiscoveryWorkItem> | undefined = undefined;
+  private cachedDiscoveryKey: string = '';
+  private cachedDiscoveryList: Array<DiscoveryWorkItem> = [];
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
 
   aboutToAppear(): void {
     this.alive = true;
     this.barHeight = this.topInset + Tokens.space3 + (this.narrow ? HEADER_VP * 2 + Tokens.space2 : HEADER_VP) + 48;
     const cacheDir: string = this.context().cacheDir;
-    try { torrentNapi.initSession(cacheDir); } catch (_) {}
+    this.initSessionTimer = setTimeout((): void => {
+      this.initSessionTimer = -1;
+      if (!this.alive) return;
+      try { torrentNapi.initSession(cacheDir); } catch (_) {}
+    }, 150);
     void TrackerListService.forCache(cacheDir).getTrackers(this.trackerUrl).catch((): void => {});
     void trimBtStreamCache(cacheDir, this.cacheLimitMb * 1024 * 1024).catch((): void => {});
     void this.bootstrap();
@@ -357,6 +369,10 @@ export struct BtBrowseContent {
 
   aboutToDisappear(): void {
     this.alive = false;
+    if (this.initSessionTimer >= 0) {
+      clearTimeout(this.initSessionTimer);
+      this.initSessionTimer = -1;
+    }
     this.queryId += 1;
     this.discoveryQueryId += 1;
     this.filesDialog?.close();
@@ -611,8 +627,18 @@ export struct BtBrowseContent {
   }
 
   private displayedDiscoveryItems(): Array<DiscoveryWorkItem> {
-    if (this.ownedFilter === 'all') return this.discoveryItems;
-    return this.discoveryItems.filter((work: DiscoveryWorkItem): boolean => this.badgeFor(work) !== 'none');
+    const rawDiscovery: Array<DiscoveryWorkItem> = UIUtils.getTarget(this.discoveryItems);
+    const key: string = `${this.ownedFilter}|${this.snapshotVersion}`;
+    if (this.cachedDiscoveryRef === rawDiscovery && this.cachedDiscoveryKey === key) {
+      return this.ownedFilter === 'all' ? this.discoveryItems : this.cachedDiscoveryList;
+    }
+    const result: Array<DiscoveryWorkItem> = this.ownedFilter === 'all'
+      ? rawDiscovery
+      : rawDiscovery.filter((work: DiscoveryWorkItem): boolean => this.badgeFor(work) !== 'none');
+    this.cachedDiscoveryRef = rawDiscovery;
+    this.cachedDiscoveryKey = key;
+    this.cachedDiscoveryList = result;
+    return this.ownedFilter === 'all' ? this.discoveryItems : result;
   }
 
   private async resolvePoster(path: string): Promise<string | undefined> {
@@ -915,7 +941,12 @@ export struct BtBrowseContent {
   }
 
   private filteredItems(): Array<BtMergedResourceItem> {
-    const raw: Array<BtResourceItem> = this.items.filter((item: BtResourceItem): boolean =>
+    const rawItems: Array<BtResourceItem> = UIUtils.getTarget(this.items);
+    const key: string = `${this.selectedSites.join('\u0001')}|${this.selectedResolutions.join('\u0001')}|${this.selectedSubgroups.join('\u0001')}|${this.sortMode}`;
+    if (this.cachedFilteredRef === rawItems && this.cachedFilteredKey === key) {
+      return this.cachedFilteredList;
+    }
+    const raw: Array<BtResourceItem> = rawItems.filter((item: BtResourceItem): boolean =>
       (this.selectedResolutions.length === 0 ||
         (item.resolution !== undefined && this.selectedResolutions.includes(item.resolution))) &&
       (this.selectedSubgroups.length === 0 ||
@@ -925,11 +956,13 @@ export struct BtBrowseContent {
       .filter((item: BtMergedResourceItem): boolean => this.selectedSites.length === 0 ||
         item.offers.some((offer: BtResourceOffer): boolean => this.selectedSites.includes(offer.sourceId)));
     if (this.sortMode === 'size') {
-      return items.sort((a: BtMergedResourceItem, b: BtMergedResourceItem): number => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+      items.sort((a: BtMergedResourceItem, b: BtMergedResourceItem): number => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+    } else if (this.sortMode === 'seeders') {
+      items.sort((a: BtMergedResourceItem, b: BtMergedResourceItem): number => (b.seeders ?? -1) - (a.seeders ?? -1));
     }
-    if (this.sortMode === 'seeders') {
-      return items.sort((a: BtMergedResourceItem, b: BtMergedResourceItem): number => (b.seeders ?? -1) - (a.seeders ?? -1));
-    }
+    this.cachedFilteredRef = rawItems;
+    this.cachedFilteredKey = key;
+    this.cachedFilteredList = items;
     return items;
   }
 
@@ -1466,6 +1499,7 @@ export struct BtBrowseContent {
                   posterUrl: work.posterUrl,
                   tmdbPosterPath: work.tmdbPosterPath,
                   badge: this.badgeFor(work),
+                  resolveBadge: (): OwnedBadgeKind => this.badgeFor(work),
                   rating: work.rating,
                   year: work.year,
                   resolvePoster: (path: string): Promise<string | undefined> => this.resolvePoster(path),
@@ -1473,7 +1507,7 @@ export struct BtBrowseContent {
                   onTap: (): void => this.openWorkDetail(work)
                 })
               }
-            }, (work: DiscoveryWorkItem): string => `${work.key}:${this.badgeFor(work)}:${this.snapshotVersion}`)
+            }, (work: DiscoveryWorkItem): string => work.key)
           }.width('100%')
           if (this.isPagedDiscoveryBoard() && this.discoveryHasMore && this.ownedFilter === 'all') {
             Row() {

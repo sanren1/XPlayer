@@ -46,6 +46,10 @@ export class LoopbackBtRangeProxy {
     return this.server.getLastReadOffset();
   }
 
+  resetCache(): void {
+    this.server.resetCache();
+  }
+
   close(): Promise<void> {
     return this.server.close();
   }

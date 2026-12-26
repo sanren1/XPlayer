@@ -892,6 +892,8 @@ int64_t AdaptiveAheadBytes(int64_t fileSize)
     return std::clamp<int64_t>(fileSize / 10, minAhead, maxAhead);
 }
 
+constexpr int BackwardProbeTolerancePieces = 8;
+
 lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, Range range,
     lt::piece_index_t& last)
 {
@@ -912,6 +914,7 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
     int prevTopFirst = -1;
     int prevTopLast = -1;
     bool isSeek = false;
+    bool isBackwardProbe = false;
     bool isCompanionAuxFile = false;
     if (!isSmallTailProbe) {
         std::lock_guard<std::mutex> lock(task.deadlineMutex);
@@ -920,7 +923,7 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
         } else {
             if (task.lastFile >= lt::file_index_t{0}) {
                 isSeek = task.lastFile != range.file ||
-                    firstIdx < task.lastFirstPiece ||
+                    firstIdx < task.lastFirstPiece - BackwardProbeTolerancePieces ||
                     firstIdx > task.lastEndPiece;
             }
             if (isSeek) {
@@ -928,11 +931,19 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
             }
             prevTopFirst = task.lastTopFirst;
             prevTopLast = task.lastTopLast;
-            task.lastFile = range.file;
-            task.lastFirstPiece = firstIdx;
-            task.lastEndPiece = endIdx;
-            task.lastTopFirst = firstIdx;
-            task.lastTopLast = static_cast<int>(last);
+            if (!isSeek && task.lastFile == range.file && firstIdx < task.lastFirstPiece) {
+                isBackwardProbe = true;
+                task.lastFirstPiece = firstIdx;
+                task.lastEndPiece = std::max(task.lastEndPiece, endIdx);
+                task.lastTopFirst = task.lastTopFirst >= 0 ? std::min(task.lastTopFirst, firstIdx) : firstIdx;
+                task.lastTopLast = std::max(task.lastTopLast, static_cast<int>(last));
+            } else {
+                task.lastFile = range.file;
+                task.lastFirstPiece = firstIdx;
+                task.lastEndPiece = endIdx;
+                task.lastTopFirst = firstIdx;
+                task.lastTopLast = static_cast<int>(last);
+            }
         }
     }
     if (isCompanionAuxFile) {
@@ -942,7 +953,7 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
         }
         return first;
     }
-    if (!isSmallTailProbe && prevTopFirst >= 0 && prevTopLast >= prevTopFirst &&
+    if (!isSmallTailProbe && !isBackwardProbe && prevTopFirst >= 0 && prevTopLast >= prevTopFirst &&
         (prevTopFirst < firstIdx || prevTopLast > endIdx)) {
         const auto st = task.handle.status(lt::torrent_handle::query_pieces);
         for (int p = prevTopFirst; p <= prevTopLast; ++p) {
@@ -1013,7 +1024,28 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
         SetDeadlines(task, *info, range, last);
     }
     if (!allReady) {
-        const uint64_t myGen = task.readGeneration.load(std::memory_order_relaxed);
+        uint64_t myGen = task.readGeneration.load(std::memory_order_relaxed);
+        const int firstIdx = static_cast<int>(first);
+        const int lastIdx = static_cast<int>(last);
+        const auto checkSuperseded = [&]() -> bool {
+            if (isSmallTailProbe) {
+                return false;
+            }
+            if (task.readGeneration.load(std::memory_order_relaxed) == myGen) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(task.deadlineMutex);
+            const uint64_t curGen = task.readGeneration.load(std::memory_order_relaxed);
+            const bool outside = task.lastFile < lt::file_index_t{0} ||
+                task.lastFile != range.file ||
+                lastIdx < task.lastFirstPiece - BackwardProbeTolerancePieces ||
+                firstIdx > task.lastEndPiece;
+            if (outside) {
+                return true;
+            }
+            myGen = curGen;
+            return false;
+        };
         const auto start = Clock::now();
         const auto baseTimeout = std::max(Clock::duration(1s), deadline - start);
         const auto hardCap = baseTimeout >= 45s
@@ -1025,14 +1057,15 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
         auto nextReannounce = start + std::chrono::seconds(8);
         for (;;) {
             bool ready = false;
+            bool superseded = false;
             const auto nowBeforeWait = Clock::now();
             const auto stepDeadline = nowBeforeWait < nextReannounce
                 ? std::min(currentDeadline, nextReannounce)
                 : currentDeadline;
             try {
                 engine.Wait(task, stepDeadline, [&] {
-                    if (!isSmallTailProbe &&
-                        task.readGeneration.load(std::memory_order_relaxed) != myGen) {
+                    if (checkSuperseded()) {
+                        superseded = true;
                         return true;
                     }
                     const auto st = task.handle.status(lt::torrent_handle::query_pieces);
@@ -1043,14 +1076,13 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
                     }
                     return true;
                 });
-                ready = true;
+                ready = !superseded;
             } catch (const char* err) {
                 if (std::strcmp(err, "BT_TIMEOUT") != 0) {
                     throw;
                 }
             }
-            if (!isSmallTailProbe &&
-                task.readGeneration.load(std::memory_order_relaxed) != myGen) {
+            if (superseded || checkSuperseded()) {
                 throw "BT_RANGE_SUPERSEDED";
             }
             if (ready) {
@@ -1527,6 +1559,28 @@ napi_value ResumeTask(const Args& args)
     return nullptr;
 }
 
+napi_value ReconnectTask(const Args& args)
+{
+    const auto task = engine.Find(args.String(args.values[0]));
+    if (!task) {
+        return Value{args.env}.Boolean(false);
+    }
+    {
+        std::lock_guard<std::mutex> lock(task->deadlineMutex);
+        task->lastFile = lt::file_index_t{-1};
+        task->lastFirstPiece = -1;
+        task->lastEndPiece = -1;
+        task->lastTopFirst = -1;
+        task->lastTopLast = -1;
+    }
+    task->readGeneration.fetch_add(1, std::memory_order_relaxed);
+    engine.Wake();
+    task->handle.clear_piece_deadlines();
+    task->handle.clear_peers();
+    engine.ForceReannounce(*task);
+    return Value{args.env}.Boolean(true);
+}
+
 napi_value RemoveTask(const Args& args)
 {
     engine.Remove(args.String(args.values[0]), args.Boolean(args.values[1]));
@@ -1642,6 +1696,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"getStatus", nullptr, Call<GetStatus>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pauseTask", nullptr, Call<PauseTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resumeTask", nullptr, Call<ResumeTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"reconnectTask", nullptr, Call<ReconnectTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"removeTask", nullptr, Call<RemoveTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"shutdownSession", nullptr, Call<ShutdownSession>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"allocatedFileSize", nullptr, Call<AllocatedFileSize>, nullptr, nullptr, nullptr, napi_default, nullptr},
