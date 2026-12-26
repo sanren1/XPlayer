@@ -18,6 +18,7 @@ import { buildPosterDetailPayload, openMediaServerDetail, openPosterDetail } fro
 import { MediaFacts } from '../data/MediaInfoModel';
 import { SettingsPanel } from '../components/settings/SettingsPanel';
 import { BtHomeContent } from '../components/bt/BtBrowseContent';
+import { BtContinueDialogHost } from '../components/bt/BtContinueDialogHost';
 import { applyBtNetworkPreferences, BtStreamPlayback, stopBtPlayerPlayback } from '../media/BtStreamSession';
 import { DocumentViewPickerAdapter } from '../media/DocumentPickerAdapter';
 import { FolderPathListing, LocalFolderRepository, PickedLocalFolder } from '../media/LocalFolderRepository';
@@ -69,7 +70,7 @@ struct HomePage {
   @State private settingsVisible: boolean = false; @State private settingsSplit: boolean = false;
   @State private sheetVisible: boolean = false; @State private sheetMode: ServerSheetMode = 'add';
   @State private sheetServer: SavedServer | undefined = undefined;
-  @State private infoPath: string = ''; @State private posterSnapshot: PosterLayoutSnapshot | undefined = undefined;
+  @State private infoPath: string = ''; @State private posterSnapshot: PosterLayoutSnapshot | undefined = undefined; @State private btContinueItem: UnifiedContinueItem | undefined = undefined;
   private localPoster: PosterLayoutSnapshot | undefined = undefined;
   private readonly settingsStack: NavPathStack = new NavPathStack();
   @State private selectionActive: boolean = false; @State private mediaServerRevision: number = 0;
@@ -139,7 +140,6 @@ struct HomePage {
     this.settingsVisible = false; this.focusSettingsEntry();
     return true;
   }
-
   private async start(): Promise<void> {
     const store: PreferencesStore | undefined = this.prefsStore;
     if (store === undefined) return;
@@ -156,12 +156,10 @@ struct HomePage {
       this.setFolderStatus(folder.uri, (await this.folders.hasActiveReadPermission(folder)) ? 'ready' : 'authorization-lost');
     }
   }
-
   private savedFolders(): Array<SavedLocalFolder> { return this.settings.localFolders ?? []; }
   private savedServers(): Array<SavedServer> { return this.settings.servers ?? []; }
   private startLocation(): BrowseLocation | undefined { return resolveStartLocation(this.settings.lastBrowse, this.savedFolders(), this.savedServers()); }
   private continueList(): Array<UnifiedContinueItem> { return this.settings.rememberPlaybackPosition ? this.recent : []; }
-
   private update(patch: PreferencesPatch): void {
     this.settings = withPreferences(this.settings, patch); applyBtNetworkPreferences(this.context, this.settings, patch);
     this.memory = pruneMemory(this.memory, this.savedFolders(), this.savedServers());
@@ -169,7 +167,6 @@ struct HomePage {
       void this.prefsStore.update((current: AppPreferences): AppPreferences => withPreferences(current, patch), false);
     }
   }
-
   private applySettings(next: AppPreferences): void {
     const reloadHistory: boolean = !this.settings.rememberPlaybackPosition && next.rememberPlaybackPosition;
     this.localPoster = undefined; this.settings = next; this.syncMaterial(); applyBtNetworkPreferences(this.context, this.settings);
@@ -179,7 +176,6 @@ struct HomePage {
   private syncMaterial(): void { publishMaterialPreferences(this.settings.immersiveMaterialEnabled ?? true, this.settings.immersiveMaterialLevel ?? 'adaptive'); }
   private thumbsCleared(): void { if (this.context === undefined) return; this.loader.invalidate(this.context.cacheDir); void this.loadHistory(); this.loadMediaInfo(); }
   private localTransfersChanged(): void { void this.loadHistory(); this.countFolders(); if (this.location?.kind === 'local') { this.listedRootId = ''; this.openPath(this.location.path, true); } }
-
   private async loadHistory(): Promise<void> {
     if (this.context === undefined || this.historyStore === undefined || this.browser.progressStore === undefined) return;
     const g: number = ++this.historyGen;
@@ -196,7 +192,6 @@ struct HomePage {
     const next: Array<SavedLocalFolder> | undefined = withFolderStatus(this.savedFolders(), uri, status);
     if (next !== undefined) this.update({ localFolders: next });
   }
-
   private docked(): boolean { return this.windowWidth >= Tokens.dockBreakpointVp && this.windowHeight <= this.windowWidth; } // portrait is narrow
   private ownsTopFade(): boolean { return this.btSection !== undefined ||
     (this.location !== undefined && (this.docked() || memoryOf(this.memory, this.narrowTab) !== undefined)); }
@@ -293,7 +288,6 @@ struct HomePage {
     }
     this.refreshView();
   }
-
   private serverFail(message: string): void {
     if (this.posterSnapshot !== undefined) { this.offlinePoster = true; return; } this.message = message; this.status = 'error';
   }
@@ -305,12 +299,10 @@ struct HomePage {
       this.token += 1; this.loader.reset(); this.location = undefined;
     } else void this.open(start);
   }
-
   private openPath(path: string, forceRefresh: boolean = false): void {
     const loc: BrowseLocation | undefined = this.location;
     if (loc !== undefined) void this.open({ kind: loc.kind, rootId: loc.rootId, path: loc.kind === 'server' && path === '' ? '/' : path }, forceRefresh);
   }
-
   private async refreshCurrentLocation(): Promise<void> {
     const loc: BrowseLocation | undefined = this.location;
     if (loc === undefined || this.refreshing || !this.isBrowsing(loc)) return;
@@ -402,7 +394,7 @@ struct HomePage {
   }
   private continueRevision: number = 0;
   private openContinue(id: string): void {
-    if (this.openingVideoKey === id) { this.continueRevision++; this.openingVideoKey = ''; return; }
+    if (this.openingVideoKey === id) { if (this.btContinueItem?.id !== id) { this.continueRevision++; this.openingVideoKey = ''; } return; }
     const item: UnifiedContinueItem | undefined = this.continueList().find((row: UnifiedContinueItem): boolean => row.id === id);
     if (item === undefined || this.context === undefined || this.browser.progressStore === undefined || !this.beginNetworkOpening(id)) return;
     const token: number = this.token, revision: number = this.narrowInteractionRevision;
@@ -411,6 +403,7 @@ struct HomePage {
     const done = (): void => { if (request === this.continueRevision) this.openingVideoKey = ''; };
     if (item.localUri !== undefined) void localContinueRoute(this.context, this.folders, this.settings, { id, uri: item.localUri, title: item.title },
       this.recordFor(id), this.localBase, this.localPaths).then((route: PlayerRouteParams): void => { if (active()) this.push(route); }).finally(done);
+    else if (item.sourceKind === 'bt') this.btContinueItem = item;
     else void openRemoteContinue(this.getUIContext(), this.context, item, this.settings, this.browser.progressStore,
       active, (): void => this.loader.reset(), (): void => this.removeContinue(id), (): void => this.openContinue(id)).finally(done);
   }
@@ -422,7 +415,6 @@ struct HomePage {
   private clearContinue(): void {
     if (this.recent.length > 0 && this.context !== undefined && this.historyStore !== undefined && this.browser.progressStore !== undefined) void clearContinueItems(this.recent.slice(), this.context, this.historyStore, this.browser.progressStore).then(() => this.loadHistory()).catch((): void => this.getUIContext().getPromptAction().showToast({ message: '无法清除播放记录，请重试' }));
   }
-
   private openPosterDetailPage(group: PosterGroup, match: PosterMatch | undefined, posterFile?: string): void {
     const loc: BrowseLocation | undefined = this.location; if (loc === undefined) return;
     const token: number = this.token;
@@ -512,7 +504,6 @@ struct HomePage {
     if (this.location !== undefined && this.location.rootId === id) this.reresolve();
     if (this.context !== undefined) void PosterLayoutCache.of(this.context.cacheDir).clearRoot(id);
   }
-
   private focusSettingsEntry(): void { focusEntry(this.getUIContext(), SETTINGS_ENTRY_ID); }
   @Builder
   private folderContent(topInset: number, bottomInset: number, narrow: boolean) {
@@ -617,6 +608,11 @@ struct HomePage {
         onBtChange: (patch: PreferencesPatch): void => this.update(patch), onClosed: () => this.focusSettingsEntry(), onHistoryCleared: () => { void this.loadHistory(); }, onThumbsCleared: () => this.thumbsCleared() })
       if (this.infoPath !== '') { FileInfoDialog({ path: this.infoPath, facts: infoFacts(this.view.videos, this.infoPath, this.location?.kind === 'local', this.loader.facts, (p: string): string => this.mediaIdFor(p)), onClose: () => { this.infoPath = ''; } }) }
       if (this.sheetVisible) { ServerSheet({ mode: this.sheetMode, initial: this.sheetServer, onSaved: (server: SavedServer) => this.serverSaved(server), onDeleted: (id: string) => this.serverDeleted(id), onTest: testServer, onClose: () => { this.sheetVisible = false; }, onBackHandlerChanged: (handler) => { this.sheetBack = handler; } }) }
+      if (this.btContinueItem !== undefined && this.context !== undefined) {
+        BtContinueDialogHost({ item: this.btContinueItem, hostContext: this.context, settings: this.settings,
+          onBeforePush: (): void => this.loader.reset(), onDone: (): void => { this.btContinueItem = undefined; this.openingVideoKey = ''; },
+          onRemove: (): void => { const target = this.btContinueItem; if (target !== undefined) this.removeContinue(target.id); } })
+      }
     }
     .width('100%').height('100%').backgroundColor(Tokens.bg)
     .opacity(this.started ? 1 : 0).scale({ x: this.started ? 1 : 0.985, y: this.started ? 1 : 0.985 })

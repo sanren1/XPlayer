@@ -19,7 +19,7 @@ const surface = glass.slice(glass.indexOf('export struct GlassSurface'));
 const material = surface.slice(surface.indexOf('private activeMaterial('), surface.indexOf('private resolvedBg('));
 assert.match(material, /this\.dialogPanel[^\n]*return undefined/);
 assert.match(surface, /this\.dialogPanel && canUseMaterial\(this\.materialEnabled, this\.materialLevel\)/);
-assert.match(surface, /if \(this\.dialogPanel\)[\s\S]*?backgroundColor\(this\.dialogFrosted\(\) \? Tokens\.dialogTint : Tokens\.panel\)\s*\.backdropBlur\(this\.dialogFrosted\(\) \? [1-9]\d* : 0\)/);
+assert.match(surface, /if \(this\.dialogPanel\)[\s\S]*?backgroundColor\(this\.dialogFrosted\(\) \? Tokens\.dialogTint : Tokens\.panel\)\s*\.backgroundBlurStyle\(this\.dialogFrosted\(\) \? mapGlassBlurStyle\(this\.materialLevel\) : BlurStyle\.NONE\)\s*\.border\(this\.dialogFrosted\(\) \? \{ width: 0\.8, color: \$r\('app\.color\.xp_glass_edge'\) \} : undefined\)\s*\.borderRadius\(this\.radius\)\s*\.clip\(true\)/);
 assert.doesNotMatch(surface.slice(surface.lastIndexOf('} else {')), /backgroundBlurStyle|backgroundEffect/, 'no blur on fallback surfaces');
 assert.match(glass, /export struct DialogCloseButton[\s\S]*?TouchLightButton\([\s\S]*?sys\.symbol\.xmark'/);
 for (const src of [shell, rd('components/home/ServerSheet.ets'), rd('components/settings/SettingsPanel.ets'),
@@ -83,7 +83,8 @@ assert.match(panel, /this\.apiUrlDialog = new CustomDialogController\(/);
 assert.match(panel, /this\.apiUrlDialog\.open\(\)/);
 assert.match(panel, /this\.imageUrlDialog = new CustomDialogController\(/);
 assert.match(panel, /this\.imageUrlDialog\.open\(\)/);
-assert.match(shell, /constraintSize\(\{ maxWidth: 460, maxHeight: '80%' \}\)/);
+assert.match(shell, /maxPanelWidth:\s*number\s*=\s*460/);
+assert.match(shell, /\.constraintSize\(\{\s*maxWidth:\s*this\.maxPanelWidth,\s*maxHeight:\s*'80%'\s*\}\)/);
 assert.match(shell, /width\('92%'\)/);
 assert.doesNotMatch(panel + rd('components/home/FolderContent.ets'), /customStyle: true,\s*width: \d+/, 'panel limits its own width');
 for (const [n, s] of [['key', key], ['url', url], ['rematch', rd('components/home/RematchDialog.ets')]]) {

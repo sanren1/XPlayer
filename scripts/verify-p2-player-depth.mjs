@@ -15,7 +15,7 @@ const menus = read('components/player/PlayerAnchorMenus.ets');
 assert.match(menus, /-500ms[\s\S]*?\+500ms/);
 assert.match(menus, /字幕位置/);
 assert.match(menus, /覆盖 ASS 样式/);
-assert.match(menus, /GB18030/);
+assert.match(read('components/settings/pages/SubtitlesSettingsPage.ets'), /GB18030/);
 assert.match(menus, /PlayerAudioMenu[\s\S]*?音频夜间模式/);
 
 const page = read('pages/PlayerPage.ets');

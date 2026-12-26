@@ -16,7 +16,15 @@ interface AvPlayerListeners {
   readonly stateChange: (state: string) => void;
   readonly timeUpdate: (positionMs: number) => void;
   readonly durationUpdate: (durationMs: number) => void;
+  readonly bufferingUpdate: (infoType: media.BufferingInfoType, value: number) => void;
   readonly error: (error: BusinessError) => void;
+}
+
+let activeAvEngine: AvPlayerEngine | undefined = undefined;
+
+export function readActiveAvBufferedMs(positionMs: number, durationMs: number): number {
+  if (activeAvEngine === undefined) return 0;
+  return activeAvEngine.readBufferedPositionMs(positionMs, durationMs);
 }
 
 interface EngineUpdatePatch {
@@ -45,9 +53,16 @@ export class AvPlayerEngine implements PlayerEngine {
   private released: boolean = false;
   private surfaceId: string = '';
   private volumeRatio: number = 1;
+  private cachedDurationMs: number = 0;
 
   constructor(surfaceId?: string) {
     if (surfaceId !== undefined) this.surfaceId = surfaceId;
+  }
+
+  readBufferedPositionMs(positionMs: number, durationMs: number): number {
+    if (this.released || this.player === undefined || durationMs <= 0 || this.cachedDurationMs <= 0) return 0;
+    const basePos: number = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
+    return Math.min(durationMs, Math.max(0, basePos + this.cachedDurationMs));
   }
 
   setSurfaceId(surfaceId: string): void {
@@ -63,6 +78,7 @@ export class AvPlayerEngine implements PlayerEngine {
     if (this.released) throw new Error('AVPlayer engine has been released');
     if (this.player !== undefined) throw new Error('AVPlayer engine already has an open session');
     this.source = source;
+    this.cachedDurationMs = 0;
     const generation: number = ++this.openGeneration;
     recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_OPEN',
       engine: 'avplayer', state: 'opening', controllerGeneration: generation });
@@ -74,6 +90,7 @@ export class AvPlayerEngine implements PlayerEngine {
         throw new Error('AVPLAYER_OPEN_STALE');
       }
       this.player = player;
+      activeAvEngine = this;
       const listeners: AvPlayerListeners = {
         stateChange: (state: string): void => this.onStateChange(player, generation, state),
         timeUpdate: (positionMs: number): void => {
@@ -82,12 +99,19 @@ export class AvPlayerEngine implements PlayerEngine {
         durationUpdate: (durationMs: number): void => {
           if (this.isCurrent(player, generation)) this.publish({ phase: this.phaseFor(player.state), durationMs });
         },
+        bufferingUpdate: (infoType: media.BufferingInfoType, value: number): void => {
+          if (!this.isCurrent(player, generation)) return;
+          if (infoType === media.BufferingInfoType.CACHED_DURATION && Number.isFinite(value) && value >= 0) {
+            this.cachedDurationMs = Math.round(value);
+          }
+        },
         error: (_error: BusinessError): void => this.failOpenOrReport(generation, 'AVPLAYER_USE_MPV_RETRY')
       };
       this.listeners = listeners;
       player.on('stateChange', listeners.stateChange);
       player.on('timeUpdate', listeners.timeUpdate);
       player.on('durationUpdate', listeners.durationUpdate);
+      player.on('bufferingUpdate', listeners.bufferingUpdate);
       player.on('error', listeners.error);
       const openPromise: Promise<void> = new Promise<void>((resolve: () => void, reject: (error: Error) => void): void => {
         this.pendingOpenResolve = resolve;
@@ -106,6 +130,8 @@ export class AvPlayerEngine implements PlayerEngine {
       await openPromise;
       void this.refreshInputFacts(source.media.uri, generation);
     } catch (error) {
+      this.cachedDurationMs = 0;
+      if (activeAvEngine === this) activeAvEngine = undefined;
       this.rejectPendingOpen(error);
       throw error instanceof Error ? error : new Error('AVPLAYER_OPEN_FAILED');
     }
@@ -191,6 +217,8 @@ export class AvPlayerEngine implements PlayerEngine {
   async release(): Promise<void> {
     if (this.released) return;
     this.released = true;
+    this.cachedDurationMs = 0;
+    if (activeAvEngine === this) activeAvEngine = undefined;
     recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_RELEASE',
       engine: 'avplayer', state: 'released', controllerGeneration: this.openGeneration });
     this.openGeneration += 1;
@@ -203,9 +231,13 @@ export class AvPlayerEngine implements PlayerEngine {
       player.off('stateChange', listeners.stateChange);
       player.off('timeUpdate', listeners.timeUpdate);
       player.off('durationUpdate', listeners.durationUpdate);
+      player.off('bufferingUpdate', listeners.bufferingUpdate);
       player.off('error', listeners.error);
       try {
-        if (player.state !== 'idle' && player.state !== 'released') await player.reset();
+        if (player.state !== 'idle' && player.state !== 'released') {
+          this.cachedDurationMs = 0;
+          await player.reset();
+        }
       } catch (_) {
         // Release remains best-effort; the state boundary is still closed.
       }

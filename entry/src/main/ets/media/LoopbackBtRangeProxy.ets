@@ -1,9 +1,11 @@
-import torrentNapi from 'libxplayer_torrent.so';
+import torrentNapi, { TorrentStatus } from 'libxplayer_torrent.so';
+import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
+import type { DiagnosticReason } from '../diagnostics/DiagnosticLogModel';
 import type { ReadOnlyNetworkRange } from './ReadOnlyNetworkSource';
 import { LoopbackWebDavRangeProxy } from './LoopbackWebDavRangeProxy';
 
-const BT_RANGE_TIMEOUT_MS: number = 25_000;
-const BT_PROXY_BUFFER_BYTES: number = 12 * 1024 * 1024;
+const BT_RANGE_TIMEOUT_MS: number = 30_000;
+const BT_PROXY_BUFFER_BYTES: number = 24 * 1024 * 1024;
 const BT_PROXY_CHUNK_BYTES: number = 1024 * 1024;
 
 export class LoopbackBtRangeProxy {
@@ -12,10 +14,36 @@ export class LoopbackBtRangeProxy {
   start(taskId: string, fileIndex: number, size: number): Promise<string> {
     return this.server.startFile({
       size,
-      readAt: (range: ReadOnlyNetworkRange): Promise<ArrayBuffer> =>
-        torrentNapi.readFileRange(taskId, fileIndex, range.offset, range.length, BT_RANGE_TIMEOUT_MS),
+      readAt: async (range: ReadOnlyNetworkRange): Promise<ArrayBuffer> => {
+        try {
+          return await torrentNapi.readFileRange(taskId, fileIndex, range.offset, range.length, BT_RANGE_TIMEOUT_MS);
+        } catch (err) {
+          const st: TorrentStatus | undefined = torrentNapi.getStatus(taskId);
+          const msg: string = err instanceof Error ? err.message : '';
+          const reasonCode: DiagnosticReason | undefined =
+            (msg.includes('BT_NO_PEERS') || msg.includes('BT_BUFFER_STALLED') || msg.includes('BT_TIMEOUT'))
+              ? 'timeout'
+              : undefined;
+          recordDiagnostic({
+            level: 'warn',
+            category: 'network',
+            eventCode: 'NETWORK_ERROR',
+            protocol: 'bt',
+            state: 'error',
+            platformCode: st?.listPeers ?? -1,
+            quantity: st?.numPeers ?? -1,
+            secondaryQuantity: st !== undefined ? Math.round(st.downloadRate / 1024) : -1,
+            reasonCode
+          });
+          throw (err instanceof Error ? err : new Error('BT_READ_FAILED'));
+        }
+      },
       close: (): Promise<void> => Promise.resolve()
     }, { btStream: true, bufferBytes: BT_PROXY_BUFFER_BYTES, chunkBytes: BT_PROXY_CHUNK_BYTES });
+  }
+
+  getLastReadOffset(): number {
+    return this.server.getLastReadOffset();
   }
 
   close(): Promise<void> {

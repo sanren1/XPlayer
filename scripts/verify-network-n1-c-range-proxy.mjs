@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ReadOnlyRangeProxyCore } from '../entry/src/main/ets/media/ReadOnlyRangeProxyCore.ts';
+import { MAX_RANGE_PROXY_CONNECTIONS, ReadOnlyRangeProxyCore } from '../entry/src/main/ets/media/ReadOnlyRangeProxyCore.ts';
 
 const root = new URL('../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), 'utf8');
@@ -134,7 +134,7 @@ const blockedCore = new ReadOnlyRangeProxyCore({
   readAt: async () => new Promise((resolve) => { finishReads.push(resolve); }),
   close: async () => undefined
 }, capability);
-const pending = Array.from({ length: 4 }, () => blockedCore.handleRequest(
+const pending = Array.from({ length: MAX_RANGE_PROXY_CONNECTIONS }, () => blockedCore.handleRequest(
   `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-0\r\n\r\n`));
 await Promise.resolve();
 assert.match(decode(await blockedCore.handleRequest(

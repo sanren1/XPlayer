@@ -1,4 +1,6 @@
 import { parseAnitomy } from './AnitomyParser.ts';
+import { parseBtQualityTags, withBtQualitySeeders } from './BtQualityModel.ts';
+import type { BtQualityTags } from './BtQualityModel.ts';
 import { sanitizeBtTrackerUrl } from './TrackerListModel.ts';
 
 export type BtSiteId = string;
@@ -19,6 +21,9 @@ export interface BtResourceItem {
   readonly magnetUrl?: string;
   readonly torrentUrl?: string;
   readonly detailUrl?: string;
+  readonly fileIdx?: number;
+  readonly exactMatch?: boolean;
+  readonly qualityTags?: BtQualityTags;
 }
 
 export interface BtResourceOffer {
@@ -29,6 +34,7 @@ export interface BtResourceOffer {
   readonly sizeBytes?: number;
   readonly seeders?: number;
   readonly pubDateMs?: number;
+  readonly fileIdx?: number;
 }
 
 export interface BtMergedResourceItem {
@@ -41,6 +47,9 @@ export interface BtMergedResourceItem {
   readonly sizeBytes?: number;
   readonly seeders?: number;
   readonly pubDateMs?: number;
+  readonly fileIdx?: number;
+  readonly exactMatch?: boolean;
+  readonly qualityTags?: BtQualityTags;
   readonly offers: Array<BtResourceOffer>;
 }
 
@@ -235,15 +244,18 @@ function parseItems(xml: string, baseUrl: string, site: BtSiteId, sourceName?: s
     const seeders: number | undefined = Number.isSafeInteger(parsedSeeders) && parsedSeeders >= 0 ? parsedSeeders : undefined;
     const part: number | undefined = parsed.episode;
     const last: number | undefined = parsed.episodeEnd;
+    const resolution: string | undefined = parsed.resolution?.toLowerCase();
+    const qualityTags: BtQualityTags = parseBtQualityTags(title, resolution, seeders);
     items.push({
       id, site, sourceName, infoHash: hash, title, subgroup: parsed.releaseGroup ?? (raw.author.trim() || undefined),
-      resolution: parsed.resolution?.toLowerCase(),
+      resolution,
       episodeLabel: part === undefined ? undefined : last === undefined ? String(part) : part + '–' + last,
       sizeBytes: Number.isSafeInteger(size) && size > 0 ? size : undefined,
       seeders,
       pubDateMs: Number.isFinite(date) ? date : undefined,
       magnetUrl: magnet ?? (hash === undefined ? undefined : 'magnet:?xt=urn:btih:' + hash),
-      torrentUrl, detailUrl: httpsLink(raw.link, baseUrl)
+      torrentUrl, detailUrl: httpsLink(raw.link, baseUrl),
+      qualityTags
     });
   }
   return items;
@@ -271,6 +283,10 @@ function maxOptionalCount(current: number | undefined, candidate: number | undef
   return candidate > current ? candidate : current;
 }
 
+function validFileIdx(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array<BtMergedResourceItem> {
   const merged: Map<string, BtMergedResourceItem> = new Map();
   for (const item of items) {
@@ -281,19 +297,30 @@ export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array
       normalizeResourceText(item.title), normalizeResourceText(item.subgroup),
       normalizeResourceText(item.episodeLabel), normalizeResourceText(item.resolution)
     ]);
+    const itemFileIdx: number | undefined = validFileIdx(item.fileIdx);
+    const itemExactMatch: boolean | undefined = item.exactMatch === true ? true : undefined;
+    const itemQualityTags: BtQualityTags = item.qualityTags ?? parseBtQualityTags(item.title, item.resolution, item.seeders);
     let group: BtMergedResourceItem | undefined = merged.get(key);
     if (group === undefined) {
       group = {
         key, infoHash, title: item.title, subgroup: item.subgroup, resolution: item.resolution,
         episodeLabel: item.episodeLabel, sizeBytes: item.sizeBytes, seeders: item.seeders,
-        pubDateMs: item.pubDateMs, offers: []
+        pubDateMs: item.pubDateMs, fileIdx: itemFileIdx, exactMatch: itemExactMatch,
+        qualityTags: itemQualityTags, offers: []
       };
       merged.set(key, group);
     } else if (infoHash !== undefined) {
       const sizeBytes: number | undefined = group.sizeBytes ?? item.sizeBytes;
       const pubDateMs: number | undefined = group.pubDateMs ?? item.pubDateMs;
       const seeders: number | undefined = maxOptionalCount(group.seeders, item.seeders);
-      if (sizeBytes !== group.sizeBytes || pubDateMs !== group.pubDateMs || seeders !== group.seeders) {
+      const fileIdx: number | undefined = group.fileIdx ?? itemFileIdx;
+      const exactMatch: boolean | undefined = (group.exactMatch === true || itemExactMatch === true) ? true : undefined;
+      const baseTags: BtQualityTags = group.qualityTags ?? itemQualityTags;
+      const qualityTags: BtQualityTags = seeders !== group.seeders
+        ? withBtQualitySeeders(baseTags, group.title, group.resolution, seeders)
+        : baseTags;
+      if (sizeBytes !== group.sizeBytes || pubDateMs !== group.pubDateMs || seeders !== group.seeders ||
+        fileIdx !== group.fileIdx || exactMatch !== group.exactMatch || qualityTags !== group.qualityTags) {
         group = {
           key: group.key,
           infoHash: group.infoHash,
@@ -304,13 +331,23 @@ export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array
           sizeBytes,
           seeders,
           pubDateMs,
+          fileIdx,
+          exactMatch,
+          qualityTags,
           offers: group.offers
         };
         merged.set(key, group);
       }
     } else {
       const seeders: number | undefined = maxOptionalCount(group.seeders, item.seeders);
-      if (seeders !== group.seeders) {
+      const fileIdx: number | undefined = group.fileIdx ?? itemFileIdx;
+      const exactMatch: boolean | undefined = (group.exactMatch === true || itemExactMatch === true) ? true : undefined;
+      const baseTags: BtQualityTags = group.qualityTags ?? itemQualityTags;
+      const qualityTags: BtQualityTags = seeders !== group.seeders
+        ? withBtQualitySeeders(baseTags, group.title, group.resolution, seeders)
+        : baseTags;
+      if (seeders !== group.seeders || fileIdx !== group.fileIdx ||
+        exactMatch !== group.exactMatch || qualityTags !== group.qualityTags) {
         group = {
           key: group.key,
           infoHash: group.infoHash,
@@ -321,6 +358,9 @@ export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array
           sizeBytes: group.sizeBytes,
           seeders,
           pubDateMs: group.pubDateMs,
+          fileIdx,
+          exactMatch,
+          qualityTags,
           offers: group.offers
         };
         merged.set(key, group);
@@ -331,14 +371,33 @@ export function mergeCrossSiteItems(items: ReadonlyArray<BtResourceItem>): Array
       const sourceName: string = item.sourceName ?? (item.site === 'mikan' ? '蜜柑' : item.site === 'dmhy' ? '动漫花园' : item.site);
       group.offers.push({
         sourceId: item.site, sourceName, magnetUrl: item.magnetUrl, torrentUrl: item.torrentUrl,
-        sizeBytes: item.sizeBytes, seeders: item.seeders, pubDateMs: item.pubDateMs
+        sizeBytes: item.sizeBytes, seeders: item.seeders, pubDateMs: item.pubDateMs, fileIdx: itemFileIdx
       });
     }
   }
   const groups: Array<BtMergedResourceItem> = Array.from(merged.values());
-  for (const group of groups) {
+  for (let i: number = 0; i < groups.length; i++) {
+    const group: BtMergedResourceItem = groups[i];
     group.offers.sort((a: BtResourceOffer, b: BtResourceOffer): number =>
       Number(b.torrentUrl !== undefined) - Number(a.torrentUrl !== undefined));
+    const primaryFileIdx: number | undefined = validFileIdx(group.offers[0]?.fileIdx);
+    if (primaryFileIdx !== undefined && primaryFileIdx !== group.fileIdx) {
+      groups[i] = {
+        key: group.key,
+        infoHash: group.infoHash,
+        title: group.title,
+        subgroup: group.subgroup,
+        resolution: group.resolution,
+        episodeLabel: group.episodeLabel,
+        sizeBytes: group.sizeBytes,
+        seeders: group.seeders,
+        pubDateMs: group.pubDateMs,
+        fileIdx: primaryFileIdx,
+        exactMatch: group.exactMatch,
+        qualityTags: group.qualityTags,
+        offers: group.offers
+      };
+    }
   }
   return groups;
 }

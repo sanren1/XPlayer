@@ -262,7 +262,14 @@ struct BtSourceRuleRow {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: '68%' })
-          if (this.factoryId === 'json') {
+          if (this.factoryId === 'stremio') {
+            Text('Stremio')
+              .fontSize(10)
+              .fontColor(Tokens.accent)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor(Tokens.accentSoft)
+          } else if (this.factoryId === 'json') {
             Text('JSON')
               .fontSize(10)
               .fontColor(Tokens.accent)
@@ -427,7 +434,7 @@ export struct BtSettingsPage {
       this.subscriptions = subscriptions;
       this.customSites = customSites;
       this.rules = rules.filter((rule: BtSourceRule): boolean =>
-        rule.factoryId === 'rss' || rule.factoryId === 'json');
+        rule.factoryId === 'rss' || rule.factoryId === 'json' || rule.factoryId === 'stremio');
       this.webSourceCount = rules.filter((rule: BtSourceRule): boolean => rule.factoryId === 'web-selector').length;
     } catch (_) {
       if (this.alive) this.getUIContext().getPromptAction().showToast({ message: '无法读取数据源设置' });
@@ -918,7 +925,9 @@ export struct BtSettingsPage {
               isEnabled: rule.supported && !this.updatingSources,
               canEditCategory: !this.updatingSources,
               detail: !rule.supported
-                ? (rule.factoryId === 'json' ? '需要合法 HTTPS 地址与适配器' : '需要 HTTPS RSS 地址')
+                ? (rule.factoryId === 'stremio'
+                  ? '需要合法 HTTPS 插件地址'
+                  : rule.factoryId === 'json' ? '需要合法 HTTPS 地址与适配器' : '需要 HTTPS RSS 地址')
                 : rule.nsfw ? '成人内容' : rule.description,
               onEditCategories: (): void => this.editRuleCategories(rule),
               onToggle: (enabled: boolean): void => {

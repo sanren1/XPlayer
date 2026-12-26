@@ -1,6 +1,7 @@
 import { TouchFeedback } from '../TouchFeedback';
+import { normalizeStremioAddonUrl } from '../../media/BtStremioModel';
 import {
-  BT_JSON_ADAPTERS, BT_SOURCE_CATEGORIES, BtJsonAdapterKind, BtSourceCategory, BtSourceRule,
+  BT_JSON_ADAPTERS, BT_SOURCE_CATEGORIES, BtJsonAdapterKind, BtJsonMapping, BtSourceCategory, BtSourceRule,
   CustomBtSiteOptions, CustomRssSiteUrls, buildRssSearchUrl, normalizeBtSourceCategories,
   normalizeCustomRssSiteUrl
 } from '../../media/BtSubscriptionModel';
@@ -17,6 +18,7 @@ function btCategoryLabel(category: BtSourceCategory): string {
 }
 
 function btAdapterLabel(adapter: BtJsonAdapterKind): string {
+  if (adapter === 'generic') return '通用';
   if (adapter === 'yts') return 'YTS';
   if (adapter === 'eztv') return 'EZTV';
   if (adapter === 'apibay') return 'APIBay (TPB)';
@@ -32,8 +34,9 @@ export struct BtCustomSiteDialog {
   onDelete: () => void = () => {};
   @State private nameInput: string = '';
   @State private urlInput: string = '';
-  @State private factoryId: 'rss' | 'json' = 'rss';
+  @State private factoryId: 'rss' | 'json' | 'stremio' = 'rss';
   @State private jsonAdapter: BtJsonAdapterKind = 'knaben';
+  private jsonMapping: BtJsonMapping | undefined = undefined;
   @State private selectedCategories: Array<BtSourceCategory> = ['other'];
   @State private saving: boolean = false;
   @State private message: string = '';
@@ -44,8 +47,11 @@ export struct BtCustomSiteDialog {
     if (this.editing !== undefined) {
       this.nameInput = this.editing.name;
       this.urlInput = this.editing.searchUrl;
-      this.factoryId = this.editing.factoryId === 'json' ? 'json' : 'rss';
+      this.factoryId = this.editing.factoryId === 'json'
+        ? 'json'
+        : this.editing.factoryId === 'stremio' ? 'stremio' : 'rss';
       this.jsonAdapter = this.editing.jsonAdapter ?? 'knaben';
+      this.jsonMapping = this.editing.jsonMapping;
       const cats: Array<BtSourceCategory> = normalizeBtSourceCategories(this.editing.categories);
       this.selectedCategories = cats.length > 0 ? cats : ['other'];
     }
@@ -54,6 +60,10 @@ export struct BtCustomSiteDialog {
   aboutToDisappear(): void { this.alive = false; }
 
   private normalized(): CustomRssSiteUrls | undefined {
+    if (this.factoryId === 'stremio') {
+      const url: string | undefined = normalizeStremioAddonUrl(this.urlInput);
+      return url !== undefined ? { searchUrl: url, latestUrl: url } : undefined;
+    }
     if (this.factoryId === 'json') {
       const trimmed: string = this.urlInput.trim();
       const latest: string | undefined = buildRssSearchUrl(trimmed, '');
@@ -72,8 +82,12 @@ export struct BtCustomSiteDialog {
   }
 
   private urlPlaceholder(): string {
+    if (this.factoryId === 'stremio') {
+      return 'https://torrentio.strem.fun/manifest.json';
+    }
     if (this.factoryId === 'json') {
-      if (this.jsonAdapter === 'yts') return 'https://yts.lt/api/v2/list_movies.json?query_term={keyword}';
+      if (this.jsonAdapter === 'generic') return 'https://example.com/api/search?q={keyword}';
+      if (this.jsonAdapter === 'yts') return 'https://yts.bz/api/v2/list_movies.json?query_term={keyword}';
       if (this.jsonAdapter === 'eztv') return 'https://eztvx.to/api/get-torrents?limit=50';
       if (this.jsonAdapter === 'apibay') return 'https://apibay.org/q.php?q={keyword}&cat=200';
       return 'https://api.knaben.org/v1';
@@ -89,6 +103,7 @@ export struct BtCustomSiteDialog {
       const options: CustomBtSiteOptions = {
         factoryId: this.factoryId,
         jsonAdapter: this.factoryId === 'json' ? this.jsonAdapter : undefined,
+        jsonMapping: this.factoryId === 'json' ? this.jsonMapping : undefined,
         categories: this.selectedCategories.slice()
       };
       const service: BtSubscriptionService = BtSubscriptionService.forCache(this.cacheDir);
@@ -109,7 +124,7 @@ export struct BtCustomSiteDialog {
     }
   }
 
-  @Builder private protocolCapsule(label: string, kind: 'rss' | 'json') {
+  @Builder private protocolCapsule(label: string, kind: 'rss' | 'json' | 'stremio') {
     Button(label, { type: ButtonType.Capsule, stateEffect: false })
       .attributeModifier(new TouchFeedback(this.getUIContext()))
       .height(34)
@@ -121,6 +136,9 @@ export struct BtCustomSiteDialog {
       .enabled(!this.saving)
       .onClick((): void => {
         this.factoryId = kind;
+        if (this.editing === undefined && kind === 'stremio') {
+          this.selectedCategories = ['movie', 'tv'];
+        }
         this.message = '';
       })
   }
@@ -167,14 +185,17 @@ export struct BtCustomSiteDialog {
     }) {
       Row({ space: Tokens.space2 }) {
         this.protocolCapsule('RSS / Torznab', 'rss')
-        this.protocolCapsule('JSON', 'json')
+        this.protocolCapsule('Stremio 插件', 'stremio')
+        if (this.editing?.factoryId === 'json') {
+          this.protocolCapsule('JSON', 'json')
+        }
       }
       .width('100%')
       .margin({ bottom: Tokens.space2 })
 
-      if (this.factoryId === 'json') {
+      if (this.factoryId === 'json' && this.jsonAdapter !== 'generic') {
         Row({ space: Tokens.space2 }) {
-          ForEach(Array.from(BT_JSON_ADAPTERS), (adapter: BtJsonAdapterKind) => {
+          ForEach(Array.from(BT_JSON_ADAPTERS).filter((a: BtJsonAdapterKind): boolean => a !== 'generic'), (adapter: BtJsonAdapterKind) => {
             this.adapterCapsule(adapter)
           }, (adapter: BtJsonAdapterKind): string => adapter + ':' + (this.jsonAdapter === adapter ? '1' : '0'))
         }
@@ -207,14 +228,18 @@ export struct BtCustomSiteDialog {
       if (this.message.length > 0) {
         Text(this.message).width('100%').padding(Tokens.space2)
           .fontSize(Tokens.fontCaption).fontColor(Tokens.danger)
-      } else if (this.factoryId === 'rss' && this.normalized() !== undefined &&
+      } else if ((this.factoryId === 'rss' || this.factoryId === 'stremio') && this.normalized() !== undefined &&
         this.normalized()!.searchUrl !== this.urlInput.trim()) {
         Text('将保存为：' + this.normalized()!.searchUrl).width('100%').padding(Tokens.space2)
           .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
       } else {
-        Text(this.factoryId === 'json'
-          ? '支持内置 YTS / EZTV / APIBay / Knaben 适配器，仅接受 HTTPS 地址'
-          : '支持标准 HTTPS RSS / Torznab 模板（{keyword}）；Nyaa 可直接粘贴首页')
+        Text(this.factoryId === 'stremio'
+          ? '输入 Stremio 插件 HTTPS 地址或 manifest.json 链接'
+          : this.factoryId === 'json'
+            ? (this.jsonAdapter === 'generic'
+              ? '保留已有声明式 JSON 映射配置，仅接受 HTTPS 地址'
+              : '支持内置 YTS / EZTV / APIBay / Knaben 适配器，仅接受 HTTPS 地址')
+            : '支持标准 HTTPS RSS / Torznab 模板（{keyword}）；Nyaa 可直接粘贴首页')
           .width('100%').padding(Tokens.space2)
           .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
       }

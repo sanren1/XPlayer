@@ -8,7 +8,9 @@ import { window } from '@kit.ArkUI';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { Player } from '@mpv-ohos/mpv-arkts';
 import { MediaItem } from '../media/MediaItem';
-import { BtStreamPlayback, btPlayerPlayback, noteBtPlayerPosition, stopBtPlayerPlayback } from '../media/BtStreamSession';
+import { BtBufferProgressSnapshot, BtStreamPlayback, BtStreamSession, btPlayerPlayback, noteBtPlayerPosition, stopBtPlayerPlayback } from '../media/BtStreamSession';
+import { readActiveAvBufferedMs } from '../player/AvPlayerEngine';
+import { readActiveMpvBufferedMs } from '../player/MpvPlayerEngine';
 import {
   AutoHideBlockers,
   autoNextState,
@@ -49,7 +51,7 @@ import {
 } from '../player/TrackSubtitleModel';
 import { MpvTrackSnapshot, MpvTrackSubtitlePort } from '../player/MpvTrackSubtitlePort';
 import { Anime4kShaderFiles } from '../player/Anime4kShaderFiles';
-import { clearSubtitleFonts, getSubtitleFontsDir, importSubtitleFontWithFamily } from '../player/SubtitleFontFiles';
+import { getSubtitleFontsDir } from '../player/SubtitleFontFiles';
 import { prepareMpvConfigDir } from '../player/MpvConfigFiles';
 import { sampleSystemPerf } from '../player/SystemPerfMonitor';
 import { anime4kLabel } from '../player/Anime4kShaderManager';
@@ -98,6 +100,14 @@ import {
   boostedSliderValue
 } from '../player/PlayerUiModel';
 import { DocumentViewSubtitlePicker } from '../media/DocumentViewSubtitlePicker';
+import {
+  OnlineSubtitleItem,
+  OnlineSubtitleLangFilter,
+  buildDefaultOnlineSubtitleQuery,
+  subtitleLangCodeForOnline
+} from '../media/OnlineSubtitleModel';
+import { OnlineSubtitleSearchResult, OnlineSubtitleService } from '../media/OnlineSubtitleService';
+import { PlaybackSubtitleHint, getPlaybackSubtitleHint } from '../media/PlaybackSubtitleHints';
 import { SubtitleLanguagePreference } from '../data/PreferencesModel';
 import { fileNameOfUri, SiblingAudioFile } from '../media/LocalSubtitleDiscovery';
 import { DocumentViewPickerAdapter } from '../media/DocumentPickerAdapter';
@@ -106,7 +116,7 @@ import { PlaybackHistoryStore } from '../data/PlaybackHistory';
 import { NetworkProgressStore } from '../data/NetworkProgressStore';
 import { PlaybackCheckpointGate, PlaybackHistoryRecord, VideoPlaybackPreferences } from '../data/PlaybackHistoryModel';
 import { resumePositionOf, shouldSavePosition, worthRemembering } from '../data/HomePageModel';
-import { continueFrameKey } from '../data/MediaInfoModel';
+import { continueFrameKey, formatSize } from '../data/MediaInfoModel';
 import { MediaInfoProbe } from '../media/MediaInfoProbe';
 import { PreferencesLoadResult, PreferencesStore } from '../data/Preferences';
 import { FolderTrackEntry, TrackChoice, choiceOf, parentFolderKey, pickTrack } from '../data/FolderTrackModel';
@@ -212,13 +222,22 @@ struct PlayerPage {
   @State private subtitleFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
   @State private subtitlePos: number = 100;
   @State private subtitleAssOverride: boolean = false;
-  @State private subtitleCodepage: string = 'auto';
-  @State private subtitleFontName: string = '';
   @State private secondarySubtitleTrackId: string | null = null;
+  @State private onlineSubQuery: string = '';
+  @State private onlineSubLangFilter: OnlineSubtitleLangFilter = 'all';
+  @State private onlineSubItems: Array<OnlineSubtitleItem> = [];
+  @State private onlineSubLoading: boolean = false;
+  @State private onlineSubError: string = '';
+  @State private onlineSubLoadingId: string = '';
+  @State private onlineSubAppliedIds: Array<string> = [];
+  private onlineSubSearchedOnce: boolean = false;
+  private onlineSubSearchSeq: number = 0;
+  private onlineSubSessionKey: string = '';
   private autoSubtitleGeneration: number = -1;
   private networkSubtitleGeneration: number = -1;
   private shaderFiles: Anime4kShaderFiles | undefined = undefined;
   private statsTimerId: number | undefined = undefined;
+  private onlineBufferTimerId: number | undefined = undefined;
   @State private aspectMode: VideoAspectMode = 'fit';
   @State private audioDelayMs: number = 0;
   @State private mpvAudio: MpvPlaybackAudio = DEFAULT_MPV_PLAYBACK_AUDIO;
@@ -401,6 +420,7 @@ struct PlayerPage {
     this.routePlaylistIndex = route.playlistIndex ?? -1;
     this.routeHasResume = route.resumePositionMs !== undefined;
     this.historyOpenPending = route.historyEntry || this.routeHasResume;
+    if (this.btStream || this.isAnyNetworkLeaseUri(route.media.uri)) this.historyOpenPending = false;
     this.historyRouteError = false;
     this.rememberPlaybackPosition = route.rememberPlaybackPosition;
     this.mediaServerSync.setEnabled(this.rememberPlaybackPosition);
@@ -442,7 +462,6 @@ struct PlayerPage {
         this.showStatsOverlay = loaded.settings.showStatsOverlay ?? false;
         this.subtitleFontSize = loaded.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
         this.subtitleAssOverride = loaded.settings.subtitleAssOverride ?? false;
-        this.subtitleFontName = loaded.settings.subtitleFontName ?? '';
         this.trackCommandPort.setPreferredDecodeMode(this.decodeMode);
         this.trackCommandPort.applySubtitleStyle(loaded.settings);
         this.trackCommandPort.setInterpolation(this.interpolationMode);
@@ -480,6 +499,9 @@ struct PlayerPage {
       this.presentation = snapshot;
       if (this.showStatsOverlay && (previous.phase !== snapshot.phase || previous.engineId !== snapshot.engineId)) {
         this.syncStatsPolling();
+      }
+      if (previous.phase !== snapshot.phase || previous.engineId !== snapshot.engineId) {
+        this.syncOnlineBufferPolling();
       }
       this.syncSystemBars(snapshot.controlsVisible && !snapshot.locked);
       if (this.pageActive && shouldRevealControlsForError(snapshot.phase, snapshot.controlsVisible)) {
@@ -523,6 +545,7 @@ struct PlayerPage {
       this.syncScreenAwake(state);
       if (state.generation !== this.visualGeneration) {
         this.visualGeneration = state.generation;
+        this.stopOnlineBufferPolling();
         this.autoOrientedForMedia = false;
         this.zoomScale = 1;
         this.panX = 0;
@@ -530,6 +553,7 @@ struct PlayerPage {
         this.freeRotateDeg = 0;
         this.cancelActiveSeek();
         this.trackCommandPort.clearSessionExternalSubtitles();
+        this.resetOnlineSubtitles();
         this.abLoopA = -1;
         this.abLoopB = -1;
         this.trackCommandPort.clearAbLoop();
@@ -553,7 +577,7 @@ struct PlayerPage {
         this.lastPipKey = pipKey;
         this.preparePip(state);
       }
-      const metaKey: string = `${state.generation}|${state.engineId ?? ''}|${state.mediaPlaybackInfo.videoWidthPx}x${state.mediaPlaybackInfo.videoHeightPx}|${state.mediaPlaybackInfo.videoCodec}|${state.mediaPlaybackInfo.audioCodec}|${state.mediaPlaybackInfo.videoFrameRateHundredths}|${state.mediaPlaybackInfo.videoBitrateBps}|${state.mediaPlaybackInfo.hdrType}|${state.outputInfo.hardwareDecodeEnabled}|${state.outputInfo.videoOutputPrimaries}`;
+      const metaKey: string = `${state.generation}|${state.engineId ?? ''}|${state.mediaPlaybackInfo.videoWidthPx}x${state.mediaPlaybackInfo.videoHeightPx}|${state.mediaPlaybackInfo.videoCodec}|${state.mediaPlaybackInfo.audioCodec}|${state.mediaPlaybackInfo.videoFrameRateHundredths}|${state.mediaPlaybackInfo.videoBitrateBps}|${state.mediaPlaybackInfo.hdrType}|${state.mediaPlaybackInfo.videoPrimaries}|${state.mediaPlaybackInfo.videoTransfer}|${state.mediaPlaybackInfo.videoMatrix}|${state.mediaPlaybackInfo.dolbyVisionProfile}|${state.outputInfo.hardwareDecodeEnabled}|${state.outputInfo.videoOutputPrimaries}|${state.outputInfo.videoOutputTransfer}|${state.outputInfo.videoOutputMatrix}`;
       if (metaKey !== this.lastMetaKey) {
         this.lastMetaKey = metaKey;
         this.infoLine = formatPlayerInfoLine(state);
@@ -573,6 +597,7 @@ struct PlayerPage {
       }
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) void this.persistNetworkProgress(state).catch((): void => {});
       this.syncMediaServerProgress(state);
+      this.syncOnlineBufferPolling();
       this.syncForegroundMpvState(state);
       if (state.phase === 'error') {
         this.cancelActiveSeek();
@@ -648,6 +673,7 @@ struct PlayerPage {
     this.syncTrackSession(state);
     this.syncForegroundMpvState(state);
     this.syncStatsPolling();
+    this.syncOnlineBufferPolling();
     recordDiagnostic({ level: 'debug', category: 'page', eventCode: 'PAGE_SHOW',
       controllerGeneration: state.generation });
   }
@@ -659,6 +685,7 @@ struct PlayerPage {
     this.autoNext = false;
     this.handleLongPressEnd();
     this.stopStatsPolling();
+    this.stopOnlineBufferPolling();
     this.clearOsdTimer();
     this.cancelActiveSeek();
     if (!this.subtitlePickerInFlight && !this.pipRequested) {
@@ -795,6 +822,7 @@ struct PlayerPage {
       this.noticeClearTimer = undefined;
     }
     this.stopStatsPolling();
+    this.stopOnlineBufferPolling();
     this.captureContinueFrame();
     void this.persistCurrentPlaybackHistory(true);
     if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
@@ -1431,11 +1459,13 @@ struct PlayerPage {
         const generation: number = this.controller.getState().generation;
         setTimeout((): void => {
           if (!this.pageActive || this.routeMedia?.id !== media.id || this.controller.getState().generation !== generation) return;
-          const pos: number = this.controller.getState().positionMs;
+          const st: PlayerState = this.controller.getState();
+          if (this.btStream && st.phase !== 'playing') return;
+          const pos: number = st.positionMs;
           if (pos < Math.max(0, resumeTargetMs - 3000)) {
             void this.controller.seek(resumeTargetMs).catch((): void => {});
           }
-        }, 250);
+        }, this.btStream ? 2500 : 250);
       }
     }).catch((): void => { this.openingBoot = false; });
   }
@@ -1471,6 +1501,8 @@ struct PlayerPage {
         await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
       }
       this.stopMediaServerSync(this.controller.getState());
+      this.stopOnlineBufferPolling();
+      this.resetOnlineSubtitles();
       this.mediaServerSync.reset();
       this.lastMediaServerPhase = '';
       this.lastMediaServerGeneration = -1;
@@ -1696,6 +1728,117 @@ struct PlayerPage {
         void this.controller.play().catch((): void => {});
       }
     });
+  }
+
+  private resetOnlineSubtitles(): void {
+    this.onlineSubSearchSeq += 1;
+    this.onlineSubQuery = '';
+    this.onlineSubLangFilter = 'all';
+    this.onlineSubItems = [];
+    this.onlineSubLoading = false;
+    this.onlineSubError = '';
+    this.onlineSubLoadingId = '';
+    this.onlineSubAppliedIds = [];
+    this.onlineSubSearchedOnce = false;
+    this.onlineSubSessionKey = '';
+  }
+
+  private openOnlineSubtitleSearch(): void {
+    if (!this.mpvSubtitleCommandsEnabled()) return;
+    const state: PlayerState = this.controller.getState();
+    const media: MediaItem | undefined = state.media ?? this.routeMedia;
+    const sessionKey: string = media !== undefined ? `${state.generation}:${media.id}` : '';
+    if (sessionKey !== this.onlineSubSessionKey) {
+      this.resetOnlineSubtitles();
+      this.onlineSubSessionKey = sessionKey;
+    }
+    this.getUIContext().animateTo({ curve: Motion.springPanel }, (): void => {
+      this.menuState = openMenuSubPage(this.menuState, 'subtitle-online');
+    });
+    this.refreshAutoHide(true);
+    const shouldAutoSearch: boolean = !this.onlineSubSearchedOnce || (this.onlineSubError.length > 0 && this.onlineSubItems.length === 0);
+    if (!shouldAutoSearch || this.onlineSubLoading) return;
+    const hint: PlaybackSubtitleHint | undefined = media !== undefined ? getPlaybackSubtitleHint(media.uri) : undefined;
+    if (this.onlineSubQuery.trim().length === 0 && media !== undefined) {
+      const hintTitle: string | undefined = hint?.englishTitle ?? hint?.title;
+      this.onlineSubQuery = buildDefaultOnlineSubtitleQuery(media.title, media.displayTitle, hintTitle);
+    }
+    if (this.onlineSubQuery.trim().length > 0 || (hint?.imdbId?.trim().length ?? 0) > 0) {
+      void this.runOnlineSubtitleSearch(this.onlineSubQuery);
+    } else {
+      this.onlineSubError = '请输入搜索关键词';
+    }
+  }
+
+  private async runOnlineSubtitleSearch(rawQuery: string): Promise<void> {
+    const query: string = rawQuery.trim();
+    const state: PlayerState = this.controller.getState();
+    const media: MediaItem | undefined = state.media ?? this.routeMedia;
+    const hint: PlaybackSubtitleHint | undefined = media !== undefined ? getPlaybackSubtitleHint(media.uri) : undefined;
+    if (query.length === 0 && (hint?.imdbId?.trim().length ?? 0) === 0) {
+      this.onlineSubError = '请输入搜索关键词';
+      return;
+    }
+    const seq: number = ++this.onlineSubSearchSeq;
+    this.onlineSubQuery = rawQuery;
+    this.onlineSubLoading = true;
+    this.onlineSubError = '';
+    this.onlineSubSearchedOnce = true;
+    try {
+      const result: OnlineSubtitleSearchResult = await OnlineSubtitleService.search(query, {
+        videoTitle: media?.title,
+        durationMs: state.durationMs ?? media?.durationMs,
+        imdbId: hint?.imdbId,
+        season: hint?.season,
+        episode: hint?.episode,
+        preferredLanguages: this.prefs.subtitleLanguagePriority
+      });
+      if (!this.pageActive || seq !== this.onlineSubSearchSeq) return;
+      this.onlineSubItems = result.items;
+      if (result.items.length === 0 && result.failedSources.length > 0) {
+        this.onlineSubError = `搜索失败：${result.failedSources.join('、')}`;
+      } else if (result.failedSources.length > 0) {
+        this.onlineSubError = `部分源不可用：${result.failedSources.join('、')}`;
+      } else {
+        this.onlineSubError = '';
+      }
+    } catch (_) {
+      if (!this.pageActive || seq !== this.onlineSubSearchSeq) return;
+      this.onlineSubError = '搜索失败，请检查网络后重试';
+    } finally {
+      if (seq === this.onlineSubSearchSeq) {
+        this.onlineSubLoading = false;
+      }
+    }
+  }
+
+  private async applyOnlineSubtitle(item: OnlineSubtitleItem): Promise<void> {
+    if (!this.mpvSubtitleCommandsEnabled() || this.onlineSubLoadingId.length > 0) return;
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const generation: number = this.controller.getState().generation;
+    this.onlineSubLoadingId = item.id;
+    try {
+      const path: string = await OnlineSubtitleService.downloadToCache(item, (host as common.UIAbilityContext).cacheDir);
+      if (!this.pageActive || this.teardownCompleted || this.controller.getState().generation !== generation) return;
+      const ok: boolean = this.trackCommandPort.addLocalSubtitleFile(path, item.title, subtitleLangCodeForOnline(item.langGroup));
+      if (ok) {
+        if (this.onlineSubAppliedIds.indexOf(item.id) < 0) {
+          this.onlineSubAppliedIds = this.onlineSubAppliedIds.concat([item.id]);
+        }
+        this.showTransientOsd('已加载字幕');
+      } else {
+        this.showTransientOsd('字幕加载失败');
+      }
+    } catch (_) {
+      if (this.pageActive && !this.teardownCompleted) {
+        this.showTransientOsd('字幕下载失败');
+      }
+    } finally {
+      if (this.onlineSubLoadingId === item.id) {
+        this.onlineSubLoadingId = '';
+      }
+    }
   }
 
   private blockers(): AutoHideBlockers {
@@ -2064,69 +2207,6 @@ struct PlayerPage {
     }
   }
 
-  private async pickSubtitleFont(): Promise<void> {
-    const hostContext = this.getUIContext().getHostContext();
-    if (hostContext === undefined || this.subtitlePickerInFlight) return;
-    const ctx: common.UIAbilityContext = hostContext as common.UIAbilityContext;
-    const wasPlaying: boolean = this.controller.getState().phase === 'playing';
-    if (wasPlaying) void this.controller.pause().catch((): void => {});
-    this.subtitlePickerInFlight = true;
-    try {
-      const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = 1;
-      options.fileSuffixFilters = ['字体文件|.ttf,.otf,.ttc'];
-      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
-      const selectedUris: Array<string> = await documentPicker.select(options);
-      if (selectedUris.length === 0 || selectedUris[0].length === 0) return;
-      const imported = importSubtitleFontWithFamily(ctx.filesDir, selectedUris[0]);
-      if (imported === undefined) {
-        this.showTransientOsd('字体导入失败');
-        return;
-      }
-      const savedFile: string = imported.fileName;
-      const displayName: string = imported.familyName;
-      const nextPrefs: AppPreferences = withPreferences(this.prefs, {
-        subtitleCustomFontFile: savedFile,
-        subtitleFontName: displayName
-      });
-      this.prefs = nextPrefs;
-      this.subtitleFontName = displayName;
-      this.trackCommandPort.setSubtitleFontsDir(getSubtitleFontsDir(ctx.filesDir));
-      this.trackCommandPort.applySubtitleStyle(nextPrefs);
-      await new PreferencesStore(ctx).save(nextPrefs);
-      this.showTransientOsd(`字幕字体：${displayName}`);
-    } catch (_) {
-      this.showTransientOsd('字体导入失败');
-    } finally {
-      this.subtitlePickerInFlight = false;
-      if (this.teardownPending) {
-        this.teardownPending = false;
-        this.stopSystemVolumeTracking();
-        this.teardownPlayer();
-      } else if (wasPlaying && this.pageActive && !this.teardownCompleted) {
-        void this.controller.play().catch((): void => {});
-      }
-      this.refreshAutoHide(true);
-    }
-  }
-
-  private resetSubtitleFont(): void {
-    const hostContext = this.getUIContext().getHostContext();
-    if (hostContext === undefined) return;
-    const ctx: common.UIAbilityContext = hostContext as common.UIAbilityContext;
-    clearSubtitleFonts(ctx.filesDir);
-    const nextPrefs: AppPreferences = withPreferences(this.prefs, {
-      subtitleCustomFontFile: '',
-      subtitleFontName: ''
-    });
-    this.prefs = nextPrefs;
-    this.subtitleFontName = '';
-    this.trackCommandPort.applySubtitleStyle(nextPrefs);
-    void new PreferencesStore(ctx).save(nextPrefs);
-    this.showTransientOsd('已恢复默认字体');
-    this.refreshAutoHide(true);
-  }
-
   private toggleScreenshotIncludeSubtitles(enabled: boolean): void {
     this.screenshotIncludeSubtitles = enabled;
     const nextPrefs: AppPreferences = withPreferences(this.prefs, { screenshotIncludeSubtitles: enabled });
@@ -2139,7 +2219,7 @@ struct PlayerPage {
   private selectDecodeMode(mode: DecodeMode): void {
     this.menuState = CLOSED_MENU;
     this.decodeMode = mode;
-    this.trackCommandPort.setDecodeMode(mode);
+    const applied: boolean = this.trackCommandPort.setDecodeMode(mode);
     const nextPrefs: AppPreferences = withPreferences(this.prefs, { decodeMode: mode });
     this.prefs = nextPrefs;
     const hostContext = this.getUIContext().getHostContext();
@@ -2147,7 +2227,8 @@ struct PlayerPage {
       void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
     }
     const label: string = mode === 'sw' ? '软件解码' : mode === 'hw' ? '强制硬解' : '自动硬解';
-    this.showTransientOsd(`已切换为${label}`);
+    const mpvActive: boolean = this.currentEngineId() === 'mpv' && this.controller.getState().phase !== 'idle';
+    this.showTransientOsd(mpvActive && !applied ? '切换解码方式失败' : `已切换为${label}`);
     this.refreshAutoHide(true);
   }
 
@@ -2358,6 +2439,85 @@ struct PlayerPage {
     const hostContext = this.getUIContext().getHostContext();
     if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
     this.refreshAutoHide(true);
+  }
+
+  private syncOnlineBufferPolling(): void {
+    const state: PlayerState = this.controller.getState();
+    const activePhase: boolean = state.phase === 'opening' || state.phase === 'playing' || state.phase === 'paused' || state.phase === 'buffering';
+    if (!this.isNetworkMedia() || !this.pageActive || !this.pageShown || !activePhase) {
+      this.stopOnlineBufferPolling();
+      return;
+    }
+    if (this.onlineBufferTimerId !== undefined) {
+      if (state.phase === 'playing' || state.phase === 'paused') {
+        this.refreshOnlineBufferProgress();
+      } else if (state.phase !== 'opening' && state.phase !== 'buffering' && this.bufferSpeedText.length > 0) {
+        this.bufferSpeedText = '';
+      }
+      return;
+    }
+    this.refreshOnlineBufferProgress();
+    this.onlineBufferTimerId = setInterval((): void => {
+      const current: PlayerState = this.controller.getState();
+      const stillActive: boolean = current.phase === 'opening' || current.phase === 'playing' || current.phase === 'paused' || current.phase === 'buffering';
+      if (!this.isNetworkMedia() || !this.pageActive || !this.pageShown || !stillActive) {
+        this.stopOnlineBufferPolling();
+        return;
+      }
+      this.refreshOnlineBufferProgress();
+    }, 1000);
+  }
+
+  private refreshOnlineBufferProgress(): void {
+    const state: PlayerState = this.controller.getState();
+    const pos: number = state.positionMs;
+    const dur: number = state.durationMs ?? 0;
+    const engineId: PlayerEngineId | undefined = state.engineId ?? this.currentEngineId();
+    const engineBufferedMs: number = engineId === 'mpv'
+      ? readActiveMpvBufferedMs(pos, dur)
+      : (engineId === 'avplayer' ? readActiveAvBufferedMs(pos, dur) : 0);
+    let nextBuffered: number = engineBufferedMs;
+    if (this.btStream) {
+      const btProgress: BtBufferProgressSnapshot | undefined = BtStreamSession.activeBufferProgress(pos, dur);
+      const btBufferedMs: number = btProgress?.bufferedMs ?? 0;
+      nextBuffered = Math.max(engineBufferedMs, btBufferedMs);
+      if ((state.phase === 'opening' || state.phase === 'buffering') && btProgress !== undefined) {
+        this.bufferSpeedText = formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
+      } else if ((state.phase === 'playing' || state.phase === 'paused') && btProgress !== undefined) {
+        if (dur > 0 && nextBuffered >= dur) {
+          this.bufferSpeedText = '已全部缓存';
+        } else if (btProgress.downloadRate > 0 || btProgress.numPeers > 0) {
+          this.bufferSpeedText = '缓存 ' + formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
+        } else {
+          this.bufferSpeedText = '';
+        }
+      } else if (this.bufferSpeedText.length > 0) {
+        this.bufferSpeedText = '';
+      }
+    } else if (this.bufferSpeedText.length > 0) {
+      this.bufferSpeedText = '';
+    }
+    if (dur > 0 && nextBuffered > pos) {
+      const clamped: number = Math.min(dur, nextBuffered);
+      if (Math.abs(clamped - this.bufferedMs) >= 400 || clamped < this.bufferedMs) {
+        this.bufferedMs = clamped;
+      }
+    } else if (this.bufferedMs !== 0) {
+      this.bufferedMs = 0;
+    }
+  }
+
+  private stopOnlineBufferPolling(): void {
+    if (this.onlineBufferTimerId !== undefined) {
+      clearInterval(this.onlineBufferTimerId);
+      this.onlineBufferTimerId = undefined;
+    }
+    if (this.bufferedMs !== 0) {
+      this.bufferedMs = 0;
+    }
+    if (this.bufferSpeedText.length > 0) {
+      this.bufferSpeedText = '';
+    }
   }
 
   private syncStatsPolling(): void {
@@ -2882,9 +3042,14 @@ struct PlayerPage {
         subtitleFontSize: this.subtitleFontSize,
         subtitlePos: this.subtitlePos,
         subtitleAssOverride: this.subtitleAssOverride,
-        subtitleCodepage: this.subtitleCodepage,
-        subtitleFontName: this.subtitleFontName,
         secondarySubtitleTrackId: this.secondarySubtitleTrackId,
+        onlineSubQuery: this.onlineSubQuery,
+        onlineSubLangFilter: this.onlineSubLangFilter,
+        onlineSubItems: this.onlineSubItems,
+        onlineSubLoading: this.onlineSubLoading,
+        onlineSubError: this.onlineSubError,
+        onlineSubLoadingId: this.onlineSubLoadingId,
+        onlineSubAppliedIds: this.onlineSubAppliedIds,
         aspectMode: this.aspectMode,
         activeMenuRoot: this.menuState.root,
         menuSubPage: this.menuState.subPage,
@@ -3046,8 +3211,11 @@ struct PlayerPage {
         },
         onSelectSecondarySubtitle: (id: string | null) => this.selectSecondarySubtitle(id),
         onPickExternalSubtitle: () => this.requestExternalSubtitle(),
-        onPickSubtitleFont: () => { void this.pickSubtitleFont(); },
-        onResetSubtitleFont: () => { this.resetSubtitleFont(); },
+        onOpenOnlineSubSearch: () => this.openOnlineSubtitleSearch(),
+        onUpdateOnlineSubQuery: (q: string) => { this.onlineSubQuery = q; },
+        onSubmitOnlineSubSearch: () => { void this.runOnlineSubtitleSearch(this.onlineSubQuery); },
+        onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => { this.onlineSubLangFilter = f; },
+        onPickOnlineSub: (item: OnlineSubtitleItem) => { void this.applyOnlineSubtitle(item); },
         onAdjustSubtitleDelay: (ms: number) => {
           void this.changeVideoPreference({ subtitleDelayMs: ms }, () => ms === 0
             ? this.trackPresenter.resetSubtitleDelay() : this.trackPresenter.adjustSubtitleDelay(ms - this.trackSnapshot.subtitleDelayMs));
@@ -3071,10 +3239,6 @@ struct PlayerPage {
             void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
           }
           this.refreshAutoHide(true);
-        },
-        onSelectSubtitleCodepage: (cp: string) => {
-          this.subtitleCodepage = cp;
-          this.trackCommandPort.setSubtitleCodepage(cp);
         },
         onSelectRate: (rate: number) => {
           void this.presenter.setPlaybackRate(rate);

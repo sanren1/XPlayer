@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
 import torrentNapi from 'libxplayer_torrent.so';
 import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
-import { ImmersivePressSurface, TouchLightButton } from '../components/GlassSurface';
+import { ImmersivePressSurface, immersiveMenuMaterial, TouchLightButton } from '../components/GlassSurface';
 import { InteractiveSegmentBar, SegmentBarItem } from '../components/common/InteractiveSegmentBar';
 import { SheetDialog } from '../components/SheetDialog';
 import { LocalTargetSheet } from '../components/home/LocalTargetSheet';
@@ -23,7 +23,6 @@ import { loadTmdbKey, peekTmdbKey } from '../data/TmdbKey';
 import {
   AggregateEpisodeCardModel,
   AggregateMetaEpisode,
-  BtGroupMode,
   BtGroupedSection,
   DiscoveryWorkItem,
   OwnedEpisodeFile,
@@ -31,12 +30,22 @@ import {
   OwnedSourceKind,
   buildBtSearchKeywords,
   buildEpisodeCards,
-  groupBtItemsByMode
+  groupBtItemsByMode,
+  pickDefaultBtSearchKeyword
 } from '../media/AggregateDiscoveryModel';
 import { OwnedLibrarySnapshot, loadOwnedEpisodeFiles, matchWorkDetailed } from '../media/AggregateLibraryMatcher';
+import { AnitomyElements, parseAnitomy } from '../media/AnitomyParser';
 import { fetchBangumiEpisodes, fetchBangumiPoster, fetchBangumiSubjectDetail } from '../media/BangumiClient';
 import { BangumiEpisodeItem, BangumiSubjectDetail } from '../media/BangumiModel';
 import { BtDownloadManager } from '../media/BtDownloadManager';
+import {
+  BtSortMode,
+  BtTagFilter,
+  filterBtQualityBaseline,
+  formatBtQualityTagChips,
+  matchesBtTagFilter,
+  sortBtMergedItems
+} from '../media/BtQualityModel';
 import {
   BtMergedResourceItem,
   BtResourceItem,
@@ -45,12 +54,13 @@ import {
   btResourceLocations,
   mergeCrossSiteItems
 } from '../media/BtRssModel';
-import { BtEndpoints, BtSearchResult, BtSourceService } from '../media/BtSourceService';
+import { BtEndpoints, BtSearchContext, BtSearchResult, BtSourceService } from '../media/BtSourceService';
 import { BtSourceRule } from '../media/BtSubscriptionModel';
 import { BtSourceInput, BtStreamPlayback, BtStreamSession, formatBtErrorMessage } from '../media/BtStreamSession';
 import { matchBtSelectedFiles, sanitizeTorrentFileName } from '../media/BtStreamModel';
 import { displayNameFromUri, LocalFolderRepository, PickedLocalFolder } from '../media/LocalFolderRepository';
 import { MikanClient } from '../media/MikanClient';
+import { setPlaybackSubtitleHint } from '../media/PlaybackSubtitleHints';
 import { TmdbClient, TmdbEndpoints } from '../media/TmdbClient';
 import { TmdbDetailInfo, TmdbEpisodeInfo } from '../media/TmdbDetailModel';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE } from '../media/TmdbModel';
@@ -67,22 +77,101 @@ const ACTION_PILL_HEIGHT: number = 36;
 const DMHY_BADGE_BG: string = '#26F59E0B';
 const DMHY_BADGE_TEXT: string = '#D97706';
 const DMHY_BADGE_DARK_TEXT: string = '#FBBF24';
-const EPISODE_GROUP_ITEMS: Array<SegmentBarItem> = [
-  { key: 'subgroup', label: '字幕组' },
-  { key: 'quality', label: '画质' },
-  { key: 'source', label: '来源' }
+interface BtOptionItem {
+  readonly key: string;
+  readonly label: string;
+}
+interface BtSortOptionItem {
+  readonly key: BtSortMode;
+  readonly shortLabel: string;
+  readonly menuLabel: string;
+}
+const BT_TAG_FILTER_OPTIONS: Array<BtOptionItem> = [
+  { key: 'all', label: '全部' },
+  { key: '4k', label: '4K' },
+  { key: 'hdr_dolby', label: 'HDR·杜比' },
+  { key: 'remux', label: 'Remux' }
 ];
-const MOVIE_GROUP_ITEMS: Array<SegmentBarItem> = [
-  { key: 'quality', label: '画质' },
-  { key: 'source', label: '来源' },
-  { key: 'subgroup', label: '字幕组' }
+const BT_SORT_OPTIONS: Array<BtSortOptionItem> = [
+  { key: 'recommended', shortLabel: '推荐', menuLabel: '推荐' },
+  { key: 'seeders', shortLabel: '做种', menuLabel: '做种最多' },
+  { key: 'size', shortLabel: '体积', menuLabel: '体积优先' },
+  { key: 'newest', shortLabel: '最新', menuLabel: '最新发布' }
 ];
+const IMDB_ID_RE: RegExp = /^tt\d{5,12}$/i;
+const NON_LATIN_TITLE_RE: RegExp = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const HAS_LATIN_RE: RegExp = /[A-Za-z]/;
 const MAX_SEASON_TABS: number = 30;
 
-function parseGroupMode(key: string): BtGroupMode {
-  if (key === 'quality') return 'quality';
-  if (key === 'source') return 'source';
-  return 'subgroup';
+function parseTagFilter(key: string): BtTagFilter {
+  if (key === '4k' || key === 'hdr_dolby' || key === 'remux') return key;
+  return 'all';
+}
+
+function sortShortLabel(mode: BtSortMode): string {
+  for (let i: number = 0; i < BT_SORT_OPTIONS.length; i++) {
+    if (BT_SORT_OPTIONS[i].key === mode) return BT_SORT_OPTIONS[i].shortLabel;
+  }
+  return '推荐';
+}
+
+function defaultBtSortMode(category: string): BtSortMode {
+  return category === 'movie' || category === 'tv' ? 'recommended' : 'newest';
+}
+
+function isValidImdbId(raw: string): boolean {
+  return IMDB_ID_RE.test(raw.trim());
+}
+
+function mergeEpisodeBtItems(
+  existing: ReadonlyArray<BtMergedResourceItem>,
+  incoming: ReadonlyArray<BtResourceItem>
+): Array<BtMergedResourceItem> {
+  const combined: Array<BtResourceItem> = incoming.slice();
+  for (let i: number = 0; i < existing.length; i++) {
+    const item: BtMergedResourceItem = existing[i];
+    if (item.offers.length === 0) {
+      combined.push({
+        id: item.infoHash ?? item.key,
+        site: 'unknown',
+        sourceName: '未知来源',
+        infoHash: item.infoHash,
+        title: item.title,
+        subgroup: item.subgroup,
+        resolution: item.resolution,
+        episodeLabel: item.episodeLabel,
+        sizeBytes: item.sizeBytes,
+        seeders: item.seeders,
+        pubDateMs: item.pubDateMs,
+        fileIdx: item.fileIdx,
+        exactMatch: item.exactMatch,
+        qualityTags: item.qualityTags
+      });
+      continue;
+    }
+    for (let j: number = 0; j < item.offers.length; j++) {
+      const offer: BtResourceOffer = item.offers[j];
+      combined.push({
+        id: item.infoHash ?? item.key,
+        site: offer.sourceId,
+        sourceName: offer.sourceName,
+        infoHash: item.infoHash,
+        title: item.title,
+        subgroup: item.subgroup,
+        resolution: item.resolution,
+        episodeLabel: item.episodeLabel,
+        sizeBytes: offer.sizeBytes ?? item.sizeBytes,
+        seeders: offer.seeders ?? item.seeders,
+        pubDateMs: offer.pubDateMs ?? item.pubDateMs,
+        magnetUrl: offer.magnetUrl,
+        torrentUrl: offer.torrentUrl,
+        fileIdx: offer.fileIdx ?? item.fileIdx,
+        exactMatch: item.exactMatch,
+        qualityTags: item.qualityTags
+      });
+    }
+  }
+  return mergeCrossSiteItems(combined);
 }
 
 function ownedSourceKindLabel(kind: OwnedSourceKind): string {
@@ -108,11 +197,58 @@ function formatBtCompactMeta(item: BtMergedResourceItem): string {
   return parts.join(' · ');
 }
 
+const HIGHLIGHT_QUALITY_CHIPS: Set<string> = new Set<string>([
+  'DV+HDR', 'DV', 'HDR10+', 'HDR10', 'HDR', 'HLG', 'Remux', 'Atmos', 'TrueHD', 'DTS-HD'
+]);
+
+function isHighlightQualityChip(chip: string): boolean {
+  return HIGHLIGHT_QUALITY_CHIPS.has(chip);
+}
+
+function hasSeededAndDeadMix(items: ReadonlyArray<BtMergedResourceItem>): boolean {
+  let hasSeeded: boolean = false;
+  let hasDead: boolean = false;
+  for (let i: number = 0; i < items.length; i++) {
+    const seeders: number | undefined = items[i].seeders;
+    if (seeders !== undefined && seeders > 0) hasSeeded = true;
+    else if (seeders === 0) hasDead = true;
+    if (hasSeeded && hasDead) return true;
+  }
+  return false;
+}
+
+function countMatchingTagItems(
+  items: ReadonlyArray<BtMergedResourceItem>,
+  key: string,
+  onlySeeded: boolean
+): number {
+  const filter: BtTagFilter = parseTagFilter(key);
+  if (filter === 'all') return 0;
+  let count: number = 0;
+  for (let i: number = 0; i < items.length; i++) {
+    const item: BtMergedResourceItem = items[i];
+    if (onlySeeded && !(item.seeders !== undefined && item.seeders > 0)) continue;
+    if (matchesBtTagFilter(item, filter)) count += 1;
+  }
+  return count;
+}
+
+function formatTagChipLabel(
+  opt: BtOptionItem,
+  items: ReadonlyArray<BtMergedResourceItem>,
+  onlySeeded: boolean
+): string {
+  if (opt.key === 'all') return opt.label;
+  const count: number = countMatchingTagItems(items, opt.key, onlySeeded);
+  return count > 0 ? `${opt.label} ${count}` : opt.label;
+}
+
 function uniqueOfferBadges(offers: ReadonlyArray<BtResourceOffer>): Array<BtResourceOffer> {
   const seen: Set<string> = new Set<string>();
   return offers.filter((offer: BtResourceOffer): boolean => {
-    if (seen.has(offer.sourceId)) return false;
-    seen.add(offer.sourceId);
+    const key: string = `${offer.sourceId}|${offer.sourceName}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }
@@ -196,35 +332,173 @@ struct KeywordPickerDialog {
 struct EpisodeSourcesSheet {
   controller: CustomDialogController = new CustomDialogController({ builder: undefined });
   sheetTitle: string = '';
+  category: string = 'anime';
   ownedFiles: Array<OwnedEpisodeFile> = [];
   btItems: Array<BtMergedResourceItem> = [];
   btLoading: boolean = false;
   btProgress: string = '';
   failures: Array<string> = [];
   activeKeyword: string = '';
+  initialSortMode: BtSortMode = 'recommended';
+  loadEpisodeStremio: ((forceRefresh?: boolean) => Promise<BtSearchResult>) | undefined = undefined;
+  onStremioLoaded: (items: Array<BtResourceItem>) => void = () => {};
   onOpenKeywordDialog: () => void = () => {};
   onRetryBt: () => void = () => {};
   onPlayOwned: (file: OwnedEpisodeFile) => void = () => {};
   onPickBt: (item: BtMergedResourceItem, mode: BtPickMode) => void = () => {};
 
-  @State private groupMode: BtGroupMode = 'subgroup';
+  @State private tagFilter: BtTagFilter = 'all';
+  @State private onlySeeded: boolean = false;
+  @State private sortMode: BtSortMode = 'recommended';
+  @State private groupBySubgroup: boolean = false;
+  @State private displayBtItems: Array<BtMergedResourceItem> = [];
+  @State private stremioLoading: boolean = false;
+  @State private stremioFailures: Array<string> = [];
+  private alive: boolean = false;
 
-  private groupedSections(): Array<BtGroupedSection<BtMergedResourceItem>> {
-    return groupBtItemsByMode(this.btItems, this.groupMode);
+  aboutToAppear(): void {
+    this.alive = true;
+    this.sortMode = this.initialSortMode;
+    this.displayBtItems = this.btItems.slice();
+    if (this.loadEpisodeStremio !== undefined) {
+      void this.fetchStremioEpisode(false);
+    }
   }
 
-  @Builder private groupSegment() {
-    InteractiveSegmentBar({
-      items: EPISODE_GROUP_ITEMS,
-      selectedKey: this.groupMode,
-      fitWidth: false,
-      darkGlass: false,
-      itemHeight: 34,
-      fontSize: Tokens.fontCaption,
-      onSelect: (key: string): void => {
-        this.groupMode = parseGroupMode(key);
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
+
+  private isAnime(): boolean {
+    return this.category === 'anime';
+  }
+
+  private async fetchStremioEpisode(forceRefresh: boolean = false): Promise<void> {
+    if (this.loadEpisodeStremio === undefined) return;
+    this.stremioLoading = true;
+    this.stremioFailures = [];
+    try {
+      const res: BtSearchResult = await this.loadEpisodeStremio(forceRefresh);
+      if (!this.alive) return;
+      this.stremioFailures = res.failedSites.map((site: string): string =>
+        res.sources.find((rule: BtSourceRule): boolean => rule.id === site)?.name ?? '精准源');
+      if (res.items.length > 0) {
+        const merged: Array<BtMergedResourceItem> = mergeEpisodeBtItems(this.displayBtItems, res.items);
+        this.displayBtItems = filterBtQualityBaseline(merged, this.category);
+        this.onStremioLoaded(res.items);
       }
-    })
+    } catch (_) {
+      if (this.alive) this.stremioFailures = ['精准源'];
+    } finally {
+      if (this.alive) this.stremioLoading = false;
+    }
+  }
+
+  private combinedFailures(): Array<string> {
+    const out: Array<string> = [];
+    const seen: Set<string> = new Set<string>();
+    const add = (name: string): void => {
+      if (name.length === 0 || seen.has(name)) return;
+      seen.add(name);
+      out.push(name);
+    };
+    for (let i: number = 0; i < this.failures.length; i++) add(this.failures[i]);
+    for (let i: number = 0; i < this.stremioFailures.length; i++) add(this.stremioFailures[i]);
+    return out;
+  }
+
+  private filteredSortedItems(): Array<BtMergedResourceItem> {
+    const filtered: Array<BtMergedResourceItem> = this.displayBtItems.filter(
+      (item: BtMergedResourceItem): boolean =>
+        matchesBtTagFilter(item, this.tagFilter) &&
+        (!this.onlySeeded || (item.seeders !== undefined && item.seeders > 0))
+    );
+    return sortBtMergedItems(filtered, this.sortMode);
+  }
+
+  private hasActiveFilter(): boolean {
+    return this.displayBtItems.length > 0 && (this.tagFilter !== 'all' || this.onlySeeded);
+  }
+
+  private clearFilters(): void {
+    this.tagFilter = 'all';
+    this.onlySeeded = false;
+  }
+
+  private subgroupSections(): Array<BtGroupedSection<BtMergedResourceItem>> {
+    return groupBtItemsByMode(this.filteredSortedItems(), 'subgroup');
+  }
+
+  @Builder private sortMenu() {
+    Menu() {
+      ForEach(BT_SORT_OPTIONS, (opt: BtSortOptionItem) => {
+        MenuItem({ content: opt.menuLabel })
+          .selected(this.sortMode === opt.key)
+          .selectIcon(true)
+          .onClick((): void => {
+            this.sortMode = opt.key;
+          })
+      }, (opt: BtSortOptionItem): string => opt.key)
+    }
+  }
+
+  @Builder private filterBar() {
+    Scroll() {
+      Row({ space: Tokens.space1 }) {
+        ForEach(BT_TAG_FILTER_OPTIONS, (opt: BtOptionItem) => {
+          Button(formatTagChipLabel(opt, this.displayBtItems, this.onlySeeded), { type: ButtonType.Capsule, stateEffect: false })
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(this.tagFilter === opt.key ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.tagFilter === opt.key ? Color.White : Tokens.textSecondary)
+            .backgroundColor(this.tagFilter === opt.key ? Tokens.accentFill : Tokens.card)
+            .onClick((): void => { this.tagFilter = parseTagFilter(opt.key); })
+        }, (opt: BtOptionItem): string => `ef:${opt.key}:${this.tagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${countMatchingTagItems(this.displayBtItems, opt.key, this.onlySeeded)}`)
+        if (hasSeededAndDeadMix(this.displayBtItems)) {
+          Button('仅看有种', { type: ButtonType.Capsule, stateEffect: false })
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(this.onlySeeded ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.onlySeeded ? Tokens.accent : Tokens.textSecondary)
+            .backgroundColor(this.onlySeeded ? Tokens.accentSoft : Tokens.card)
+            .onClick((): void => { this.onlySeeded = !this.onlySeeded; })
+        }
+        if (this.isAnime()) {
+          Button('按字幕组', { type: ButtonType.Capsule, stateEffect: false })
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(this.groupBySubgroup ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.groupBySubgroup ? Tokens.accent : Tokens.textSecondary)
+            .backgroundColor(this.groupBySubgroup ? Tokens.accentSoft : Tokens.card)
+            .onClick((): void => { this.groupBySubgroup = !this.groupBySubgroup; })
+        }
+      }
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .align(Alignment.Start)
+    .width('100%')
+  }
+
+  @Builder private sheetQualityChips(chips: Array<string>) {
+    if (chips.length > 0) {
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(chips, (chip: string, index: number) => {
+          Text(chip)
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(isHighlightQualityChip(chip) ? Tokens.accent : Tokens.textSecondary)
+            .backgroundColor(isHighlightQualityChip(chip) ? Tokens.accentSoft : Tokens.surface)
+            .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+            .margin({ right: Tokens.space1, bottom: 2 })
+            .borderRadius(6)
+            .maxLines(1)
+        }, (chip: string, index: number): string => `${chip}:${index}`)
+      }.width('100%')
+    }
   }
 
   @Builder private btItemRow(item: BtMergedResourceItem) {
@@ -237,6 +511,7 @@ struct EpisodeSourcesSheet {
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
+      this.sheetQualityChips(formatBtQualityTagChips(item.qualityTags))
       Row({ space: Tokens.space2 }) {
         Column({ space: 2 }) {
           if (formatBtCompactMeta(item).length > 0) {
@@ -257,7 +532,7 @@ struct EpisodeSourcesSheet {
                 .margin({ right: Tokens.space1, top: 2 })
                 .borderRadius(6)
                 .maxLines(1)
-            }, (offer: BtResourceOffer): string => offer.sourceId)
+            }, (offer: BtResourceOffer): string => `${offer.sourceId}|${offer.sourceName}`)
           }
         }
         .layoutWeight(1)
@@ -308,6 +583,7 @@ struct EpisodeSourcesSheet {
     .backgroundColor(Tokens.card)
     .borderRadius(Tokens.radiusM)
     .alignItems(HorizontalAlign.Start)
+    .opacity(item.seeders === 0 ? 0.68 : 1)
   }
 
   @Builder private sheetBody() {
@@ -397,25 +673,46 @@ struct EpisodeSourcesSheet {
       }
 
       Column({ space: Tokens.space2 }) {
-        Text('BT 资源')
-          .fontSize(Tokens.fontCaption)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Tokens.textSecondary)
-          .width('100%')
+        Row({ space: Tokens.space2 }) {
+          Text(this.displayBtItems.length > 0 ? `BT 资源 · ${this.filteredSortedItems().length}` : 'BT 资源')
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.textSecondary)
+          Blank()
+          Button({ type: ButtonType.Capsule, stateEffect: false }) {
+            Row({ space: 3 }) {
+              Text(sortShortLabel(this.sortMode))
+                .fontSize(Tokens.fontCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.text)
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize(12)
+                .fontColor([Tokens.textSecondary])
+            }
+            .padding({ left: 10, right: 8 })
+          }
+          .height(28)
+          .backgroundColor(Tokens.card)
+          .accessibilityText('排序')
+          .bindMenu(this.sortMenu(), { systemMaterial: immersiveMenuMaterial() })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
-        this.groupSegment()
+        this.filterBar()
 
-        if (this.btLoading) {
+        if (this.btLoading || this.stremioLoading) {
           Row({ space: Tokens.space2 }) {
             LoadingProgress().width(18).height(18).color(Tokens.accent)
-            Text(this.btProgress).fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
+            Text(this.btLoading ? this.btProgress : '正在查询单集精准源…')
+              .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
           }.width('100%').padding({ top: 4, bottom: 4 })
         }
 
-        if (this.failures.length > 0 && !this.btLoading) {
+        if (this.combinedFailures().length > 0 && !this.btLoading && !this.stremioLoading) {
           Row({ space: Tokens.space2 }) {
             SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor([Tokens.danger])
-            Text(`${this.failures.join('、')}暂时无法连接`)
+            Text(`${this.combinedFailures().join('、')}暂时无法连接`)
               .fontSize(Tokens.fontCaption)
               .fontColor(Tokens.textSecondary)
               .maxLines(1)
@@ -427,8 +724,12 @@ struct EpisodeSourcesSheet {
               .fontColor(Tokens.accentFill)
               .backgroundColor(Color.Transparent)
               .onClick((): void => {
-                this.controller.close();
-                this.onRetryBt();
+                if (this.failures.length > 0) {
+                  this.controller.close();
+                  this.onRetryBt();
+                } else if (this.stremioFailures.length > 0) {
+                  void this.fetchStremioEpisode(true);
+                }
               })
           }
           .width('100%')
@@ -437,32 +738,57 @@ struct EpisodeSourcesSheet {
           .borderRadius(Tokens.radiusS)
         }
 
-        if (this.groupedSections().length > 0) {
-          ForEach(this.groupedSections(), (section: BtGroupedSection<BtMergedResourceItem>) => {
+        if (this.filteredSortedItems().length > 0) {
+          if (this.isAnime() && this.groupBySubgroup) {
+            ForEach(this.subgroupSections(), (section: BtGroupedSection<BtMergedResourceItem>) => {
+              Column({ space: Tokens.space2 }) {
+                Row({ space: Tokens.space1 }) {
+                  Text(section.label)
+                    .fontSize(Tokens.fontCaption)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Tokens.text)
+                  Text(`${section.items.length}`)
+                    .fontSize(11)
+                    .fontColor(Tokens.textSecondary)
+                }
+                .width('100%')
+                .padding({ left: 2, top: 4 })
+                ForEach(section.items, (item: BtMergedResourceItem) => {
+                  this.btItemRow(item)
+                }, (item: BtMergedResourceItem): string => `${item.key}:${item.offers.length}:${item.fileIdx ?? -1}`)
+              }.width('100%')
+            }, (section: BtGroupedSection<BtMergedResourceItem>): string => `${section.key}:${section.items.length}`)
+          } else {
+            ForEach(this.filteredSortedItems(), (item: BtMergedResourceItem) => {
+              this.btItemRow(item)
+            }, (item: BtMergedResourceItem): string => `${item.key}:${item.offers.length}:${item.fileIdx ?? -1}`)
+          }
+        } else if (!this.btLoading && !this.stremioLoading) {
+          if (this.hasActiveFilter()) {
             Column({ space: Tokens.space2 }) {
-              Row({ space: Tokens.space1 }) {
-                Text(section.label)
-                  .fontSize(Tokens.fontCaption)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(Tokens.text)
-                Text(`${section.items.length}`)
-                  .fontSize(11)
-                  .fontColor(Tokens.textSecondary)
-              }
-              .width('100%')
-              .padding({ left: 2, top: 4 })
-              ForEach(section.items, (item: BtMergedResourceItem) => {
-                this.btItemRow(item)
-              }, (item: BtMergedResourceItem): string => `${this.groupMode}:${section.key}:${item.key}:${item.offers.length}`)
-            }.width('100%')
-          }, (section: BtGroupedSection<BtMergedResourceItem>): string => `${this.groupMode}:${section.key}:${section.items.length}`)
-        } else if (!this.btLoading) {
-          Text('暂无匹配 BT 资源，可尝试切换关键词')
-            .fontSize(Tokens.fontCaption)
-            .fontColor(Tokens.textSecondary)
+              Text('当前筛选下无匹配资源')
+                .fontSize(Tokens.fontCaption)
+                .fontColor(Tokens.textSecondary)
+              Button('清空筛选', { type: ButtonType.Capsule })
+                .height(30)
+                .padding({ left: 14, right: 14 })
+                .fontSize(Tokens.fontCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accent)
+                .backgroundColor(Tokens.accentSoft)
+                .onClick((): void => this.clearFilters())
+            }
             .width('100%')
-            .textAlign(TextAlign.Center)
+            .alignItems(HorizontalAlign.Center)
             .padding({ top: Tokens.space4, bottom: Tokens.space4 })
+          } else {
+            Text(this.displayBtItems.length > 0 ? '当前筛选下无匹配资源' : '暂无匹配 BT 资源，可尝试切换关键词')
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.textSecondary)
+              .width('100%')
+              .textAlign(TextAlign.Center)
+              .padding({ top: Tokens.space4, bottom: Tokens.space4 })
+          }
         }
       }.width('100%')
     }.width('100%')
@@ -472,6 +798,7 @@ struct EpisodeSourcesSheet {
     SheetDialog({
       title: this.sheetTitle,
       panelMotion: true,
+      maxPanelWidth: 560,
       onClose: (): void => this.controller.close()
     }) {
       this.sheetBody()
@@ -508,7 +835,10 @@ struct AggregateDetailPage {
   @State private failures: Array<string> = [];
   @State private btLoading: boolean = false;
   @State private btProgress: string = '';
-  @State private movieGroupMode: BtGroupMode = 'quality';
+  @State private btTagFilter: BtTagFilter = 'all';
+  @State private onlySeeded: boolean = false;
+  @State private btSortMode: BtSortMode = 'recommended';
+  @State private resolvedImdbId: string = '';
 
   @State private episodeCards: Array<AggregateEpisodeCardModel<BtMergedResourceItem>> = [];
 
@@ -519,6 +849,12 @@ struct AggregateDetailPage {
   private alive: boolean = false;
   private queryId: number = 0;
   private metaQueryId: number = 0;
+  private resolvedYear: number | undefined = undefined;
+  private resolvedOriginalTitle: string | undefined = undefined;
+  private resolvedEnglishTitle: string = '';
+  private userSelectedKeyword: boolean = false;
+  private imdbRefetchDone: boolean = false;
+  private episodeStremioCache: Map<string, Array<BtResourceItem>> = new Map<string, Array<BtResourceItem>>();
   private session: BtStreamSession | undefined = undefined;
   private source: BtSourceInput | undefined = undefined;
   private downloadTitle: string = '';
@@ -528,6 +864,7 @@ struct AggregateDetailPage {
   private attemptId: number = 0;
   private indices: Array<number> = [];
   private keepRootFolder: boolean = true;
+  private pendingEpisodeHint: number | undefined = undefined;
   private episodeSheetDialog: CustomDialogController | undefined = undefined;
   private keywordDialog: CustomDialogController | undefined = undefined;
   private filesDialog: CustomDialogController | undefined = undefined;
@@ -547,6 +884,11 @@ struct AggregateDetailPage {
     this.settings = loaded.settings;
     this.work = loaded.work;
     this.overviewText = loaded.work.overview ?? '';
+    this.resolvedImdbId = loaded.work.imdbId !== undefined && isValidImdbId(loaded.work.imdbId)
+      ? loaded.work.imdbId.trim() : '';
+    this.resolvedYear = loaded.work.year;
+    this.resolvedOriginalTitle = loaded.work.originalTitle;
+    this.btSortMode = defaultBtSortMode(loaded.work.category);
     this.hasPayload = true;
 
     const cacheDir: string = this.context().cacheDir;
@@ -554,7 +896,7 @@ struct AggregateDetailPage {
 
     const builtKeywords: Array<string> = buildBtSearchKeywords(loaded.work);
     this.keywords = builtKeywords;
-    this.activeKeyword = this.pickDefaultKeyword(loaded.work, builtKeywords);
+    this.activeKeyword = pickDefaultBtSearchKeyword(loaded.work, builtKeywords);
 
     void this.resolvePosterIfNeeded(loaded.work);
     void this.loadOwnedSources(loaded.work, loaded.snapshot);
@@ -586,12 +928,84 @@ struct AggregateDetailPage {
     return this.pageWidthVp < Tokens.breakpointMedium;
   }
 
-  private pickDefaultKeyword(work: DiscoveryWorkItem, built: ReadonlyArray<string>): string {
-    if (built.length === 0) return work.title;
-    if (work.category !== 'anime' && work.originalTitle !== undefined && work.originalTitle.trim().length > 0) {
-      return work.originalTitle.trim();
+  private collectExpectedTitles(): Array<string> {
+    const out: Array<string> = [];
+    const seen: Set<string> = new Set<string>();
+    const add = (raw: string | undefined): void => {
+      if (raw === undefined) return;
+      const cleaned: string = raw.trim();
+      if (cleaned.length === 0) return;
+      const lower: string = cleaned.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      out.push(cleaned);
+    };
+    add(this.work.title);
+    add(this.resolvedOriginalTitle);
+    add(this.work.originalTitle);
+    add(this.resolvedEnglishTitle);
+    if (this.work.aliases !== undefined) {
+      for (let i: number = 0; i < this.work.aliases.length; i++) {
+        add(this.work.aliases[i]);
+      }
     }
-    return built[0];
+    return out;
+  }
+
+  private applyResolvedTmdbDetail(detail: TmdbDetailInfo, reqId: number): boolean {
+    if (!this.alive || this.metaQueryId !== reqId) return false;
+    if (this.overviewText.length === 0 && detail.overview.length > 0) {
+      this.overviewText = detail.overview;
+    }
+    if (this.resolvedYear === undefined && detail.year !== undefined) {
+      this.resolvedYear = detail.year;
+    }
+    if ((this.resolvedOriginalTitle === undefined || this.resolvedOriginalTitle.trim().length === 0) &&
+      detail.originalTitle !== undefined && detail.originalTitle.trim().length > 0) {
+      this.resolvedOriginalTitle = detail.originalTitle.trim();
+    }
+    if (this.resolvedImdbId.length === 0 && detail.imdbId !== undefined && isValidImdbId(detail.imdbId)) {
+      this.resolvedImdbId = detail.imdbId.trim();
+      if (!this.imdbRefetchDone) {
+        this.imdbRefetchDone = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private applyEnglishTitle(rawTitle: string, category: string): boolean {
+    const enTitle: string = rawTitle.trim();
+    if (enTitle.length === 0 || !HAS_LATIN_RE.test(enTitle)) return false;
+    this.resolvedEnglishTitle = enTitle;
+    const year: number | undefined = this.resolvedYear ?? this.work.year;
+    const hasYear: boolean = category === 'movie' && year !== undefined && Number.isInteger(year) && year >= 1880 && year <= 2200;
+    const prefixed: Array<string> = [];
+    const seen: Set<string> = new Set<string>();
+    const addKw = (kw: string): void => {
+      const cleaned: string = kw.trim();
+      if (cleaned.length === 0) return;
+      const lower: string = cleaned.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      prefixed.push(cleaned);
+    };
+    if (hasYear) {
+      addKw(`${enTitle} ${year}`);
+    }
+    addKw(enTitle);
+    for (let i: number = 0; i < this.keywords.length; i++) {
+      addKw(this.keywords[i]);
+    }
+    this.keywords = prefixed;
+    if (!this.userSelectedKeyword && !HAS_LATIN_RE.test(this.activeKeyword)) {
+      const defaultKw: string = hasYear ? `${enTitle} ${year}` : enTitle;
+      if (defaultKw !== this.activeKeyword) {
+        this.activeKeyword = defaultKw;
+        return true;
+      }
+    }
+    return false;
   }
 
   private async ensureTmdbClient(): Promise<TmdbClient | undefined> {
@@ -670,6 +1084,38 @@ struct AggregateDetailPage {
       return;
     }
 
+    if (work.category === 'movie' && work.tmdbId !== undefined) {
+      const reqId: number = ++this.metaQueryId;
+      this.metaLoading = true;
+      try {
+        const client: TmdbClient | undefined = await this.ensureTmdbClient();
+        if (client === undefined || !this.alive || this.metaQueryId !== reqId) return;
+        const detail: TmdbDetailInfo | undefined = await client.detail('movie', work.tmdbId);
+        if (!this.alive || this.metaQueryId !== reqId) return;
+        let needRefetch: boolean = false;
+        if (detail !== undefined) {
+          needRefetch = this.applyResolvedTmdbDetail(detail, reqId);
+        }
+        const baseTitle: string = (this.resolvedOriginalTitle ?? work.originalTitle ?? work.title).trim();
+        if (NON_LATIN_TITLE_RE.test(baseTitle)) {
+          const enTitle: string | undefined = await client.englishTitle('movie', work.tmdbId)
+            .catch((): undefined => undefined);
+          if (!this.alive || this.metaQueryId !== reqId) return;
+          if (enTitle !== undefined && this.applyEnglishTitle(enTitle, 'movie')) {
+            needRefetch = true;
+          }
+        }
+        if (needRefetch) {
+          void this.queryBt();
+        }
+      } catch (_) {
+        // Silent degradation when TMDB detail lookup fails.
+      } finally {
+        if (this.alive && this.metaQueryId === reqId) this.metaLoading = false;
+      }
+      return;
+    }
+
     if (work.category === 'tv' && work.tmdbId !== undefined) {
       const reqId: number = ++this.metaQueryId;
       this.metaLoading = true;
@@ -678,10 +1124,9 @@ struct AggregateDetailPage {
         if (client === undefined || !this.alive || this.metaQueryId !== reqId) return;
         const detail: TmdbDetailInfo | undefined = await client.detail('tv', work.tmdbId);
         if (!this.alive || this.metaQueryId !== reqId) return;
+        let needRefetch: boolean = false;
         if (detail !== undefined) {
-          if (this.overviewText.length === 0 && detail.overview.length > 0) {
-            this.overviewText = detail.overview;
-          }
+          needRefetch = this.applyResolvedTmdbDetail(detail, reqId);
           const totalSeasons: number = detail.numberOfSeasons !== undefined && detail.numberOfSeasons > 0
             ? Math.min(detail.numberOfSeasons, MAX_SEASON_TABS)
             : 1;
@@ -692,6 +1137,18 @@ struct AggregateDetailPage {
         } else {
           this.availableSeasons = [1];
           this.selectedSeason = 1;
+        }
+        const baseTitle: string = (this.resolvedOriginalTitle ?? work.originalTitle ?? work.title).trim();
+        if (NON_LATIN_TITLE_RE.test(baseTitle)) {
+          const enTitle: string | undefined = await client.englishTitle('tv', work.tmdbId)
+            .catch((): undefined => undefined);
+          if (!this.alive || this.metaQueryId !== reqId) return;
+          if (enTitle !== undefined && this.applyEnglishTitle(enTitle, 'tv')) {
+            needRefetch = true;
+          }
+        }
+        if (needRefetch) {
+          void this.queryBt();
         }
         await this.loadTmdbSeasonEpisodes(client, work.tmdbId, this.selectedSeason, reqId);
       } catch (_) {
@@ -730,6 +1187,7 @@ struct AggregateDetailPage {
   private async switchSeason(seasonNum: number): Promise<void> {
     if (seasonNum === this.selectedSeason || this.work.tmdbId === undefined) return;
     this.selectedSeason = seasonNum;
+    this.rebuildEpisodeCards();
     const reqId: number = ++this.metaQueryId;
     this.metaLoading = true;
     try {
@@ -783,12 +1241,34 @@ struct AggregateDetailPage {
     return this.ownedEpisodeFiles;
   }
 
+  private episodeStremioKey(season: number, episode: number): string {
+    return `${season}:${episode}`;
+  }
+
+  private mergeCachedStremioForSeason(season: number): Array<BtMergedResourceItem> {
+    const extra: Array<BtResourceItem> = [];
+    const prefix: string = `${season}:`;
+    this.episodeStremioCache.forEach((items: Array<BtResourceItem>, key: string): void => {
+      if (key.startsWith(prefix)) {
+        for (let i: number = 0; i < items.length; i++) {
+          extra.push(items[i]);
+        }
+      }
+    });
+    if (extra.length === 0) return this.mergedBtItems;
+    const merged: Array<BtMergedResourceItem> = mergeEpisodeBtItems(this.mergedBtItems, extra);
+    return filterBtQualityBaseline(merged, this.work.category);
+  }
+
   private rebuildEpisodeCards(): void {
     if (this.work.category === 'movie') return;
+    const activeSeason: number | undefined = this.work.category === 'tv' ? this.selectedSeason : undefined;
+    const mergedWithSeasonStremio: Array<BtMergedResourceItem> = this.mergeCachedStremioForSeason(this.selectedSeason);
     this.episodeCards = buildEpisodeCards(
       this.metaEpisodes,
       this.filteredOwnedForActiveSeason(),
-      this.mergedBtItems
+      mergedWithSeasonStremio,
+      activeSeason
     );
   }
 
@@ -804,6 +1284,13 @@ struct AggregateDetailPage {
       mikanBaseUrl: this.settings.mikanBaseUrl ?? DEFAULT_MIKAN_BASE_URL,
       dmhyBaseUrl: this.settings.dmhyBaseUrl ?? DEFAULT_DMHY_BASE_URL
     };
+    const expectedTitles: Array<string> = this.collectExpectedTitles();
+    const searchContext: BtSearchContext = {
+      category: this.work.category,
+      imdbId: isValidImdbId(this.resolvedImdbId) ? this.resolvedImdbId : undefined,
+      year: this.resolvedYear ?? this.work.year,
+      expectedTitles: expectedTitles.length > 0 ? expectedTitles : undefined
+    };
     try {
       const result: BtSearchResult = await BtSourceService.queryByCategory(
         this.activeKeyword,
@@ -816,7 +1303,8 @@ struct AggregateDetailPage {
           this.showBatch(batch);
           this.btProgress = `已查询 ${completed} / ${total} 个数据源`;
           return true;
-        }
+        },
+        searchContext
       );
       if (!this.alive || this.queryId !== id) return;
       this.showBatch(result);
@@ -830,9 +1318,7 @@ struct AggregateDetailPage {
   private showBatch(result: BtSearchResult): void {
     this.items = result.items;
     this.sources = result.sources;
-    const sorted: Array<BtResourceItem> = result.items.slice()
-      .sort((a: BtResourceItem, b: BtResourceItem): number => (b.pubDateMs ?? 0) - (a.pubDateMs ?? 0));
-    this.mergedBtItems = mergeCrossSiteItems(sorted);
+    this.mergedBtItems = mergeCrossSiteItems(result.items);
     this.failures = result.failedSites.map((site: string): string =>
       result.sources.find((rule: BtSourceRule): boolean => rule.id === site)?.name ?? '数据源');
     this.rebuildEpisodeCards();
@@ -841,6 +1327,7 @@ struct AggregateDetailPage {
   private selectKeyword(word: string): void {
     const cleaned: string = word.trim();
     if (cleaned.length === 0) return;
+    this.userSelectedKeyword = true;
     if (!this.keywords.includes(cleaned)) {
       this.keywords = this.keywords.concat([cleaned]);
     }
@@ -866,19 +1353,43 @@ struct AggregateDetailPage {
   private openEpisodeSheet(card: AggregateEpisodeCardModel<BtMergedResourceItem>): void {
     this.episodeSheetDialog?.close();
     const sheetTitle: string = card.title.length > 0 ? `${card.label} · ${card.title}` : card.label;
+    const canQueryStremio: boolean = card.episodeNumber !== undefined &&
+      card.episodeNumber > 0 &&
+      isValidImdbId(this.resolvedImdbId);
+    const imdbIdSnapshot: string = this.resolvedImdbId;
+    const seasonSnapshot: number = this.selectedSeason;
+    const episodeSnapshot: number = card.episodeNumber ?? 0;
+    const cacheDirSnapshot: string = this.context().cacheDir;
+    const stremioLoader: ((forceRefresh?: boolean) => Promise<BtSearchResult>) | undefined = canQueryStremio
+      ? (forceRefresh?: boolean): Promise<BtSearchResult> => BtSourceService.queryStremioEpisode(
+          imdbIdSnapshot,
+          seasonSnapshot,
+          episodeSnapshot,
+          cacheDirSnapshot,
+          forceRefresh === true
+        )
+      : undefined;
     this.episodeSheetDialog = new CustomDialogController({
       builder: EpisodeSourcesSheet({
         sheetTitle,
+        category: this.work.category,
         ownedFiles: card.ownedFiles,
         btItems: card.btItems,
         btLoading: this.btLoading,
         btProgress: this.btProgress,
         failures: this.failures,
         activeKeyword: this.activeKeyword,
+        initialSortMode: this.btSortMode,
+        loadEpisodeStremio: stremioLoader,
+        onStremioLoaded: (loadedItems: Array<BtResourceItem>): void => {
+          if (!this.alive || !canQueryStremio) return;
+          this.episodeStremioCache.set(this.episodeStremioKey(seasonSnapshot, episodeSnapshot), loadedItems.slice());
+          this.rebuildEpisodeCards();
+        },
         onOpenKeywordDialog: (): void => this.openKeywordDialog(),
         onRetryBt: (): void => { void this.queryBt(); },
         onPlayOwned: (file: OwnedEpisodeFile): void => { void this.handlePlayOwnedFile(file); },
-        onPickBt: (item: BtMergedResourceItem, mode: BtPickMode): void => this.pickBt(item, mode)
+        onPickBt: (item: BtMergedResourceItem, mode: BtPickMode): void => this.pickBt(item, mode, episodeSnapshot > 0 ? episodeSnapshot : undefined)
       }),
       customStyle: true,
       alignment: DialogAlignment.Bottom,
@@ -935,19 +1446,41 @@ struct AggregateDetailPage {
     throw failure;
   }
 
-  private pickBt(item: BtMergedResourceItem, mode: BtPickMode): void {
+  private pickBt(item: BtMergedResourceItem, mode: BtPickMode, episodeHint?: number): void {
     this.cancelBt();
+    this.pendingEpisodeHint = episodeHint;
     this.downloadTitle = item.title;
     this.locations = btResourceLocations(item.offers);
-    this.openFiles(mode);
+    this.openFiles(mode, item.fileIdx);
   }
 
-  private openFiles(mode: BtPickMode): void {
+  private registerPlaybackSubtitleHint(playback: BtStreamPlayback): void {
+    const isSeries: boolean = this.work.category === 'tv' || this.work.category === 'anime';
+    const parsed: AnitomyElements = parseAnitomy(playback.title);
+    const season: number | undefined = isSeries
+      ? (parsed.season ?? (this.selectedSeason > 0 ? this.selectedSeason : undefined))
+      : undefined;
+    const episode: number | undefined = isSeries
+      ? (parsed.episode ?? (this.pendingEpisodeHint !== undefined && this.pendingEpisodeHint > 0 ? this.pendingEpisodeHint : undefined))
+      : undefined;
+    setPlaybackSubtitleHint(playback.streamUrl, {
+      imdbId: isValidImdbId(this.resolvedImdbId) ? this.resolvedImdbId : undefined,
+      tmdbId: this.work.tmdbId,
+      season,
+      episode,
+      year: this.resolvedYear ?? this.work.year,
+      englishTitle: this.resolvedEnglishTitle.length > 0 ? this.resolvedEnglishTitle : undefined,
+      title: this.work.title
+    });
+  }
+
+  private openFiles(mode: BtPickMode, preferredFileIndex?: number): void {
     const id: number = this.attemptId;
     const defaultDirUri: string = this.settings.btDefaultDownloadDirUri ?? '';
     this.filesDialog = new CustomDialogController({
       builder: BtFilePickerDialog({
         mode,
+        preferredFileIndex,
         defaultDirName: defaultDirUri.length > 0 ? displayNameFromUri(defaultDirUri) : '',
         taskTitle: this.downloadTitle,
         load: (): Promise<TorrentMetadata> => {
@@ -988,10 +1521,19 @@ struct AggregateDetailPage {
         const index: number = matchBtSelectedFiles([file], metadata.files)[0].index;
         return await session.start(index, this.settings.rememberPlaybackPosition, prebufferMb);
       } catch (error) {
+        const failure: Error = error as Error;
+        const code: string = typeof error === 'string' ? error : failure.message;
+        if (code === 'BT_CANCELLED' || !this.alive || id !== this.attemptId) {
+          await session.stop();
+          if (this.session === session) this.session = undefined;
+          throw failure;
+        }
+        if (this.nextLocation >= this.locations.length) {
+          throw failure;
+        }
         await session.stop();
         this.checkAttempt(id);
         this.session = undefined;
-        if (this.nextLocation >= this.locations.length) throw error as Error;
         metadata = undefined;
       }
     }
@@ -1015,6 +1557,7 @@ struct AggregateDetailPage {
             return;
           }
           this.session = undefined;
+          this.registerPlaybackSubtitleHint(playback);
           if (this.payload?.onPlayBt !== undefined) {
             this.payload.onPlayBt(playback);
           } else {
@@ -1136,8 +1679,35 @@ struct AggregateDetailPage {
     }));
   }
 
-  private movieGroupedSections(): Array<BtGroupedSection<BtMergedResourceItem>> {
-    return groupBtItemsByMode(this.mergedBtItems, this.movieGroupMode);
+  private movieFilteredSortedItems(): Array<BtMergedResourceItem> {
+    const filtered: Array<BtMergedResourceItem> = this.mergedBtItems.filter(
+      (item: BtMergedResourceItem): boolean =>
+        matchesBtTagFilter(item, this.btTagFilter) &&
+        (!this.onlySeeded || (item.seeders !== undefined && item.seeders > 0))
+    );
+    return sortBtMergedItems(filtered, this.btSortMode);
+  }
+
+  private hasMovieActiveFilter(): boolean {
+    return this.mergedBtItems.length > 0 && (this.btTagFilter !== 'all' || this.onlySeeded);
+  }
+
+  private clearMovieFilters(): void {
+    this.btTagFilter = 'all';
+    this.onlySeeded = false;
+  }
+
+  @Builder private movieSortMenu() {
+    Menu() {
+      ForEach(BT_SORT_OPTIONS, (opt: BtSortOptionItem) => {
+        MenuItem({ content: opt.menuLabel })
+          .selected(this.btSortMode === opt.key)
+          .selectIcon(true)
+          .onClick((): void => {
+            this.btSortMode = opt.key;
+          })
+      }, (opt: BtSortOptionItem): string => opt.key)
+    }
   }
 
   @Builder
@@ -1546,6 +2116,24 @@ struct AggregateDetailPage {
     })
   }
 
+  @Builder private movieQualityChips(chips: Array<string>) {
+    if (chips.length > 0) {
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(chips, (chip: string, index: number) => {
+          Text(chip)
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(isHighlightQualityChip(chip) ? Tokens.accentOnDark : HERO_TEXT)
+            .backgroundColor(isHighlightQualityChip(chip) ? DETAIL_ACCENT_SOFT : HERO_CHIP_BG)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .margin({ right: Tokens.space1, bottom: 2 })
+            .borderRadius(6)
+            .maxLines(1)
+        }, (chip: string, index: number): string => `${chip}:${index}`)
+      }.width('100%')
+    }
+  }
+
   @Builder private movieBtCard(item: BtMergedResourceItem) {
     Column({ space: Tokens.space2 }) {
       Text(item.title)
@@ -1556,6 +2144,7 @@ struct AggregateDetailPage {
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
+      this.movieQualityChips(formatBtQualityTagChips(item.qualityTags))
       Row({ space: Tokens.space2 }) {
         Column({ space: 2 }) {
           if (formatBtCompactMeta(item).length > 0) {
@@ -1576,7 +2165,7 @@ struct AggregateDetailPage {
                 .margin({ right: Tokens.space1, top: 2 })
                 .borderRadius(6)
                 .maxLines(1)
-            }, (offer: BtResourceOffer): string => offer.sourceId)
+            }, (offer: BtResourceOffer): string => `${offer.sourceId}|${offer.sourceName}`)
           }
         }
         .layoutWeight(1)
@@ -1619,6 +2208,7 @@ struct AggregateDetailPage {
     .backgroundColor(DETAIL_CARD_BG)
     .borderRadius(Tokens.radiusL)
     .alignItems(HorizontalAlign.Start)
+    .opacity(item.seeders === 0 ? 0.68 : 1)
   }
 
   @Builder private movieBtSection() {
@@ -1626,7 +2216,7 @@ struct AggregateDetailPage {
       this.movieOwnedBar()
 
       Row({ space: Tokens.space2 }) {
-        Text('BT 资源')
+        Text(this.mergedBtItems.length > 0 ? `BT 资源 · ${this.movieFilteredSortedItems().length}` : 'BT 资源')
           .fontSize(Tokens.fontTitle)
           .fontWeight(FontWeight.Bold)
           .fontColor(HERO_TEXT)
@@ -1634,8 +2224,24 @@ struct AggregateDetailPage {
           LoadingProgress().width(16).height(16).color(Tokens.accentOnDark)
         }
         Blank()
+        Button({ type: ButtonType.Capsule, stateEffect: false }) {
+          Row({ space: 3 }) {
+            Text(sortShortLabel(this.btSortMode))
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(HERO_TEXT)
+            SymbolGlyph($r('sys.symbol.chevron_down'))
+              .fontSize(12)
+              .fontColor([HERO_TEXT_SECONDARY])
+          }
+          .padding({ left: 10, right: 8 })
+        }
+        .height(30)
+        .backgroundColor(HERO_CHIP_BG)
+        .accessibilityText('排序')
+        .bindMenu(this.movieSortMenu(), { systemMaterial: immersiveMenuMaterial() })
         Button('换关键词', { type: ButtonType.Capsule })
-          .height(32)
+          .height(30)
           .padding({ left: 12, right: 12 })
           .fontSize(Tokens.fontCaption)
           .fontColor(HERO_TEXT)
@@ -1643,23 +2249,34 @@ struct AggregateDetailPage {
           .onClick((): void => this.openKeywordDialog())
       }.width('100%').alignItems(VerticalAlign.Center)
 
-      Row() {
-        InteractiveSegmentBar({
-          items: MOVIE_GROUP_ITEMS,
-          selectedKey: this.movieGroupMode,
-          fitWidth: true,
-          darkGlass: true,
-          translucent: true,
-          itemHeight: 34,
-          itemPaddingH: 14,
-          fontSize: Tokens.fontCaption,
-          onSelect: (key: string): void => {
-            this.movieGroupMode = parseGroupMode(key);
+      Scroll() {
+        Row({ space: Tokens.space1 }) {
+          ForEach(BT_TAG_FILTER_OPTIONS, (opt: BtOptionItem) => {
+            Button(formatTagChipLabel(opt, this.mergedBtItems, this.onlySeeded), { type: ButtonType.Capsule, stateEffect: false })
+              .height(30)
+              .padding({ left: 11, right: 11 })
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(this.btTagFilter === opt.key ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.btTagFilter === opt.key ? Color.White : HERO_TEXT_SECONDARY)
+              .backgroundColor(this.btTagFilter === opt.key ? Tokens.accentFill : DETAIL_CARD_BG)
+              .onClick((): void => { this.btTagFilter = parseTagFilter(opt.key); })
+          }, (opt: BtOptionItem): string => `mf:${opt.key}:${this.btTagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${countMatchingTagItems(this.mergedBtItems, opt.key, this.onlySeeded)}`)
+          if (hasSeededAndDeadMix(this.mergedBtItems)) {
+            Button('仅看有种', { type: ButtonType.Capsule, stateEffect: false })
+              .height(30)
+              .padding({ left: 11, right: 11 })
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(this.onlySeeded ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.onlySeeded ? Tokens.accentOnDark : HERO_TEXT_SECONDARY)
+              .backgroundColor(this.onlySeeded ? DETAIL_ACCENT_SOFT : DETAIL_CARD_BG)
+              .onClick((): void => { this.onlySeeded = !this.onlySeeded; })
           }
-        })
+        }
       }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Start)
       .width('100%')
-      .justifyContent(FlexAlign.Start)
 
       if (this.failures.length > 0 && !this.btLoading) {
         Row({ space: Tokens.space2 }) {
@@ -1677,23 +2294,10 @@ struct AggregateDetailPage {
         .borderRadius(Tokens.radiusS)
       }
 
-      if (this.movieGroupedSections().length > 0) {
-        ForEach(this.movieGroupedSections(), (section: BtGroupedSection<BtMergedResourceItem>) => {
-          Column({ space: Tokens.space2 }) {
-            Row({ space: Tokens.space1 }) {
-              Text(section.label)
-                .fontSize(Tokens.fontCaption)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(HERO_TEXT)
-              Text(`${section.items.length}`)
-                .fontSize(11)
-                .fontColor(HERO_TEXT_SECONDARY)
-            }.width('100%').padding({ left: 2, top: 4 })
-            ForEach(section.items, (item: BtMergedResourceItem) => {
-              this.movieBtCard(item)
-            }, (item: BtMergedResourceItem): string => `${this.movieGroupMode}:${section.key}:${item.key}:${item.offers.length}:${this.queryId}`)
-          }.width('100%')
-        }, (section: BtGroupedSection<BtMergedResourceItem>): string => `${this.movieGroupMode}:${section.key}:${section.items.length}:${this.queryId}`)
+      if (this.movieFilteredSortedItems().length > 0) {
+        ForEach(this.movieFilteredSortedItems(), (item: BtMergedResourceItem) => {
+          this.movieBtCard(item)
+        }, (item: BtMergedResourceItem): string => `${item.key}:${item.offers.length}:${item.fileIdx ?? -1}`)
       } else if (this.btLoading) {
         Row({ space: Tokens.space2 }) {
           LoadingProgress().width(20).height(20).color(Tokens.accentOnDark)
@@ -1703,9 +2307,17 @@ struct AggregateDetailPage {
         Column() {
           this.darkEmptyState(
             $r('sys.symbol.compass_circle_fill'),
-            this.sources.length === 0 ? '该分类暂无启用数据源' : '没有匹配资源',
-            this.sources.length > 0 ? '重试' : '',
-            (): void => { void this.queryBt(); }
+            this.sources.length === 0
+              ? '该分类暂无启用数据源'
+              : (this.mergedBtItems.length > 0 ? '当前筛选下无匹配资源' : '没有匹配资源'),
+            this.hasMovieActiveFilter() ? '清空筛选' : (this.sources.length > 0 ? '重试' : ''),
+            (): void => {
+              if (this.hasMovieActiveFilter()) {
+                this.clearMovieFilters();
+              } else {
+                void this.queryBt();
+              }
+            }
           )
         }.width('100%').constraintSize({ minHeight: 160 }).justifyContent(FlexAlign.Center)
       }

@@ -21,6 +21,7 @@ export interface DiscoveryWorkItem {
   readonly rating?: number;
   readonly overview?: string;
   readonly tmdbId?: number;
+  readonly imdbId?: string;
   readonly bangumiId?: number;
   readonly weekday?: number;
 }
@@ -49,7 +50,8 @@ export interface AggregateMatchCandidate {
   readonly tmdbId?: number;
 }
 
-const MAX_BT_KEYWORDS: number = 8;
+const MAX_BT_KEYWORDS: number = 10;
+const ENGLISH_PUNCT_CLEAN_RE: RegExp = /[:：–—·!?,;]+|\s+-\s+/g;
 
 /** Normalizes a media title for conservative aggregate matching (reusing BangumiModel rules). */
 export function normalizeAggregateTitle(raw: string): string {
@@ -116,23 +118,60 @@ export function buildBtSearchKeywords(work: DiscoveryWorkItem): Array<string> {
     seen.add(lower);
     out.push(cleaned);
   };
+  const pushWithVariant = (raw: string | undefined): void => {
+    if (raw === undefined) return;
+    push(raw);
+    const trimmed: string = raw.trim().replace(/\s+/g, ' ');
+    if (trimmed.length > 0 && !CJK_TITLE_RE.test(trimmed)) {
+      const stripped: string = trimmed.replace(ENGLISH_PUNCT_CLEAN_RE, ' ').trim().replace(/\s+/g, ' ');
+      if (stripped.length > 0 && stripped.toLowerCase() !== trimmed.toLowerCase()) {
+        push(stripped);
+      }
+    }
+  };
 
-  push(work.title);
-  push(work.originalTitle);
+  pushWithVariant(work.title);
+  pushWithVariant(work.originalTitle);
   if (work.year !== undefined && Number.isInteger(work.year) && work.year >= 1880 && work.year <= 2200) {
     const yearBase: string = work.originalTitle !== undefined && work.originalTitle.trim().length > 0
       ? work.originalTitle.trim()
       : work.title.trim();
     if (yearBase.length > 0) {
-      push(`${yearBase} ${work.year}`);
+      pushWithVariant(`${yearBase} ${work.year}`);
     }
   }
   if (work.aliases !== undefined) {
     for (let i: number = 0; i < work.aliases.length; i++) {
-      push(work.aliases[i]);
+      pushWithVariant(work.aliases[i]);
     }
   }
   return out;
+}
+
+const CJK_TITLE_RE: RegExp = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+/**
+ * Picks the default BT search keyword for a discovery work.
+ * Movies with a non-CJK original title and year default to `${originalTitle} ${year}` for precision.
+ */
+export function pickDefaultBtSearchKeyword(
+  work: DiscoveryWorkItem,
+  candidates: ReadonlyArray<string>
+): string {
+  const orig: string = work.originalTitle !== undefined ? work.originalTitle.trim() : '';
+  if (work.category === 'movie') {
+    if (orig.length > 0 && !CJK_TITLE_RE.test(orig) &&
+      work.year !== undefined && Number.isInteger(work.year) && work.year >= 1880 && work.year <= 2200) {
+      return `${orig} ${work.year}`;
+    }
+    if (orig.length > 0) return orig;
+    return candidates.length > 0 ? candidates[0] : work.title;
+  }
+  if (candidates.length === 0) return work.title;
+  if (work.category !== 'anime' && orig.length > 0) {
+    return orig;
+  }
+  return candidates[0];
 }
 
 /** Computes the aggregate badge kind from a work's matched owned sources. */
@@ -237,19 +276,81 @@ export interface AggregateEpisodeCardModel<T> {
   readonly btItems: Array<T>;
 }
 
+export interface BtSeasonInfo {
+  readonly season?: number;
+  readonly isMultiSeason: boolean;
+}
+
 const EXCLUDED_EPISODE_NUMBERS: ReadonlySet<number> = new Set<number>([
   360, 480, 540, 576, 720, 1080, 1440, 2160, 4320
 ]);
 
 const COLLECTION_MARKER_RE: RegExp = /\b(?:complete|batch|collection)\b|全集|合集|全\s*\d{1,4}\s*[话話集]/i;
-const BRACKET_RANGE_RE: RegExp = /[\[\(【（]\s*(\d{1,4})\s*[-~～]\s*(\d{1,4})\s*[\]\)】）]/;
-const PLAIN_RANGE_RE: RegExp = /(?:^|[\s._])(\d{1,3})\s*[-~～]\s*(\d{1,3})(?:$|[\s._\[\(【（v])/i;
+const BRACKET_RANGE_RE: RegExp = /[\[\(【（]\s*(\d{1,4})\s*[-–—~～]\s*(\d{1,4})\s*[\]\)】）]/;
+const PLAIN_RANGE_RE: RegExp = /(?:^|[\s._])(\d{1,3})\s*[-–—~～]\s*(\d{1,3})(?:$|[\s._\[\(【（v])/i;
+const DOUBLE_EP_RANGE_RE: RegExp = /(?<![a-z0-9])s\d{1,2}[\s._-]*e\d{1,3}\s*[-–—~～]\s*e?\d{1,3}(?![a-z0-9])/i;
 const SXXEXX_RE: RegExp = /(?<![a-z0-9])s\d{1,2}[\s._-]*e(\d{1,4})(?:v\d+)?(?![a-z0-9])/i;
 const CN_EP_RE: RegExp = /第\s*(\d{1,4})\s*[话話集期]/;
 const EP_PREFIX_RE: RegExp = /(?<![a-z0-9])ep\.?\s*[-_]?\s*(\d{1,4})(?:v\d+)?(?![a-z0-9])/i;
 const E_PREFIX_RE: RegExp = /(?<![a-z0-9])e(\d{1,4})(?:v\d+)?(?![a-z0-9])/i;
 const DASH_EP_RE: RegExp = /\s-\s+(\d{1,4})(?:v\d+)?(?=\s|[\[\(【（.]|$)/;
 const BRACKET_EP_RE: RegExp = /[\[\(【（]\s*(\d{1,4})(?:v\d+)?\s*[\]\)】）]/g;
+
+const MULTI_SEASON_RANGE_RE: RegExp = /(?<![a-z0-9])s(\d{1,2})\s*[-–—~～]\s*s?(\d{1,2})(?![a-z0-9])/i;
+const MULTI_SEASON_WORD_RE: RegExp = /(?<![a-z0-9])seasons?[\s._-]*(\d{1,2})\s*[-–—~～]\s*(\d{1,2})(?![a-z0-9])/i;
+const MULTI_SEASON_COMPLETE_RE: RegExp = /(?<![a-z0-9])complete\s+series(?![a-z0-9])|全\s*[1-9]\d*\s*季/i;
+const SINGLE_SXXEXX_SEASON_RE: RegExp = /(?<![a-z0-9])s(\d{1,2})[\s._-]*e\d{1,4}(?:v\d+)?(?![a-z0-9])/i;
+const SINGLE_SEASON_WORD_RE: RegExp = /(?<![a-z0-9])season[\s._-]*(\d{1,2})(?![a-z0-9])/i;
+const SINGLE_CN_SEASON_RE: RegExp = /第\s*(\d{1,2})\s*季/;
+const SINGLE_ORDINAL_SEASON_RE: RegExp = /(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)\s+season(?![a-z0-9])/i;
+const SINGLE_S_WORD_RE: RegExp = /(?<![a-z0-9])s(\d{1,2})(?![a-z0-9])/i;
+
+function isValidSeasonNumber(num: number): boolean {
+  return Number.isInteger(num) && num >= 1 && num <= 50;
+}
+
+/** Extracts single-season number or detects cross-season packs from a release title. */
+export function extractBtSeasonInfo(text: string): BtSeasonInfo {
+  if (text.length === 0) return { isMultiSeason: false };
+
+  const multiRange: RegExpExecArray | null = MULTI_SEASON_RANGE_RE.exec(text);
+  if (multiRange !== null) {
+    const start: number = Number(multiRange[1]);
+    const end: number = Number(multiRange[2]);
+    if (isValidSeasonNumber(start) && isValidSeasonNumber(end) && end > start) {
+      return { isMultiSeason: true };
+    }
+  }
+  const multiWord: RegExpExecArray | null = MULTI_SEASON_WORD_RE.exec(text);
+  if (multiWord !== null) {
+    const start: number = Number(multiWord[1]);
+    const end: number = Number(multiWord[2]);
+    if (isValidSeasonNumber(start) && isValidSeasonNumber(end) && end > start) {
+      return { isMultiSeason: true };
+    }
+  }
+  if (MULTI_SEASON_COMPLETE_RE.test(text)) {
+    return { isMultiSeason: true };
+  }
+
+  const singlePatterns: ReadonlyArray<RegExp> = [
+    SINGLE_SXXEXX_SEASON_RE,
+    SINGLE_SEASON_WORD_RE,
+    SINGLE_CN_SEASON_RE,
+    SINGLE_ORDINAL_SEASON_RE,
+    SINGLE_S_WORD_RE
+  ];
+  for (let i: number = 0; i < singlePatterns.length; i++) {
+    const match: RegExpExecArray | null = singlePatterns[i].exec(text);
+    if (match !== null) {
+      const season: number = Number(match[1]);
+      if (isValidSeasonNumber(season)) {
+        return { season, isMultiSeason: false };
+      }
+    }
+  }
+  return { isMultiSeason: false };
+}
 
 function isValidEpisodeNumber(num: number, allowYearRange: boolean): boolean {
   if (!Number.isInteger(num) || num <= 0 || num > 2000) return false;
@@ -259,6 +360,7 @@ function isValidEpisodeNumber(num: number, allowYearRange: boolean): boolean {
 }
 
 function hasEpisodeRange(text: string): boolean {
+  if (DOUBLE_EP_RANGE_RE.test(text)) return true;
   const bracketMatch: RegExpExecArray | null = BRACKET_RANGE_RE.exec(text);
   if (bracketMatch !== null) {
     const start: number = Number(bracketMatch[1]);
@@ -340,11 +442,13 @@ export function extractEpisodeNumberFromText(raw: string | undefined): number | 
 /**
  * Merges metadata episodes, owned playable episode files, and BT search items into sorted episode cards.
  * Unrecognized or full-season BT items (and unnumbered owned files) are collected into a trailing collection card.
+ * When activeSeason > 0 is given, BT items whose title explicitly specifies a different single season are excluded.
  */
 export function buildEpisodeCards<T extends { readonly title: string; readonly episodeLabel?: string }>(
   metaEpisodes: ReadonlyArray<AggregateMetaEpisode>,
   ownedFiles: ReadonlyArray<OwnedEpisodeFile>,
-  btItems: ReadonlyArray<T>
+  btItems: ReadonlyArray<T>,
+  activeSeason?: number
 ): Array<AggregateEpisodeCardModel<T>> {
   const metaMap: Map<number, AggregateMetaEpisode> = new Map<number, AggregateMetaEpisode>();
   const ownedByEp: Map<number, Array<OwnedEpisodeFile>> = new Map<number, Array<OwnedEpisodeFile>>();
@@ -378,8 +482,21 @@ export function buildEpisodeCards<T extends { readonly title: string; readonly e
 
   for (let i: number = 0; i < btItems.length; i++) {
     const item: T = btItems[i];
-    const epNum: number | undefined = extractEpisodeNumberFromText(item.episodeLabel)
-      ?? extractEpisodeNumberFromText(item.title);
+    const titleSeason: BtSeasonInfo = extractBtSeasonInfo(item.title);
+    const seasonInfo: BtSeasonInfo = (titleSeason.isMultiSeason || titleSeason.season !== undefined)
+      ? titleSeason
+      : (item.episodeLabel !== undefined ? extractBtSeasonInfo(item.episodeLabel) : titleSeason);
+    if (activeSeason !== undefined && activeSeason > 0 &&
+      seasonInfo.season !== undefined && !seasonInfo.isMultiSeason &&
+      seasonInfo.season !== activeSeason) {
+      continue;
+    }
+    const titleEpNum: number | undefined = extractEpisodeNumberFromText(item.title);
+    const isSeasonPackNoEp: boolean = (seasonInfo.isMultiSeason || seasonInfo.season !== undefined) &&
+      titleEpNum === undefined;
+    const epNum: number | undefined = isSeasonPackNoEp
+      ? undefined
+      : (titleEpNum ?? extractEpisodeNumberFromText(item.episodeLabel));
     if (epNum !== undefined) {
       epSet.add(epNum);
       const list: Array<T> = btByEp.get(epNum) ?? [];

@@ -127,6 +127,9 @@ export interface PlayerInfoMediaLike {
   readonly videoHeightPx: number | 'unknown';
   readonly videoFrameRateHundredths?: number | 'unknown';
   readonly videoBitrateBps?: number | 'unknown';
+  readonly videoPrimaries?: string;
+  readonly videoTransfer?: string;
+  readonly videoMatrix?: string;
   readonly hdrType: string;
   readonly dolbyVisionProfile?: string;
   readonly audioCodec?: string;
@@ -215,10 +218,17 @@ export function formatGamutName(primaries: string | undefined): string {
 export function formatColorGamutTag(state: PlayerInfoStateLike): string {
   const input = state.mediaPlaybackInfo;
   const output = state.outputInfo;
-  const gamut: string = formatGamutName(output.videoOutputPrimaries);
-  const transfer: string = (output.videoOutputTransfer ?? 'unknown').toLowerCase();
+  const inputGamut: string = formatGamutName(input.videoPrimaries);
+  const gamut: string = inputGamut.length > 0 ? inputGamut : formatGamutName(output.videoOutputPrimaries);
+  const inputTransfer: string = (input.videoTransfer ?? 'unknown').toLowerCase();
+  const outputTransfer: string = (output.videoOutputTransfer ?? 'unknown').toLowerCase();
+  const transfer: string = inputTransfer.length > 0 && inputTransfer !== 'unknown'
+    ? inputTransfer
+    : outputTransfer;
   let range: string = '';
-  if (input.hdrType === 'dolby-vision' || output.videoOutputMatrix?.toLowerCase() === 'dolbyvision' ||
+  if (input.hdrType === 'dolby-vision' ||
+    input.videoMatrix?.toLowerCase() === 'dolbyvision' ||
+    output.videoOutputMatrix?.toLowerCase() === 'dolbyvision' ||
     (input.dolbyVisionProfile !== undefined && input.dolbyVisionProfile !== '' && input.dolbyVisionProfile !== 'unknown')) {
     range = 'Dolby Vision';
   } else if (input.hdrType === 'hdr-vivid') {
@@ -228,7 +238,7 @@ export function formatColorGamutTag(state: PlayerInfoStateLike): string {
   } else if (transfer === 'hlg' || transfer === 'arib-std-b67') {
     range = 'HLG';
   } else if (transfer === 'bt.1886' || transfer === 'srgb' || transfer === 'gamma2.2' ||
-    transfer === 'gamma2.4' || transfer === 'linear' || gamut.length > 0) {
+    transfer === 'gamma2.4' || transfer === 'linear') {
     range = 'SDR';
   }
   const parts: Array<string> = [];
@@ -293,7 +303,7 @@ export function decodeLabel(hw: boolean | 'unknown'): string {
   if (hw === 'unknown') return '未知';
   return hw ? '硬解' : '软解';
 }
-export type PlayerMenuSubPage = 'none' | 'subtitle-external' | 'subtitle-style' | 'subtitle-secondary' | 'more-info' | 'more-enhance' | 'more-chapters' | 'more-intro-outro' | 'more-sound' | 'more-picture' | 'more-color' | 'more-tools' | 'more-quality';
+export type PlayerMenuSubPage = 'none' | 'subtitle-tracks' | 'audio-tracks' | 'subtitle-external' | 'subtitle-online' | 'subtitle-style' | 'subtitle-secondary' | 'more-info' | 'more-enhance' | 'more-chapters' | 'more-intro-outro' | 'more-sound' | 'more-picture' | 'more-color' | 'more-tools' | 'more-quality';
 
 export interface PlayerChapter {
   readonly index: number;
@@ -419,6 +429,15 @@ export function openMenuSubPage(current: PlayerMenuState, subPage: PlayerMenuSub
 export function stepBackMenu(current: PlayerMenuState): MenuBackResult {
   if (current.subPage === 'more-color') {
     return { next: { root: current.root, subPage: 'more-picture' }, consumed: true };
+  }
+  if (current.subPage === 'subtitle-online') {
+    return { next: { root: 'subtitle', subPage: 'subtitle-external' }, consumed: true };
+  }
+  if (current.subPage === 'subtitle-tracks') {
+    return { next: { root: 'subtitle', subPage: 'none' }, consumed: true };
+  }
+  if (current.subPage === 'audio-tracks') {
+    return { next: { root: 'audio', subPage: 'none' }, consumed: true };
   }
   if (current.subPage !== 'none') {
     return { next: { root: current.root, subPage: 'none' }, consumed: true };

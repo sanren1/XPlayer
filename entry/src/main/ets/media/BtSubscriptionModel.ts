@@ -9,7 +9,56 @@ export const DEFAULT_XPLAYER_SUBSCRIPTION_NAME: string = 'XPlayer 官方订阅�
 export const CUSTOM_SITE_SUBSCRIPTION_ID: string = '__custom_sites__';
 export const MAX_BT_SUBSCRIPTION_BYTES: number = 1024 * 1024;
 
-export const MOVIE_TV_JSON_SEED_VERSION: number = 2;
+export const MOVIE_TV_JSON_SEED_VERSION: number = 5;
+
+export interface BtJsonMapping {
+  readonly itemsPath?: string;
+  readonly title: string;
+  readonly infoHash?: string;
+  readonly magnet?: string;
+  readonly torrentUrl?: string;
+  readonly detailUrl?: string;
+  readonly sizeBytes?: string;
+  readonly seeders?: string;
+  readonly pubDate?: string;
+  readonly imdbSearchUrl?: string;
+}
+
+const JSON_PATH_RE: RegExp = /^[A-Za-z0-9_.\-]+$/;
+
+function cleanMappingPath(raw: Object | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed: string = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) return undefined;
+  return JSON_PATH_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function cleanMappingImdbUrl(raw: Object | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed: string = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const probe: string = trimmed.replace(/\{imdbId\}/g, 'tt0000001').replace(/\{imdbDigits\}/g, '0000001');
+  return buildRssSearchUrl(probe, '') !== undefined ? trimmed : undefined;
+}
+
+export function normalizeBtJsonMapping(raw: Object | undefined | null): BtJsonMapping | undefined {
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec: Record<string, Object> = raw as Record<string, Object>;
+  const title: string | undefined = cleanMappingPath(rec['title']);
+  if (title === undefined) return undefined;
+  return {
+    itemsPath: cleanMappingPath(rec['itemsPath']),
+    title,
+    infoHash: cleanMappingPath(rec['infoHash']),
+    magnet: cleanMappingPath(rec['magnet']),
+    torrentUrl: cleanMappingPath(rec['torrentUrl']),
+    detailUrl: cleanMappingPath(rec['detailUrl']),
+    sizeBytes: cleanMappingPath(rec['sizeBytes']),
+    seeders: cleanMappingPath(rec['seeders']),
+    pubDate: cleanMappingPath(rec['pubDate']),
+    imdbSearchUrl: cleanMappingImdbUrl(rec['imdbSearchUrl'])
+  };
+}
 
 export const DEFAULT_MOVIE_TV_JSON_RULES: ReadonlyArray<BtSourceRule> = [
   {
@@ -20,8 +69,8 @@ export const DEFAULT_MOVIE_TV_JSON_RULES: ReadonlyArray<BtSourceRule> = [
     factoryId: 'json',
     jsonAdapter: 'yts',
     categories: ['movie'],
-    searchUrl: 'https://yts.lt/api/v2/list_movies.json?query_term={keyword}&limit=30',
-    latestUrl: 'https://yts.lt/api/v2/list_movies.json?sort_by=date_added&limit=30',
+    searchUrl: 'https://yts.bz/api/v2/list_movies.json?query_term={keyword}&limit=30',
+    latestUrl: 'https://yts.bz/api/v2/list_movies.json?sort_by=date_added&limit=30',
     tier: 0,
     nsfw: false,
     enabled: true,
@@ -91,14 +140,72 @@ export const DEFAULT_MOVIE_TV_JSON_RULES: ReadonlyArray<BtSourceRule> = [
     id: 'preset:knaben-all',
     subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
     name: 'Knaben 聚合',
-    description: 'Knaben 公开聚合 JSON 源（直连可能超时，需代理按需开启）',
+    description: 'Knaben 多站聚合 JSON 源（按做种排序）',
     factoryId: 'json',
     jsonAdapter: 'knaben',
     categories: ['movie', 'tv', 'anime', 'other'],
     searchUrl: 'https://api.knaben.org/v1',
     tier: 0,
     nsfw: false,
-    enabled: false,
+    enabled: true,
+    supported: true
+  },
+  {
+    id: 'preset:torrentio',
+    subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
+    name: 'Torrentio',
+    description: 'Torrentio Stremio 聚合流源（按 IMDb 精准匹配）',
+    factoryId: 'stremio',
+    categories: ['movie', 'tv'],
+    searchUrl: 'https://torrentio.strem.fun',
+    tier: 0,
+    nsfw: false,
+    enabled: true,
+    supported: true
+  },
+  {
+    id: 'preset:solidtorrents-video',
+    subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
+    name: 'BitSearch (SolidTorrents)',
+    description: 'BitSearch / SolidTorrents 公开视频 JSON 源',
+    factoryId: 'json',
+    jsonAdapter: 'generic',
+    categories: ['movie', 'tv', 'other'],
+    searchUrl: 'https://bitsearch.eu/api/v1/search?q={keyword}&category=Video&sort=seeders',
+    jsonMapping: {
+      itemsPath: 'results',
+      title: 'title',
+      infoHash: 'infohash',
+      sizeBytes: 'size',
+      seeders: 'seeders',
+      pubDate: 'updatedAt'
+    },
+    tier: 0,
+    nsfw: false,
+    enabled: true,
+    supported: true
+  },
+  {
+    id: 'preset:torrents-csv',
+    subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
+    name: 'Torrents-CSV',
+    description: 'Torrents-CSV 公开 JSON 源',
+    factoryId: 'json',
+    jsonAdapter: 'generic',
+    categories: ['movie', 'tv', 'other'],
+    searchUrl: 'https://torrents-csv.com/service/search?q={keyword}&size=40',
+    latestUrl: 'https://torrents-csv.com/service/new',
+    jsonMapping: {
+      itemsPath: 'torrents',
+      title: 'name',
+      infoHash: 'infohash',
+      sizeBytes: 'size_bytes',
+      seeders: 'seeders',
+      pubDate: 'created_unix'
+    },
+    tier: 0,
+    nsfw: false,
+    enabled: true,
     supported: true
   }
 ];
@@ -124,15 +231,15 @@ export interface BtSubscriptionRecord {
 
 export type BtSourceCategory = 'anime' | 'tv' | 'movie' | 'other';
 export const BT_SOURCE_CATEGORIES: ReadonlyArray<BtSourceCategory> = ['anime', 'tv', 'movie', 'other'];
-export type BtJsonAdapterKind = 'yts' | 'eztv' | 'knaben' | 'apibay';
-export const BT_JSON_ADAPTERS: ReadonlyArray<BtJsonAdapterKind> = ['yts', 'eztv', 'knaben', 'apibay'];
+export type BtJsonAdapterKind = 'generic' | 'yts' | 'eztv' | 'knaben' | 'apibay';
+export const BT_JSON_ADAPTERS: ReadonlyArray<BtJsonAdapterKind> = ['generic', 'yts', 'eztv', 'knaben', 'apibay'];
 
 export function isBtSourceCategory(value: string | undefined): boolean {
   return value === 'anime' || value === 'tv' || value === 'movie' || value === 'other';
 }
 
 export function isBtJsonAdapterKind(value: string | undefined): boolean {
-  return value === 'yts' || value === 'eztv' || value === 'knaben' || value === 'apibay';
+  return value === 'generic' || value === 'yts' || value === 'eztv' || value === 'knaben' || value === 'apibay';
 }
 
 export function inferDefaultBtSourceCategories(id: string, name: string): Array<BtSourceCategory> {
@@ -140,10 +247,16 @@ export function inferDefaultBtSourceCategories(id: string, name: string): Array<
   const lowerName: string = name.toLowerCase();
   if (lowerId.includes('dmhy') || lowerId.includes('mikan') || lowerId.includes('acgnx') ||
     lowerId.includes('animegarden') || lowerId.includes('nyaa') || lowerId.includes('acgrip') ||
-    lowerId.includes('bangumi') || lowerId.includes('comicat') || lowerId.includes('miobt') ||
-    name.includes('动漫') || name.includes('蜜柑') || name.includes('番组') ||
+    lowerId.includes('acg-rip') || lowerId.includes('bangumi') || lowerId.includes('comicat') ||
+    lowerId.includes('miobt') || name.includes('动漫') || name.includes('蜜柑') || name.includes('番组') ||
     lowerName.includes('nyaa') || lowerName.includes('anime')) {
     return ['anime'];
+  }
+  if (lowerId.includes('torrentio') || lowerId.includes('stremio') || lowerName.includes('torrentio')) {
+    return ['movie', 'tv'];
+  }
+  if (lowerId.includes('solidtorrents') || lowerId.includes('torrents-csv')) {
+    return ['movie', 'tv', 'other'];
   }
   if (lowerId.includes('yts') || name.includes('电影')) {
     return ['movie'];
@@ -193,8 +306,9 @@ export function ruleMatchesCategory(
 }
 
 export interface CustomBtSiteOptions {
-  readonly factoryId?: 'rss' | 'json';
+  readonly factoryId?: 'rss' | 'json' | 'stremio';
   readonly jsonAdapter?: BtJsonAdapterKind;
+  readonly jsonMapping?: BtJsonMapping;
   readonly categories?: Array<BtSourceCategory>;
 }
 
@@ -203,7 +317,7 @@ export interface BtSourceRule {
   readonly subscriptionId: string;
   readonly name: string;
   readonly description: string;
-  readonly factoryId: 'rss' | 'json' | 'web-selector';
+  readonly factoryId: 'rss' | 'json' | 'stremio' | 'web-selector';
   readonly searchUrl: string;
   readonly latestUrl?: string;
   readonly tier: number;
@@ -212,6 +326,7 @@ export interface BtSourceRule {
   readonly supported: boolean;
   readonly categories?: Array<BtSourceCategory>;
   readonly jsonAdapter?: BtJsonAdapterKind;
+  readonly jsonMapping?: BtJsonMapping;
 }
 
 export interface BtSubscriptionState {
@@ -224,25 +339,46 @@ export interface BtSubscriptionState {
   categoryOverrides?: Record<string, Array<BtSourceCategory>>;
 }
 
+function cleanStremioBaseUrl(rawUrl: string): string {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0 || !/^https:\/\//i.test(trimmed)) return '';
+  const stripped: string = trimmed.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+  const clean: string = sanitizeBtTrackerUrl(stripped, '');
+  if (clean.length === 0) return '';
+  return clean.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+}
+
 function normalizeRule(rule: BtSourceRule): BtSourceRule {
   const categories: Array<BtSourceCategory> = normalizeBtSourceCategories(rule.categories);
-  const jsonAdapter: BtJsonAdapterKind | undefined = rule.factoryId === 'json' && isBtJsonAdapterKind(rule.jsonAdapter)
+  const jsonMapping: BtJsonMapping | undefined = rule.factoryId === 'json'
+    ? normalizeBtJsonMapping(rule.jsonMapping as Object | undefined) : undefined;
+  let jsonAdapter: BtJsonAdapterKind | undefined = rule.factoryId === 'json' && isBtJsonAdapterKind(rule.jsonAdapter)
     ? rule.jsonAdapter : undefined;
-  if (categories.length === 0 && jsonAdapter === rule.jsonAdapter) return rule;
+  if (rule.factoryId === 'json' && jsonAdapter === undefined && jsonMapping !== undefined) {
+    jsonAdapter = 'generic';
+  }
+  const searchUrl: string = rule.factoryId === 'stremio'
+    ? (cleanStremioBaseUrl(rule.searchUrl) || rule.searchUrl)
+    : rule.searchUrl;
+  if (categories.length === 0 && jsonAdapter === rule.jsonAdapter &&
+    jsonMapping === rule.jsonMapping && searchUrl === rule.searchUrl) {
+    return rule;
+  }
   const result: BtSourceRule = {
     id: rule.id,
     subscriptionId: rule.subscriptionId,
     name: rule.name,
     description: rule.description,
     factoryId: rule.factoryId,
-    searchUrl: rule.searchUrl,
+    searchUrl,
     latestUrl: rule.latestUrl,
     tier: rule.tier,
     nsfw: rule.nsfw,
     enabled: rule.enabled,
     supported: rule.supported,
     categories: categories.length > 0 ? categories : undefined,
-    jsonAdapter
+    jsonAdapter,
+    jsonMapping
   };
   return result;
 }
@@ -288,7 +424,8 @@ export function decodeBtSubscriptionState(text: string): BtSubscriptionState {
         !(ids.has(rule.subscriptionId) || rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID) ||
         typeof rule.name !== 'string' ||
         typeof rule.description !== 'string' ||
-        (rule.factoryId !== 'rss' && rule.factoryId !== 'json' && rule.factoryId !== 'web-selector') ||
+        (rule.factoryId !== 'rss' && rule.factoryId !== 'json' &&
+          rule.factoryId !== 'stremio' && rule.factoryId !== 'web-selector') ||
         typeof rule.searchUrl !== 'string' ||
         (rule.latestUrl !== undefined && typeof rule.latestUrl !== 'string') ||
         !Number.isSafeInteger(rule.tier) ||
@@ -299,8 +436,13 @@ export function decodeBtSubscriptionState(text: string): BtSubscriptionState {
       }
       if (!rule.supported) return true;
       if (rule.factoryId === 'rss') return buildRssSearchUrl(rule.searchUrl, '') !== undefined;
+      if (rule.factoryId === 'stremio') return cleanStremioBaseUrl(rule.searchUrl).length > 0;
       if (rule.factoryId === 'json') {
-        return isBtJsonAdapterKind(rule.jsonAdapter) && buildRssSearchUrl(rule.searchUrl, '') !== undefined;
+        if (buildRssSearchUrl(rule.searchUrl, '') === undefined) return false;
+        const mapping: BtJsonMapping | undefined = normalizeBtJsonMapping(rule.jsonMapping as Object | undefined);
+        if (rule.jsonAdapter === 'generic') return mapping !== undefined;
+        if (rule.jsonAdapter === undefined) return mapping !== undefined;
+        return isBtJsonAdapterKind(rule.jsonAdapter);
       }
       return false;
     }).map((rule: BtSourceRule): BtSourceRule => normalizeRule(rule));
@@ -352,6 +494,7 @@ interface XPlayerSourceItem {
   readonly description?: string;
   readonly type?: string;
   readonly adapter?: string;
+  readonly mapping?: Object;
   readonly categories?: Array<string>;
   readonly searchUrl?: string;
   readonly latestUrl?: string;
@@ -413,18 +556,32 @@ function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId:
     const description: string = typeof source.description === 'string' ? source.description : '';
     const isRss: boolean = source.type === 'rss';
     const isJson: boolean = source.type === 'json';
-    const factoryId: 'rss' | 'json' | 'web-selector' = isRss ? 'rss' : isJson ? 'json' : 'web-selector';
+    const isStremio: boolean = source.type === 'stremio';
+    const factoryId: 'rss' | 'json' | 'stremio' | 'web-selector' = isRss
+      ? 'rss' : isJson ? 'json' : isStremio ? 'stremio' : 'web-selector';
     const rawAdapter: string | undefined = typeof source.adapter === 'string' ? source.adapter.trim().toLowerCase() : undefined;
-    const jsonAdapter: BtJsonAdapterKind | undefined = isJson && isBtJsonAdapterKind(rawAdapter)
+    const jsonMapping: BtJsonMapping | undefined = isJson ? normalizeBtJsonMapping(source.mapping) : undefined;
+    let jsonAdapter: BtJsonAdapterKind | undefined = isJson && isBtJsonAdapterKind(rawAdapter)
       ? (rawAdapter as BtJsonAdapterKind) : undefined;
-    const searchUrl: string = typeof source.searchUrl === 'string' ? source.searchUrl.trim() : '';
+    if (isJson && jsonAdapter === undefined && jsonMapping !== undefined) {
+      jsonAdapter = 'generic';
+    }
+    const rawSearchUrl: string = typeof source.searchUrl === 'string' ? source.searchUrl.trim() : '';
+    const cleanedStremioUrl: string = isStremio ? cleanStremioBaseUrl(rawSearchUrl) : '';
+    const searchUrl: string = isStremio && cleanedStremioUrl.length > 0 ? cleanedStremioUrl : rawSearchUrl;
     const rawLatest: string | undefined = source.latestUrl;
     const latestUrl: string | undefined = typeof rawLatest === 'string' ? buildRssSearchUrl(rawLatest.trim(), '') : undefined;
     const tier: number = typeof source.tier === 'number' && Number.isSafeInteger(source.tier) ? source.tier : 0;
     const nsfw: boolean = typeof source.nsfw === 'boolean' ? source.nsfw :
       /nsfw|里站|里番|sukebei|nyaa\[h\]/i.test(name + ' ' + description + ' ' + searchUrl);
     const urlValid: boolean = buildRssSearchUrl(searchUrl, '') !== undefined;
-    const supported: boolean = isRss ? urlValid : isJson ? (jsonAdapter !== undefined && urlValid) : false;
+    const supported: boolean = isRss
+      ? urlValid
+      : isStremio
+        ? cleanedStremioUrl.length > 0
+        : isJson
+          ? (urlValid && jsonAdapter !== undefined && (jsonAdapter !== 'generic' || jsonMapping !== undefined))
+          : false;
     const enabled: boolean = supported && (typeof source.enabledByDefault === 'boolean' ? source.enabledByDefault : !nsfw);
     const parsedCategories: Array<BtSourceCategory> = normalizeBtSourceCategories(source.categories);
     const rawId: string = typeof source.id === 'string' ? source.id.trim() : '';
@@ -447,7 +604,8 @@ function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId:
       supported,
       enabled,
       categories,
-      jsonAdapter
+      jsonAdapter,
+      jsonMapping
     };
     rules.set(id, rule);
   }

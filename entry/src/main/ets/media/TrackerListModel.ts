@@ -33,7 +33,19 @@ export const FALLBACK_TRACKERS: ReadonlyArray<string> = [
   'udp://tracker.dler.org:6969/announce',
   'udp://opentracker.lain.moscow:6969/announce',
   'http://bt1.archive.org:6969/announce',
-  'http://tracker.mywaifu.best:6969/announce'
+  'http://tracker.mywaifu.best:6969/announce',
+  'udp://open.tracker.cl:1337/announce',
+  'udp://tracker.openbittorrent.com:6969/announce',
+  'udp://tracker.tiny-vps.com:6969/announce',
+  'udp://tracker.cyberia.is:6969/announce',
+  'udp://opentracker.io:6969/announce',
+  'udp://tracker.bitsearch.to:1337/announce',
+  'https://tracker.gbitt.info:443/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+  'udp://p4p.arenabg.com:1337/announce',
+  'udp://tracker.leechers-paradise.org:6969/announce',
+  'udp://retracker01-msk-virt.corbina.net:80/announce',
+  'udp://tracker.qu.ax:6969/announce'
 ];
 
 export function parseTrackerList(rawText: string, maxCount: number = 150): Array<string> {

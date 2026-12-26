@@ -27,6 +27,7 @@ export struct SheetDialog {
   @Prop primaryTone: 'accent' | 'danger' = 'accent';
   @Prop primaryEnabled: boolean = true;
   @Prop panelMotion: boolean = false;
+  @Prop maxPanelWidth: number = 460;
   onPrimary: () => void = () => {};
   onClose: () => void = () => {};
 
@@ -82,7 +83,7 @@ export struct SheetDialog {
       }
     }
     .width('92%')
-    .constraintSize({ maxWidth: 460, maxHeight: '80%' })
+    .constraintSize({ maxWidth: this.maxPanelWidth, maxHeight: '80%' })
     .transition(dialogTransition(this.panelMotion))
   }
 }

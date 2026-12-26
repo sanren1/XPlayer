@@ -160,7 +160,7 @@ for (const label of ['色调映射', '去交错', '旋转', '色彩调节', 'mor
 }
 
 const moreColorBlock = moreBlock.slice(moreBlock.indexOf("this.subPage === 'more-color'"), moreBlock.indexOf("this.subPage === 'more-picture'"));
-for (const label of ['亮度', '对比度', '饱和度', '伽马', '重置']) {
+for (const label of ['亮度', '对比度', '饱和度', '伽马', '恢复默认']) {
   assert.ok(moreColorBlock.includes(label), `more-color contains ${label}`);
 }
 

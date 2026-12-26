@@ -8,6 +8,8 @@
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/posix_disk_io.hpp>
 #include <libtorrent/session.hpp>
+#include <libtorrent/session_params.hpp>
+#include <libtorrent/span.hpp>
 #include <libtorrent/torrent_info.hpp>
 
 #include <algorithm>
@@ -102,9 +104,14 @@ struct Task {
     std::atomic<bool> cancelled{false};
     std::shared_mutex workers;
     mutable std::mutex deadlineMutex;
+    mutable std::mutex reannounceMutex;
+    mutable Clock::time_point lastPeriodicReannounce{};
+    mutable std::atomic<uint64_t> readGeneration{0};
     mutable lt::file_index_t lastFile{-1};
     mutable int lastFirstPiece = -1;
     mutable int lastEndPiece = -1;
+    mutable int lastTopFirst = -1;
+    mutable int lastTopLast = -1;
 };
 
 class Engine {
@@ -125,10 +132,31 @@ public:
             while (!stopping_) {
                 session_->wait_for_alert(150ms);
                 session_->pop_alerts(&batch);
-                if (std::any_of(batch.begin(), batch.end(), [](const lt::alert* item) {
-                    return lt::alert_cast<lt::metadata_received_alert>(item) ||
-                        lt::alert_cast<lt::piece_finished_alert>(item);
-                })) {
+                bool shouldWake = false;
+                for (lt::alert* item : batch) {
+                    if (lt::alert_cast<lt::metadata_received_alert>(item) ||
+                        lt::alert_cast<lt::piece_finished_alert>(item)) {
+                        shouldWake = true;
+                        continue;
+                    }
+                    if (auto* sc = lt::alert_cast<lt::state_changed_alert>(item)) {
+                        const bool fromReadyState =
+                            sc->prev_state == lt::torrent_status::checking_files ||
+                            sc->prev_state == lt::torrent_status::checking_resume_data ||
+                            sc->prev_state == lt::torrent_status::finished ||
+                            sc->prev_state == lt::torrent_status::seeding;
+                        if (sc->state == lt::torrent_status::downloading && fromReadyState) {
+                            sc->handle.force_reannounce(0, -1, lt::torrent_handle::ignore_min_interval);
+                            if (enableDht_) {
+                                sc->handle.force_dht_announce();
+                            }
+                            if (sc->prev_state == lt::torrent_status::checking_files) {
+                                shouldWake = true;
+                            }
+                        }
+                    }
+                }
+                if (shouldWake) {
                     Wake();
                 }
             }
@@ -146,7 +174,7 @@ public:
             throw "BT_INVALID_CACHE";
         }
         const auto hash = params.ti ? params.ti->info_hashes() : params.info_hashes;
-        const std::string infoHash = lt::aux::to_hex(hash.has_v1() ? hash.v1.to_string() : hash.v2.to_string());
+        const std::string infoHash = HashToHex(hash);
         const std::string id = stream ? infoHash : root.substr(downloadPrefix.size());
         if (tasks_.count(id)) {
             throw "BT_SOURCE_ACTIVE";
@@ -177,6 +205,9 @@ public:
         }
         if (tasks_.size() == 1) {
             SetDiscovery(true);
+        }
+        if (enableDht_) {
+            task->handle.force_dht_announce();
         }
         return id;
     }
@@ -240,6 +271,11 @@ public:
             if (isolated) {
                 UpdateUploadBudget(false);
             }
+            const auto now = Clock::now();
+            if (tasks_.empty() || lastDhtSave_ == Clock::time_point{} ||
+                now - lastDhtSave_ >= std::chrono::seconds(60)) {
+                SaveDhtState();
+            }
             // Keep DHT/LSD warm across tasks (respecting enableDht_ / enableLsd_) for faster subsequent peer discovery.
         }
     }
@@ -262,6 +298,7 @@ public:
         if (alerts_.joinable()) {
             alerts_.join();
         }
+        SaveDhtState();
         session_.reset();
     }
 
@@ -286,6 +323,23 @@ public:
         }
     }
 
+    void ForceReannounce(const Task& task) const
+    {
+        task.handle.force_reannounce(0, -1, lt::torrent_handle::ignore_min_interval);
+        if (enableDht_) {
+            task.handle.force_dht_announce();
+        }
+    }
+
+    void Wake()
+    {
+        {
+            std::lock_guard<std::mutex> lock(signalMutex_);
+            ++signalVersion_;
+        }
+        signal_.notify_all();
+    }
+
     static void CheckActive(const Task& task)
     {
         if (task.cancelled) {
@@ -294,6 +348,105 @@ public:
     }
 
 private:
+    static std::string HashToHex(const lt::info_hash_t& hash)
+    {
+        return lt::aux::to_hex(hash.has_v1() ? hash.v1.to_string() : hash.v2.to_string());
+    }
+
+    std::string DhtStatePath() const
+    {
+        return cacheDir_ + "/bt-dht-state.bin";
+    }
+
+    void LoadDhtState(lt::session_params& params) const
+    {
+        if (cacheDir_.empty()) {
+            return;
+        }
+        constexpr off_t MaxDhtStateBytes = 512 * 1024;
+        const auto path = DhtStatePath();
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            return;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > MaxDhtStateBytes) {
+            close(fd);
+            return;
+        }
+        std::vector<char> buf(static_cast<size_t>(st.st_size));
+        size_t done = 0;
+        while (done < buf.size()) {
+            const auto count = read(fd, buf.data() + done, buf.size() - done);
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                close(fd);
+                return;
+            }
+            done += static_cast<size_t>(count);
+        }
+        close(fd);
+        try {
+            auto restored = lt::read_session_params(
+                lt::span<char const>(buf.data(), static_cast<std::ptrdiff_t>(buf.size())),
+                lt::session::save_dht_state);
+            if (restored.dht_state.nodes.size() >= 8 || restored.dht_state.nodes6.size() >= 8) {
+                params.dht_state = std::move(restored.dht_state);
+            } else {
+                unlink(path.c_str());
+            }
+        } catch (...) {
+            // Fall back silently to an empty DHT routing table when persisted state is corrupt.
+        }
+    }
+
+    void SaveDhtState()
+    {
+        if (!session_ || !enableDht_ || cacheDir_.empty()) {
+            return;
+        }
+        constexpr size_t MaxDhtStateBytes = 512 * 1024;
+        try {
+            const auto state = session_->session_state(lt::session::save_dht_state);
+            if (state.dht_state.nodes.size() < 16 && state.dht_state.nodes6.size() < 8) {
+                return;
+            }
+            const auto buf = lt::write_session_params_buf(state, lt::session::save_dht_state);
+            if (buf.empty() || buf.size() > MaxDhtStateBytes) {
+                return;
+            }
+            const auto path = DhtStatePath();
+            const auto part = path + ".part";
+            const int fd = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd < 0) {
+                return;
+            }
+            size_t done = 0;
+            while (done < buf.size()) {
+                const auto count = write(fd, buf.data() + done, buf.size() - done);
+                if (count < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (count <= 0) {
+                    close(fd);
+                    unlink(part.c_str());
+                    return;
+                }
+                done += static_cast<size_t>(count);
+            }
+            close(fd);
+            if (rename(part.c_str(), path.c_str()) != 0) {
+                unlink(part.c_str());
+                return;
+            }
+            lastDhtSave_ = Clock::now();
+        } catch (...) {
+            // Best-effort persistence must never interrupt shutdown or task removal.
+        }
+    }
+
     void ConfigureProxy(lt::settings_pack& settings) const
     {
         const bool active = !proxyHost_.empty();
@@ -337,24 +490,38 @@ private:
         settings.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
         settings.set_bool(lt::settings_pack::use_dht_as_fallback, false);
         settings.set_bool(lt::settings_pack::strict_end_game_mode, false);
+        settings.set_bool(lt::settings_pack::close_redundant_connections, false);
         settings.set_bool(lt::settings_pack::rate_limit_ip_overhead, false);
         settings.set_bool(lt::settings_pack::listen_system_port_fallback, true);
         settings.set_bool(lt::settings_pack::validate_https_trackers, false);
-        settings.set_bool(lt::settings_pack::prefer_rc4, true);
+        settings.set_bool(lt::settings_pack::no_connect_privileged_ports, false);
+        settings.set_bool(lt::settings_pack::prefer_rc4, false);
         settings.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
         settings.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_enabled);
         settings.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
         settings.set_int(lt::settings_pack::mixed_mode_algorithm, lt::settings_pack::prefer_tcp);
-        settings.set_int(lt::settings_pack::peer_turnover, 4);
+        settings.set_int(lt::settings_pack::active_downloads, 16);
+        settings.set_int(lt::settings_pack::active_seeds, 8);
+        settings.set_int(lt::settings_pack::active_limit, 32);
+        settings.set_int(lt::settings_pack::unchoke_slots_limit, 16);
+        settings.set_int(lt::settings_pack::dht_upload_rate_limit, 32000);
+        settings.set_int(lt::settings_pack::peer_turnover, 8);
         settings.set_int(lt::settings_pack::peer_turnover_cutoff, 90);
-        settings.set_int(lt::settings_pack::min_reconnect_time, 10);
+        settings.set_int(lt::settings_pack::peer_turnover_interval, 30);
+        settings.set_int(lt::settings_pack::min_reconnect_time, 3);
+        settings.set_int(lt::settings_pack::peer_timeout, 25);
         settings.set_int(lt::settings_pack::connections_limit, 500);
         settings.set_int(lt::settings_pack::connection_speed, 120);
         settings.set_int(lt::settings_pack::torrent_connect_boost, 100);
-        settings.set_int(lt::settings_pack::peer_connect_timeout, 7);
-        settings.set_int(lt::settings_pack::request_timeout, 10);
+        settings.set_int(lt::settings_pack::peer_connect_timeout, 8);
+        settings.set_int(lt::settings_pack::handshake_timeout, 10);
+        settings.set_int(lt::settings_pack::request_timeout, 8);
+        settings.set_int(lt::settings_pack::piece_timeout, 8);
+        settings.set_int(lt::settings_pack::whole_pieces_threshold, 10);
+        settings.set_int(lt::settings_pack::inactivity_timeout, 30);
         settings.set_int(lt::settings_pack::max_failcount, 5);
         settings.set_int(lt::settings_pack::max_peerlist_size, 4000);
+        settings.set_int(lt::settings_pack::max_paused_peerlist_size, 1000);
         settings.set_int(lt::settings_pack::max_out_request_queue, 1500);
         settings.set_int(lt::settings_pack::max_allowed_in_request_queue, 1000);
         settings.set_int(lt::settings_pack::aio_threads, 4);
@@ -371,12 +538,13 @@ private:
         settings.set_int(lt::settings_pack::upload_rate_limit, uploadLimitBytes_);
         settings.set_int(lt::settings_pack::download_rate_limit, downloadLimitBytes_);
         ConfigureProxy(settings);
-        // The primary alert thread wakes workers immediately; isolated sessions use Wait's timed polling.
-        if (!isolated) {
-            settings.set_int(lt::settings_pack::alert_mask,
-                static_cast<int>(lt::alert_category::status | lt::alert_category::piece_progress));
-        }
+        settings.set_int(lt::settings_pack::alert_mask,
+            static_cast<int>(lt::alert_category::error | lt::alert_category::status |
+                lt::alert_category::piece_progress));
         lt::session_params params(std::move(settings));
+        if (!isolated) {
+            LoadDhtState(params);
+        }
         params.disk_io_constructor = lt::posix_disk_io_constructor;
         return std::make_unique<lt::session>(std::move(params));
     }
@@ -418,21 +586,16 @@ private:
             session_->add_dht_node({"router.bitcomet.com", 6881});
             session_->add_dht_node({"dht.aelitis.com", 6881});
             session_->add_dht_node({"router.silotis.us", 6881});
+            session_->add_dht_node({"dht.libtorrent.org", 25401});
+            session_->add_dht_node({"router.utorrent.com", 6881});
+            session_->add_dht_node({"router.bittorrent.com", 6881});
+            session_->add_dht_node({"dht.transmissionbt.com", 6881});
         }
         for (const auto& item : tasks_) {
             if (item.second->isolatedSession) {
                 item.second->isolatedSession->apply_settings(settings);
             }
         }
-    }
-
-    void Wake()
-    {
-        {
-            std::lock_guard<std::mutex> lock(signalMutex_);
-            ++signalVersion_;
-        }
-        signal_.notify_all();
     }
 
     std::string cacheDir_;
@@ -450,6 +613,7 @@ private:
     std::mutex signalMutex_;
     std::condition_variable signal_;
     uint64_t signalVersion_ = 0;
+    Clock::time_point lastDhtSave_{};
 };
 
 Engine engine;
@@ -716,6 +880,18 @@ Range ReadRange(const Args& args)
         static_cast<int>(args.Integer(args.values[3], INT32_MAX))};
 }
 
+inline bool HasPiece(const lt::typed_bitfield<lt::piece_index_t>& pieces, lt::piece_index_t p)
+{
+    return p >= lt::piece_index_t{0} && p < pieces.end_index() && pieces.get_bit(p);
+}
+
+int64_t AdaptiveAheadBytes(int64_t fileSize)
+{
+    const int64_t minAhead = 32LL * 1024 * 1024;
+    const int64_t maxAhead = 96LL * 1024 * 1024;
+    return std::clamp<int64_t>(fileSize / 10, minAhead, maxAhead);
+}
+
 lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, Range range,
     lt::piece_index_t& last)
 {
@@ -726,35 +902,70 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
     }
     const auto first = info.map_file(range.file, range.offset, 1).piece;
     last = info.map_file(range.file, range.offset + range.length - 1, 1).piece;
-    const auto ahead = std::min<int64_t>(size - 1, range.offset + range.length - 1 + 24 * 1024 * 1024);
+    const auto ahead = std::min<int64_t>(size - 1, range.offset + range.length - 1 + AdaptiveAheadBytes(size));
     const auto end = info.map_file(range.file, ahead, 1).piece;
     const int firstIdx = static_cast<int>(first);
     const int endIdx = static_cast<int>(end);
     const bool isSmallTailProbe = range.offset > 0 &&
         range.offset + range.length == size &&
-        range.length <= 1024 * 1024;
+        range.length <= 2 * 1024 * 1024;
+    int prevTopFirst = -1;
+    int prevTopLast = -1;
     bool isSeek = false;
+    bool isCompanionAuxFile = false;
     if (!isSmallTailProbe) {
         std::lock_guard<std::mutex> lock(task.deadlineMutex);
-        if (task.lastFile >= lt::file_index_t{0}) {
-            isSeek = task.lastFile != range.file ||
-                firstIdx < task.lastFirstPiece ||
-                firstIdx > task.lastEndPiece;
+        if (task.lastFile >= lt::file_index_t{0} && task.lastFile != range.file && size <= 8 * 1024 * 1024) {
+            isCompanionAuxFile = true;
+        } else {
+            if (task.lastFile >= lt::file_index_t{0}) {
+                isSeek = task.lastFile != range.file ||
+                    firstIdx < task.lastFirstPiece ||
+                    firstIdx > task.lastEndPiece;
+            }
+            if (isSeek) {
+                task.readGeneration.fetch_add(1, std::memory_order_relaxed);
+            }
+            prevTopFirst = task.lastTopFirst;
+            prevTopLast = task.lastTopLast;
+            task.lastFile = range.file;
+            task.lastFirstPiece = firstIdx;
+            task.lastEndPiece = endIdx;
+            task.lastTopFirst = firstIdx;
+            task.lastTopLast = static_cast<int>(last);
         }
-        task.lastFile = range.file;
-        task.lastFirstPiece = firstIdx;
-        task.lastEndPiece = endIdx;
+    }
+    if (isCompanionAuxFile) {
+        for (auto piece = first; piece <= last; ++piece) {
+            task.handle.piece_priority(piece, lt::top_priority);
+            task.handle.set_piece_deadline(piece, 0);
+        }
+        return first;
+    }
+    if (!isSmallTailProbe && prevTopFirst >= 0 && prevTopLast >= prevTopFirst &&
+        (prevTopFirst < firstIdx || prevTopLast > endIdx)) {
+        const auto st = task.handle.status(lt::torrent_handle::query_pieces);
+        for (int p = prevTopFirst; p <= prevTopLast; ++p) {
+            if (p < firstIdx || p > endIdx) {
+                const lt::piece_index_t piece{p};
+                if (!HasPiece(st.pieces, piece)) {
+                    task.handle.piece_priority(piece, lt::default_priority);
+                }
+            }
+        }
     }
     if (isSeek) {
         task.handle.clear_piece_deadlines();
+        engine.Wake();
     }
-    for (auto piece = first; piece <= end; ++piece) {
+    const auto deadlineEnd = lt::piece_index_t{std::min<int>(endIdx, static_cast<int>(last) + 64)};
+    for (auto piece = first; piece <= deadlineEnd; ++piece) {
         if (piece <= last) {
             task.handle.piece_priority(piece, lt::top_priority);
             task.handle.set_piece_deadline(piece, 0);
         } else {
             const int delta = static_cast<int>(piece - last);
-            const int deadlineMs = delta <= 4 ? 25 * delta : 100 + 50 * (delta - 4);
+            const int deadlineMs = delta <= 8 ? 25 * delta : std::min(10000, 250 + 60 * (delta - 8));
             task.handle.set_piece_deadline(piece, deadlineMs);
         }
     }
@@ -773,16 +984,101 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
     if (!info) {
         throw "BT_METADATA_MISSING";
     }
-    lt::piece_index_t last;
-    const auto first = SetDeadlines(task, *info, range, last);
-    engine.Wait(task, deadline, [&] {
-        for (auto piece = first; piece <= last; ++piece) {
-            if (!task.handle.have_piece(piece)) {
-                return false;
-            }
+    CheckedPath(info->files(), range.file);
+    const auto size = info->files().file_size(range.file);
+    if (range.offset >= size || range.length <= 0 || range.length > size - range.offset) {
+        throw "BT_INVALID_RANGE";
+    }
+    const auto first = info->map_file(range.file, range.offset, 1).piece;
+    auto last = info->map_file(range.file, range.offset + range.length - 1, 1).piece;
+    const bool isSmallTailProbe = range.offset > 0 &&
+        range.offset + range.length == size &&
+        range.length <= 2 * 1024 * 1024;
+    const auto initialStatus = task.handle.status(lt::torrent_handle::query_pieces);
+    bool allReady = true;
+    for (auto piece = first; piece <= last; ++piece) {
+        if (!HasPiece(initialStatus.pieces, piece)) {
+            allReady = false;
+            break;
         }
-        return true;
-    });
+    }
+    bool needDeadlines = !allReady;
+    if (!needDeadlines && !isSmallTailProbe) {
+        std::lock_guard<std::mutex> lock(task.deadlineMutex);
+        if (task.lastFile != range.file) {
+            needDeadlines = true;
+        }
+    }
+    if (needDeadlines) {
+        SetDeadlines(task, *info, range, last);
+    }
+    if (!allReady) {
+        const uint64_t myGen = task.readGeneration.load(std::memory_order_relaxed);
+        const auto start = Clock::now();
+        const auto baseTimeout = std::max(Clock::duration(1s), deadline - start);
+        const auto hardCap = baseTimeout >= 45s
+            ? start + std::chrono::seconds(180)
+            : start + std::min(baseTimeout * 2, Clock::duration(std::chrono::seconds(90)));
+        auto currentDeadline = deadline;
+        int64_t lastProgressBytes = task.handle.status(lt::status_flags_t{}).total_wanted_done;
+        auto lastActivity = start;
+        auto nextReannounce = start + std::chrono::seconds(8);
+        for (;;) {
+            bool ready = false;
+            const auto nowBeforeWait = Clock::now();
+            const auto stepDeadline = nowBeforeWait < nextReannounce
+                ? std::min(currentDeadline, nextReannounce)
+                : currentDeadline;
+            try {
+                engine.Wait(task, stepDeadline, [&] {
+                    if (!isSmallTailProbe &&
+                        task.readGeneration.load(std::memory_order_relaxed) != myGen) {
+                        return true;
+                    }
+                    const auto st = task.handle.status(lt::torrent_handle::query_pieces);
+                    for (auto piece = first; piece <= last; ++piece) {
+                        if (!HasPiece(st.pieces, piece)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                ready = true;
+            } catch (const char* err) {
+                if (std::strcmp(err, "BT_TIMEOUT") != 0) {
+                    throw;
+                }
+            }
+            if (!isSmallTailProbe &&
+                task.readGeneration.load(std::memory_order_relaxed) != myGen) {
+                throw "BT_RANGE_SUPERSEDED";
+            }
+            if (ready) {
+                break;
+            }
+            const auto now = Clock::now();
+            const auto st = task.handle.status(lt::status_flags_t{});
+            if (now >= nextReannounce && (st.num_peers <= 2 || st.download_payload_rate < 8 * 1024)) {
+                engine.ForceReannounce(task);
+                nextReannounce = now + std::chrono::seconds(15);
+            }
+            if (now < currentDeadline) {
+                continue;
+            }
+            const bool hasProgress = st.total_wanted_done > lastProgressBytes ||
+                st.download_payload_rate >= 16 * 1024;
+            if (hasProgress && now < hardCap) {
+                if (st.total_wanted_done > lastProgressBytes) {
+                    lastProgressBytes = st.total_wanted_done;
+                }
+                lastActivity = now;
+                currentDeadline = std::min(hardCap, now + std::chrono::seconds(15));
+                continue;
+            }
+            (void)lastActivity;
+            throw st.num_peers <= 0 ? "BT_NO_PEERS" : "BT_BUFFER_STALLED";
+        }
+    }
     const auto source = task.directory + "/" + CheckedPath(info->files(), range.file);
     const Fd file{open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     if (file.value < 0) {
@@ -872,7 +1168,7 @@ napi_value AddSource(const Args& args)
         extraTrackers.push_back(args.String(item));
     }
     constexpr size_t MaxTrackers = 150;
-    constexpr size_t ReservedFallbackCount = 24;
+    constexpr size_t ReservedFallbackCount = 36;
     const auto isValidTracker = [](const std::string& url) {
         return url.rfind("udp://", 0) == 0 || url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
     };
@@ -921,10 +1217,32 @@ napi_value GetMetadata(const Args& args)
     auto work = std::make_unique<Work>();
     work->task = task;
     work->execute = [task, deadline, metadata] {
-        engine.Wait(*task, deadline, [&] {
-            *metadata = task->handle.torrent_file();
-            return static_cast<bool>(*metadata);
-        });
+        auto nextReannounce = Clock::now() + std::chrono::seconds(8);
+        for (;;) {
+            const auto nowBeforeWait = Clock::now();
+            const auto stepDeadline = nowBeforeWait < nextReannounce
+                ? std::min(deadline, nextReannounce)
+                : deadline;
+            try {
+                engine.Wait(*task, stepDeadline, [&] {
+                    *metadata = task->handle.torrent_file();
+                    return static_cast<bool>(*metadata);
+                });
+                return;
+            } catch (const char* err) {
+                if (std::strcmp(err, "BT_TIMEOUT") != 0) {
+                    throw;
+                }
+                const auto now = Clock::now();
+                if (now >= deadline) {
+                    throw;
+                }
+                if (now >= nextReannounce && task->handle.status(lt::status_flags_t{}).num_peers == 0) {
+                    engine.ForceReannounce(*task);
+                    nextReannounce = now + std::chrono::seconds(15);
+                }
+            }
+        }
     };
     work->result = [task, metadata](Value value) { return MetadataValue(value, task->infoHash, **metadata); };
     return Queue(args.env, std::move(work), "BtMetadata");
@@ -950,6 +1268,9 @@ napi_value SelectFiles(const Args& args)
     task->handle.prioritize_files(priorities);
     task->handle.set_flags(args.Boolean(args.values[2]) ? lt::torrent_flags::sequential_download :
         lt::torrent_flags_t{}, lt::torrent_flags::sequential_download);
+    if (count > 0) {
+        engine.ForceReannounce(*task);
+    }
     return nullptr;
 }
 
@@ -963,6 +1284,126 @@ napi_value PrioritizeRange(const Args& args)
     lt::piece_index_t last;
     SetDeadlines(*task, *info, ReadRange(args), last);
     return nullptr;
+}
+
+napi_value GetContiguousEndOffset(const Args& args)
+{
+    const auto task = engine.Find(args.String(args.values[0]));
+    if (!task) {
+        return Value{args.env}.Number(0);
+    }
+    const auto info = task->handle.torrent_file();
+    if (!info) {
+        return Value{args.env}.Number(0);
+    }
+    const auto& files = info->files();
+    const auto file = lt::file_index_t{static_cast<int>(args.Integer(args.values[1], INT32_MAX))};
+    if (file < lt::file_index_t{0} || file >= files.end_file() || files.pad_file_at(file) ||
+        (files.file_flags(file) & lt::file_storage::flag_symlink)) {
+        return Value{args.env}.Number(0);
+    }
+    const int64_t fileSize = files.file_size(file);
+    if (fileSize <= 0) {
+        return Value{args.env}.Number(0);
+    }
+    const int64_t fromOffset = args.Integer(args.values[2], 9007199254740991LL);
+    if (fromOffset >= fileSize) {
+        return Value{args.env}.Number(std::clamp<int64_t>(fromOffset, 0, fileSize));
+    }
+    const int64_t safeOffset = std::clamp<int64_t>(fromOffset, 0, fileSize - 1);
+    const auto startPiece = info->map_file(file, safeOffset, 1).piece;
+    const auto endPiece = info->map_file(file, fileSize - 1, 1).piece;
+    const auto st = task->handle.status(lt::torrent_handle::query_pieces);
+    auto p = startPiece;
+    while (p <= endPiece && HasPiece(st.pieces, p)) {
+        ++p;
+    }
+    if (p == startPiece) {
+        return Value{args.env}.Number(safeOffset);
+    }
+    if (p > endPiece) {
+        return Value{args.env}.Number(fileSize);
+    }
+    const int64_t pieceGlobalStart = static_cast<int64_t>(static_cast<int>(p)) * info->piece_length();
+    const int64_t fileGlobalStart = files.file_offset(file);
+    const int64_t result = std::clamp<int64_t>(pieceGlobalStart - fileGlobalStart, safeOffset, fileSize);
+    return Value{args.env}.Number(result);
+}
+
+napi_value PrioritizeAhead(const Args& args)
+{
+    const auto task = engine.Find(args.String(args.values[0]));
+    if (!task) {
+        return Value{args.env}.Boolean(false);
+    }
+    const auto info = task->handle.torrent_file();
+    if (!info) {
+        return Value{args.env}.Boolean(false);
+    }
+    const auto& files = info->files();
+    const auto file = lt::file_index_t{static_cast<int>(args.Integer(args.values[1], INT32_MAX))};
+    CheckedPath(files, file);
+    const int64_t fileSize = files.file_size(file);
+    if (fileSize <= 0) {
+        return Value{args.env}.Boolean(false);
+    }
+    const int64_t fromOffset = args.Integer(args.values[2], 9007199254740991LL);
+    const int64_t safeOffset = std::clamp<int64_t>(fromOffset, 0, fileSize - 1);
+    const auto startPiece = info->map_file(file, safeOffset, 1).piece;
+    const auto endPiece = info->map_file(file, fileSize - 1, 1).piece;
+    const auto st = task->handle.status(lt::torrent_handle::query_pieces);
+    auto missingPiece = startPiece;
+    while (missingPiece <= endPiece && HasPiece(st.pieces, missingPiece)) {
+        ++missingPiece;
+    }
+    if (missingPiece > endPiece) {
+        return Value{args.env}.Boolean(true);
+    }
+    if (st.state == lt::torrent_status::downloading &&
+        (st.num_peers <= 2 || st.download_payload_rate < 4 * 1024)) {
+        bool shouldReannounce = false;
+        const auto now = Clock::now();
+        {
+            std::lock_guard<std::mutex> lock(task->reannounceMutex);
+            if (task->lastPeriodicReannounce == Clock::time_point{} ||
+                now - task->lastPeriodicReannounce >= 20s) {
+                task->lastPeriodicReannounce = now;
+                shouldReannounce = true;
+            }
+        }
+        if (shouldReannounce) {
+            engine.ForceReannounce(*task);
+        }
+    }
+    const int64_t fileGlobalStart = files.file_offset(file);
+    const int64_t missingGlobalStart = static_cast<int64_t>(static_cast<int>(missingPiece)) * info->piece_length();
+    const int64_t missingOffset = std::clamp<int64_t>(missingGlobalStart - fileGlobalStart, safeOffset, fileSize - 1);
+    const int64_t targetEnd = std::min<int64_t>(fileSize - 1, missingOffset + AdaptiveAheadBytes(fileSize));
+    const auto targetEndPiece = info->map_file(file, targetEnd, 1).piece;
+    lt::file_index_t activeFile{-1};
+    int topFirst = -1;
+    int topLast = -1;
+    {
+        std::lock_guard<std::mutex> lock(task->deadlineMutex);
+        activeFile = task->lastFile;
+        topFirst = task->lastTopFirst;
+        topLast = task->lastTopLast;
+    }
+    int scheduled = 0;
+    for (auto piece = missingPiece; piece <= targetEndPiece; ++piece) {
+        if (activeFile == file && topFirst >= 0 &&
+            static_cast<int>(piece) >= topFirst && static_cast<int>(piece) <= topLast) {
+            continue;
+        }
+        if (!HasPiece(st.pieces, piece)) {
+            const int delta = static_cast<int>(piece - missingPiece);
+            task->handle.set_piece_deadline(piece, std::min(10000, 300 + 60 * delta));
+            if (++scheduled >= 32) {
+                break;
+            }
+        }
+    }
+    return Value{args.env}.Boolean(true);
 }
 
 napi_value ReadFileRange(const Args& args)
@@ -990,20 +1431,25 @@ struct StatusSnapshot {
     int trackerCount = 0;
     int workingCount = 0;
 
-    void Read(const std::shared_ptr<Task>& task, bool includeFiles)
+    void Read(const std::shared_ptr<Task>& task, bool includeFiles, bool includeTrackers)
     {
-        status = task->handle.status();
+        status = task->handle.status(lt::status_flags_t{});
         if (status.has_metadata && includeFiles) task->handle.file_progress(bytes);
-        const auto trackers = task->handle.trackers();
-        const auto working = std::count_if(trackers.begin(), trackers.end(), [](const lt::announce_entry& tracker) {
-            return std::any_of(tracker.endpoints.begin(), tracker.endpoints.end(), [](const lt::announce_endpoint& endpoint) {
-                return std::any_of(endpoint.info_hashes.begin(), endpoint.info_hashes.end(), [](const lt::announce_infohash& hash) {
-                    return hash.start_sent && hash.fails == 0;
+        if (includeTrackers) {
+            const auto trackers = task->handle.trackers();
+            const auto working = std::count_if(trackers.begin(), trackers.end(), [](const lt::announce_entry& tracker) {
+                return std::any_of(tracker.endpoints.begin(), tracker.endpoints.end(), [](const lt::announce_endpoint& endpoint) {
+                    return std::any_of(endpoint.info_hashes.begin(), endpoint.info_hashes.end(), [](const lt::announce_infohash& hash) {
+                        return hash.start_sent && hash.fails == 0;
+                    });
                 });
             });
-        });
-        trackerCount = static_cast<int>(trackers.size());
-        workingCount = static_cast<int>(working);
+            trackerCount = static_cast<int>(trackers.size());
+            workingCount = static_cast<int>(working);
+        } else {
+            trackerCount = 0;
+            workingCount = 0;
+        }
     }
 
     napi_value ToValue(Value value, const std::shared_ptr<Task>& task) const
@@ -1041,6 +1487,9 @@ struct StatusSnapshot {
         value.Set(result, "workingTrackers", value.Number(workingCount));
         value.Set(result, "downloadedBytes", value.Number(status.total_wanted_done));
         value.Set(result, "totalBytes", value.Number(status.total_wanted));
+        value.Set(result, "listPeers", value.Number(status.list_peers));
+        value.Set(result, "listSeeds", value.Number(status.list_seeds));
+        value.Set(result, "connectCandidates", value.Number(status.connect_candidates));
         return result;
     }
 };
@@ -1050,7 +1499,7 @@ napi_value GetStatus(const Args& args)
     const auto task = engine.Find(args.String(args.values[0]));
     if (!task) return nullptr;
     StatusSnapshot snapshot;
-    snapshot.Read(task, args.Present(args.values[1]) && args.Boolean(args.values[1]));
+    snapshot.Read(task, args.Present(args.values[1]) && args.Boolean(args.values[1]), false);
     return snapshot.ToValue(Value{args.env}, task);
 }
 
@@ -1061,7 +1510,7 @@ napi_value GetDownloadStatus(const Args& args)
     const auto snapshot = std::make_shared<StatusSnapshot>();
     auto work = std::make_unique<Work>();
     work->task = task;
-    work->execute = [task, snapshot, files] { snapshot->Read(task, files); };
+    work->execute = [task, snapshot, files] { snapshot->Read(task, files, true); };
     work->result = [task, snapshot](Value value) { return snapshot->ToValue(value, task); };
     return Queue(args.env, std::move(work), "BtDownloadStatus");
 }
@@ -1186,6 +1635,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"getMetadata", nullptr, Call<GetMetadata>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"selectFiles", nullptr, Call<SelectFiles>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"prioritizeRange", nullptr, Call<PrioritizeRange>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getContiguousEndOffset", nullptr, Call<GetContiguousEndOffset>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"prioritizeAhead", nullptr, Call<PrioritizeAhead>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"readFileRange", nullptr, Call<ReadFileRange>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDownloadStatus", nullptr, Call<GetDownloadStatus>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStatus", nullptr, Call<GetStatus>, nullptr, nullptr, nullptr, napi_default, nullptr},

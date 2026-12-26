@@ -126,6 +126,19 @@ const dolby = (input, output = {}) => ({
 const minimalMedia = { videoCodec: 'hevc', videoWidthPx: 3840, videoHeightPx: 2160, hdrType: 'unknown' };
 assert.equal(ui.formatColorGamutTag(dolby({ hdrType: 'dolby-vision' }, { videoOutputPrimaries: 'bt.2020', videoOutputTransfer: 'pq' })), 'Dolby Vision · BT.2020');
 assert.equal(ui.formatColorGamutTag(dolby({}, { videoOutputMatrix: 'dolbyvision' })), 'Dolby Vision');
+assert.equal(ui.formatColorGamutTag(dolby(
+  { videoTransfer: 'pq', videoPrimaries: 'bt.2020' },
+  { videoOutputTransfer: 'bt.1886', videoOutputPrimaries: 'bt.709' }
+)), 'HDR10 · BT.2020');
+assert.equal(ui.formatColorGamutTag(dolby(
+  { videoTransfer: 'unknown', videoPrimaries: 'bt.2020' },
+  { videoOutputTransfer: 'unknown' }
+)), 'BT.2020');
+assert.equal(ui.formatColorGamutTag(dolby({ videoMatrix: 'dolbyvision' })), 'Dolby Vision');
+assert.match(readFileSync(new URL('../entry/src/main/ets/player/MpvTrackSubtitlePort.ets', import.meta.url), 'utf8'),
+  /setDecodeMode\(mode: DecodeMode\): boolean \{[\s\S]*?relative\+keyframes/);
+assert.match(avPage, /const metaKey: string =[^\n]*videoOutputTransfer[^\n]*;/);
+assert.match(avPage, /const metaKey: string =[^\n]*videoTransfer[^\n]*;/);
 assert.equal(ui.formatAudioBadge(dolby({ audioCodec: 'eac3', audioProfile: 'E-AC-3 JOC' })), 'Dolby Atmos');
 assert.equal(ui.formatAudioBadge(dolby({ audioCodec: 'truehd' })), 'TrueHD');
 assert.equal(ui.formatAudioBadge(dolby({ audioCodec: 'eac3' })), 'Dolby Digital+');
@@ -310,7 +323,8 @@ console.log('verify-player-ui components ok');
   assert.match(ov, /if \(!showsEnhanceButton\(width, this\.pipSupported\) && this\.activeMenuRoot === 'enhance'\) \{\s*this\.onCloseMenu\(\)/);
   assert.match(ov, /showEnhanceAction: !showsEnhanceButton\(this\.widthVp, this\.pipSupported\)/);
   assert.match(ov, /wand_and_stars_fill[\s\S]*?bindPopup\(!compactBottomBar\(this\.widthVp\) && this\.activeMenuRoot === 'enhance'[\s\S]*?a11yLabel: '画中画'/);
-  assert.match(ov, /if \(this\.menuSubPage === 'more-enhance'\) \{\s*this\.enhancePopupBuilder\(\)/);
+  assert.match(ov, /@Builder\s+private morePopupBuilder\(\) \{\s*this\.moreMenu\(\)\s*\}/);
+  assert.match(menus, /\} else if \(this\.subPage === 'more-enhance'\) \{[\s\S]{0,200}PlayerEnhanceMenu\(/);
   const mpvPort = readFileSync(new URL('../entry/src/main/ets/player/MpvTrackSubtitlePort.ets', import.meta.url), 'utf8');
   assert.match(mpvPort, /screen\.supportedRefreshRates/);
   assert.ok(!/container-fps'\, MpvFormat|updateInterpolationTarget|targetFps/.test(mpvPort), 'no tier target logic');
@@ -344,3 +358,76 @@ console.log('verify-player-ui components ok');
   assert.ok(!avPage.includes("setSurfaceFrameRate") && !avPage.includes("FrameNode") && !avPage.includes("mpvSurfaceId"));
   assert.doesNotMatch(avPage + port, /UI_HEARTBEAT|MPV_EVENT_COUNT|MPV_SYNC_|SURFACE_FRAME_RATE/);
 }
+
+{
+  const mpvEngine = rd('player/MpvPlayerEngine.ets');
+  for (const token of ['readActiveMpvBufferedMs', 'demuxer-cache-time', 'applyLoopbackBuffer']) {
+    assert.ok(mpvEngine.includes(token), `MpvPlayerEngine must contain ${token}`);
+  }
+  const avEngine = rd('player/AvPlayerEngine.ets');
+  for (const token of ['readActiveAvBufferedMs', 'BufferingInfoType.CACHED_DURATION']) {
+    assert.ok(avEngine.includes(token), `AvPlayerEngine must contain ${token}`);
+  }
+  for (const token of ['syncOnlineBufferPolling', 'BtStreamSession.activeBufferProgress']) {
+    assert.ok(avPage.includes(token), `PlayerPage must contain ${token}`);
+  }
+  const ov = rd('components/player/PlayerOverlay.ets');
+  assert.match(ov, /\.backgroundColor\('#33FFFFFF'\)[\s\S]{0,260}\.backgroundColor\('#85D4E6FF'\)/,
+    'progress bar track uses #33FFFFFF and buffered rail uses #85D4E6FF');
+  assert.ok(mpvEngine.includes('stream-lavf-o') && mpvEngine.includes('reconnect=1'),
+    'MpvPlayerEngine must configure stream-lavf-o reconnect=1 for network streams');
+  assert.ok(ov.includes("(this.phase === 'playing' || this.phase === 'paused') && this.bufferSpeedText.length > 0"),
+    'PlayerOverlay must render playing/paused buffer speed text');
+}
+console.log('verify-player-ui buffer bar ok');
+
+// Side-by-side submenu & online subtitle menu assertions
+assert.deepEqual(
+  ui.stepBackMenu({ root: 'subtitle', subPage: 'subtitle-online' }),
+  { next: { root: 'subtitle', subPage: 'subtitle-external' }, consumed: true }
+);
+assert.deepEqual(
+  ui.stepBackMenu({ root: 'subtitle', subPage: 'subtitle-tracks' }),
+  { next: { root: 'subtitle', subPage: 'none' }, consumed: true }
+);
+assert.deepEqual(
+  ui.stepBackMenu({ root: 'audio', subPage: 'audio-tracks' }),
+  { next: { root: 'audio', subPage: 'none' }, consumed: true }
+);
+for (const token of ['standaloneCard', 'sideMenuWidth', 'tracks.length > 3', "'subtitle-tracks'", "'audio-tracks'", '音轨列表', 'hasOverflowTracks', "'subtitle-online'", "'在线搜索字幕'",
+  'sideSubCardTransition', 'sideSubContentTransition', 'secondaryTopOffset', 'handleSideEntryTap']) {
+  assert.ok(menus.includes(token), `PlayerAnchorMenus must contain ${token}`);
+}
+for (const token of ['supportsSideSubmenu()', 'audioSupportsSideSubmenu()', 'Color.Transparent',
+  'popupTransition(', 'targetSpace: 6', 'Circle().width(5).height(5)', '#5C0D121A',
+  '加载中 · ${this.bufferSpeedText}']) {
+  assert.ok(overlay.includes(token), `PlayerOverlay must contain ${token}`);
+}
+assert.ok(!overlay.includes('arrow_down_to_line_circle_fill'), 'PlayerOverlay must not contain arrow_down_to_line_circle_fill');
+assert.ok(avPage.includes('if (this.btStream || this.isAnyNetworkLeaseUri(route.media.uri)) this.historyOpenPending = false;'),
+  'PlayerPage must clear historyOpenPending for BT or network lease URIs');
+const mpvEngineFinal = rd('player/MpvPlayerEngine.ets');
+assert.ok(mpvEngineFinal.includes('isShortPositionEnd()') && mpvEngineFinal.includes('MPV_STREAM_INTERRUPTED'),
+  'MpvPlayerEngine must guard short-position EOF with isShortPositionEnd() and MPV_STREAM_INTERRUPTED');
+assert.match(mpvEngineFinal, /private isShortPositionEnd\(\): boolean \{[\s\S]*?if \(durationMs <= 0\) return isHttpStream;/,
+  'MpvPlayerEngine isShortPositionEnd must treat unknown-duration HTTP/BT stream EOF as interrupted');
+assert.ok(mpvEngineFinal.includes('lastSteadyPosMs') && mpvEngineFinal.includes('hasSteadyPos') && mpvEngineFinal.includes('lastStreamErrorAtMs'),
+  'MpvPlayerEngine must track lastSteadyPosMs, hasSteadyPos, and lastStreamErrorAtMs for truncated stream detection');
+console.log('verify-player-ui side-submenu & online-subtitle ok');
+
+// Unified '恢复默认' reset action placement assertions
+assert.match(menus, /@Builder\s+function menuResetAction\([\s\S]*?Text\('恢复默认'\)[\s\S]*?\.height\(20\)/,
+  'PlayerAnchorMenus must define menuResetAction with 恢复默认 and fixed height(20)');
+for (const [label, resetCall, valuePattern] of [
+  ['字幕延迟', 'this.onAdjustDelay(0)', 'Text\\(`\\$\\{this\\.delayMs\\(\\)\\} ms`\\)'],
+  ['音频延迟', 'this.onSetAudioDelay(0)', 'Text\\(`\\$\\{this\\.audioDelayMs\\} ms`\\)'],
+  ['字体缩放', 'this.onAdjustScale(100)', 'Text\\(`\\$\\{this\\.trackSnapshot\\?\\.subtitleScalePercent \\?\\? 100\\}%`\\)'],
+  ['字幕字号', 'this.onAdjustFontSize(SUBTITLE_FONT_SIZE_DEFAULT)', 'Text\\(`\\$\\{this\\.subtitleFontSize\\}`\\)'],
+  ['字幕位置', 'this.onAdjustSubPos(100)', 'Text\\(`\\$\\{this\\.subtitlePos\\}%`\\)']
+]) {
+  assert.match(menus, new RegExp(`Text\\('${label}'\\)[\\s\\S]{0,260}?menuResetAction\\(\\(\\) => ${resetCall.replace(/[()]/g, '\\$&')}[\\s\\S]{0,180}?${valuePattern}[\\s\\S]{0,260}?\\.height\\(22\\)`),
+    `${label} must place menuResetAction before its value and lock title row height(22)`);
+}
+assert.match(menus, /struct ColorSliderRow[\s\S]*?Text\(this\.label\)[\s\S]{0,200}?menuResetAction\(\(\) => this\.onValue\(0\)[\s\S]{0,180}?Text\(this\.value > 0[\s\S]{0,260}?\.height\(22\)/,
+  'ColorSliderRow must place menuResetAction before its value and lock title row height(22)');
+console.log('verify-player-ui menu reset actions ok');

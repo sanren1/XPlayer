@@ -143,7 +143,9 @@ assert.match(port, /resetVideoZoomPan\(\): void/);
 assert.match(port, /seekSubtitleLine\(delta: -1 \| 1\): boolean[\s\S]*?command\(\['sub-seek', String\(delta\)\]\)/);
 assert.match(port, /setSubtitleFontsDir\(dir: string\): void/);
 assert.match(port, /reapplyEnhancements\(\): void[\s\S]*?this\.applySubtitleStyle\(this\.subtitleStylePrefs\)/);
-assert.match(port, /applySubtitleStyle\(prefs: AppPreferences\): void[\s\S]*?'sub-fonts-dir'[\s\S]*?'sub-font'/);
+assert.match(port, /setSubtitlePos\(pos: number\): boolean[\s\S]*?Math\.min\(150,[\s\S]*?sub-use-margins[\s\S]*?sub-ass-force-margins/);
+assert.match(port, /applyPendingSubtitleOptions\(\): void[\s\S]*?sub-use-margins[\s\S]*?sub-ass-force-margins[\s\S]*?sub-pos/);
+assert.match(port, /applySubtitleStyle\(prefs: AppPreferences\): void[\s\S]*?'sub-codepage'[\s\S]*?'sub-fonts-dir'[\s\S]*?'sub-font'/);
 
 // 6. PlayerPage: GPU composition mirror/zoom/pan for both AVPlayer & MPV, native panscan aspect mode, font import/reset
 const page = read('entry/src/main/ets/pages/PlayerPage.ets');
@@ -153,9 +155,8 @@ assert.doesNotMatch(page, /syncMpvZoomPan\(/, 'per-frame MPV N-API zoom/pan sync
 assert.match(page, /private syncMpvViewportTransform\(\): void[\s\S]*?setTemporaryViewportReset\(true\)[\s\S]*?setVideoAspectMode\(this\.aspectMode\)/);
 assert.match(page, /XComponent\(\{ id: 'player-avplayer-surface'[\s\S]*?\.scale\(\{ x: this\.pipLayout \? 1 : this\.videoScale \* this\.zoomScale \* this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.videoScale \* this\.zoomScale \* this\.mirrorScaleY\(\) \}\)[\s\S]*?\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX, y: this\.pipLayout \? 0 : this\.panY \}\)/);
 assert.match(page, /XComponent\(\{ id: `player-mpv-surface-\$\{epoch\}`[\s\S]*?\.scale\(\{ x: this\.pipLayout \? 1 : this\.zoomScale \* this\.mirrorScaleX\(\), y: this\.pipLayout \? 1 : this\.zoomScale \* this\.mirrorScaleY\(\) \}\)[\s\S]*?\.translate\(\{ x: this\.pipLayout \? 0 : this\.panX, y: this\.pipLayout \? 0 : this\.panY \}\)/);
-assert.match(page, /import \{ clearSubtitleFonts, getSubtitleFontsDir, importSubtitleFontWithFamily \} from '\.\.\/player\/SubtitleFontFiles';/);
-assert.match(page, /private async pickSubtitleFont\(\): Promise<void>[\s\S]*?importSubtitleFontWithFamily\(ctx\.filesDir, selectedUris\[0\]\)/);
-assert.match(page, /private resetSubtitleFont\(\): void[\s\S]*?clearSubtitleFonts\(ctx\.filesDir\)/);
+assert.match(page, /import \{ getSubtitleFontsDir \} from '\.\.\/player\/SubtitleFontFiles';/);
+assert.doesNotMatch(page, /pickSubtitleFont|resetSubtitleFont/);
 assert.doesNotMatch(page, /sharpen|Sharpen|SHARPEN|画面锐化/, 'sharpen removed from PlayerPage');
 assert.match(page, /@State private sliderDragging: boolean = false;/);
 assert.match(page, /seekBarActive: this\.sliderDragging,/);
@@ -181,16 +182,20 @@ assert.doesNotMatch(menus, /sharpen|Sharpen|SHARPEN|画面锐化/, 'sharpen remo
 assert.match(menus, /ANIME4K_PRESETS\.slice\(0, 2\)/);
 assert.match(menus, /ANIME4K_PRESETS\.slice\(2, 4\)/);
 assert.doesNotMatch(menus, /ANIME4K_PRESETS\.slice\(4\)/);
-assert.match(menus, /Button\('导入字体'\)[\s\S]*?onPickFont\(\)/);
-assert.match(menus, /Button\('恢复默认'\)[\s\S]*?onResetFont\(\)/);
+assert.doesNotMatch(menus, /导入字体|SUBTITLE_CODEPAGE_ROW1/);
+assert.match(menus, /Slider\(\{ value: this\.subtitlePos, min: 50, max: 150, step: 2 \}\)/);
 assert.match(menus, /Button\('上一句'\)[\s\S]*?onSeekSubtitleLine\(-1\)/);
 assert.match(menus, /Button\('下一句'\)[\s\S]*?onSeekSubtitleLine\(1\)/);
 
-// 9. PictureSettingsPage & SubtitlesSettingsPage
+// 9. PictureSettingsPage, SettingsContent & SubtitlesSettingsPage
 const picSettings = read('entry/src/main/ets/components/settings/pages/PictureSettingsPage.ets');
 assert.match(picSettings, /const ANIME4K_LABELS: string\[\] = \['关闭', 'Anime4K 快速', 'Anime4K 高清', 'Anime4K 柔和'\];/);
 assert.match(picSettings, /title: '画质超分', options: ANIME4K_LABELS/);
 assert.doesNotMatch(picSettings, /sharpen|Sharpen|SHARPEN|画面锐化/, 'sharpen removed from PictureSettingsPage');
+
+const settingsContent = read('entry/src/main/ets/components/settings/SettingsContent.ets');
+assert.match(settingsContent, /importSubtitleFontWithFamily/);
+assert.match(settingsContent, /clearSubtitleFonts/);
 
 const subSettings = read('entry/src/main/ets/components/settings/pages/SubtitlesSettingsPage.ets');
 assert.match(subSettings, /fontPickerMenu/);
@@ -198,6 +203,7 @@ assert.match(subSettings, /bindMenu/);
 assert.match(subSettings, /系统默认/);
 assert.match(subSettings, /导入新字体/);
 assert.match(subSettings, /onSelectFont/);
+assert.match(subSettings, /SelectRow\(\{ title: '字幕编码'/);
 
 // 10. snapSeekToChapter hysteresis unit tests (enter / hold / exit)
 {

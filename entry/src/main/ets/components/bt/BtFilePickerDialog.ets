@@ -15,6 +15,7 @@ export type BtPickMode = 'play' | 'download';
 export struct BtFilePickerDialog {
   controller: CustomDialogController = new CustomDialogController({ builder: undefined });
   mode: BtPickMode = 'play';
+  preferredFileIndex?: number = undefined;
   taskTitle: string = '';
   defaultDirName: string = '';
   @State private previewOpen: boolean = false;
@@ -47,7 +48,14 @@ export struct BtFilePickerDialog {
 
   aboutToDisappear(): void {
     this.alive = false;
-    clearInterval(this.timer);
+    this.stopTimer();
+  }
+
+  private stopTimer(): void {
+    if (this.timer >= 0) {
+      clearInterval(this.timer);
+      this.timer = -1;
+    }
   }
 
   private async readFiles(): Promise<void> {
@@ -64,7 +72,18 @@ export struct BtFilePickerDialog {
       const files: Array<TorrentFileInfo> = metadata.files.filter((file: TorrentFileInfo): boolean =>
         file.isVideo && file.size > 0 && sanitizeTorrentFileName(file.path).length > 0)
         .sort((a: TorrentFileInfo, b: TorrentFileInfo): number => compareBtFilePaths(a.path, b.path));
+      if (this.mode === 'play' && this.preferredFileIndex !== undefined) {
+        const matched: TorrentFileInfo | undefined = files.find((f: TorrentFileInfo): boolean =>
+          f.index === this.preferredFileIndex && f.size > 0);
+        if (matched !== undefined) {
+          this.stopTimer();
+          this.controller.close();
+          this.onPickPlay(matched.index, sanitizeTorrentFileName(matched.path));
+          return;
+        }
+      }
       if (files.length === 1 && this.mode === 'play') {
+        this.stopTimer();
         this.controller.close();
         this.onPickPlay(files[0].index, sanitizeTorrentFileName(files[0].path));
         return;
@@ -80,7 +99,7 @@ export struct BtFilePickerDialog {
     } finally {
       if (this.alive) {
         this.loading = false;
-        clearInterval(this.timer);
+        this.stopTimer();
       }
     }
   }
@@ -130,7 +149,7 @@ export struct BtFilePickerDialog {
     Row({ space: Tokens.space3 }) {
       SymbolGlyph(this.selection.has(file.index) ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle_fill'))
         .fontSize(20).fontColor([this.selection.has(file.index) ? Tokens.accent : Tokens.separator])
-      Text(sanitizeTorrentFileName(file.path)).layoutWeight(1).fontColor(Tokens.text)
+      Text(displayTorrentPath(file.path)).layoutWeight(1).fontColor(Tokens.text)
         .fontSize(Tokens.fontBody).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       Text(formatSize(file.size)).fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
     }

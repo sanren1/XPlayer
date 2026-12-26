@@ -10,6 +10,7 @@ import {
   canUseMaterial
 } from '../GlassSurface';
 import { MediaItem } from '../../media/MediaItem';
+import { OnlineSubtitleItem, OnlineSubtitleLangFilter } from '../../media/OnlineSubtitleModel';
 import type { MediaServerQuality } from '../../media/MediaServerCore';
 import type {
   Anime4kPreset,
@@ -236,9 +237,14 @@ export struct PlayerOverlay {
   @Prop subtitleFontSize: number = 48;
   @Prop subtitlePos: number = 100;
   @Prop subtitleAssOverride: boolean = false;
-  @Prop subtitleCodepage: string = 'auto';
-  @Prop subtitleFontName: string = '';
   @Prop secondarySubtitleTrackId: string | null = null;
+  @Prop onlineSubQuery: string = '';
+  @Prop onlineSubLangFilter: OnlineSubtitleLangFilter = 'all';
+  @Prop onlineSubItems: Array<OnlineSubtitleItem> = [];
+  @Prop onlineSubLoading: boolean = false;
+  @Prop onlineSubError: string = '';
+  @Prop onlineSubLoadingId: string = '';
+  @Prop onlineSubAppliedIds: Array<string> = [];
   @Prop @Watch('syncAutoNext') ended: boolean = false;
   @Prop @Watch('syncAutoNext') autoNext: boolean = false;
   @State private autoNextLeft: number = 0;
@@ -303,14 +309,16 @@ export struct PlayerOverlay {
   onDisableSubtitle: () => void = () => {};
   onSelectSecondarySubtitle: (id: string | null) => void = () => {};
   onPickExternalSubtitle: () => void = () => {};
-  onPickSubtitleFont: () => void = () => {};
-  onResetSubtitleFont: () => void = () => {};
+  onOpenOnlineSubSearch: () => void = () => {};
+  onUpdateOnlineSubQuery: (q: string) => void = () => {};
+  onSubmitOnlineSubSearch: () => void = () => {};
+  onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => void = () => {};
+  onPickOnlineSub: (item: OnlineSubtitleItem) => void = () => {};
   onAdjustSubtitleDelay: (delayMs: number) => void = () => {};
   onAdjustSubtitleScale: (scalePercent: number) => void = () => {};
   onAdjustSubtitleFontSize: (fontSize: number) => void = () => {};
   onAdjustSubtitlePos: (pos: number) => void = () => {};
   onToggleSubtitleAssOverride: (on: boolean) => void = () => {};
-  onSelectSubtitleCodepage: (codepage: string) => void = () => {};
   onSelectRate: (rate: number) => void = () => {};
   onSetBrightness: (percent: number) => void = () => {};
   onSetVolume: (percent: number) => void = () => {};
@@ -459,6 +467,14 @@ export struct PlayerOverlay {
     .onClick(() => this.onTogglePlay())
   }
 
+  private supportsSideSubmenu(): boolean {
+    return !this.usesBottomSheet() && this.effectiveWidthVp() >= 680;
+  }
+
+  private audioSupportsSideSubmenu(): boolean {
+    return this.supportsSideSubmenu() && (this.trackSnapshot?.audio.tracks.length ?? 0) > 3;
+  }
+
   @Builder
   private subtitlePopupBuilder() {
     PlayerSubtitleMenu({
@@ -471,24 +487,32 @@ export struct PlayerOverlay {
       subtitleFontSize: this.subtitleFontSize,
       subtitlePos: this.subtitlePos,
       subtitleAssOverride: this.subtitleAssOverride,
-      subtitleCodepage: this.subtitleCodepage,
-      subtitleFontName: this.subtitleFontName,
       secondarySubtitleTrackId: this.secondarySubtitleTrackId,
+      onlineSubQuery: this.onlineSubQuery,
+      onlineSubLangFilter: this.onlineSubLangFilter,
+      onlineSubItems: this.onlineSubItems,
+      onlineSubLoading: this.onlineSubLoading,
+      onlineSubError: this.onlineSubError,
+      onlineSubLoadingId: this.onlineSubLoadingId,
+      onlineSubAppliedIds: this.onlineSubAppliedIds,
       onSelectTrack: (id: string) => this.onSelectSubtitle(id),
       onDisableSubtitle: () => this.onDisableSubtitle(),
       onSelectSecondaryTrack: (id: string | null) => this.onSelectSecondarySubtitle(id),
       onOpenSubPage: (p: PlayerMenuSubPage) => this.onOpenSubPage(p),
       onStepBack: () => this.onStepBackMenu(),
       onPickExternal: () => this.onPickExternalSubtitle(),
-      onPickFont: () => this.onPickSubtitleFont(),
-      onResetFont: () => this.onResetSubtitleFont(),
+      onOpenOnlineSubSearch: () => this.onOpenOnlineSubSearch(),
+      onUpdateOnlineSubQuery: (q: string) => this.onUpdateOnlineSubQuery(q),
+      onSubmitOnlineSubSearch: () => this.onSubmitOnlineSubSearch(),
+      onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => this.onSelectOnlineSubLangFilter(f),
+      onPickOnlineSub: (item: OnlineSubtitleItem) => this.onPickOnlineSub(item),
       onAdjustDelay: (ms: number) => this.onAdjustSubtitleDelay(ms),
       onAdjustScale: (pct: number) => this.onAdjustSubtitleScale(pct),
       onAdjustFontSize: (size: number) => this.onAdjustSubtitleFontSize(size),
       onAdjustSubPos: (pos: number) => this.onAdjustSubtitlePos(pos),
       onToggleAssOverride: (on: boolean) => this.onToggleSubtitleAssOverride(on),
-      onSelectCodepage: (cp: string) => this.onSelectSubtitleCodepage(cp),
-      onSwitchToMpv: () => this.onSelectEngine('mpv')
+      onSwitchToMpv: () => this.onSelectEngine('mpv'),
+      onCloseMenu: () => this.onCloseMenu()
     })
   }
 
@@ -498,6 +522,7 @@ export struct PlayerOverlay {
       inSheet: this.usesBottomSheet(),
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
+      subPage: this.menuSubPage,
       trackSnapshot: this.trackSnapshot,
       audioBadge: this.audioBadge,
       audioDelayMs: this.audioDelayMs,
@@ -506,7 +531,10 @@ export struct PlayerOverlay {
       onSetAudioDelay: (ms: number) => this.onSetAudioDelay(ms),
       onToggleNight: (on: boolean) => this.onToggleNight(on),
       onSelectTrack: (id: string) => this.onSelectAudio(id),
-      onSwitchToMpv: () => this.onSelectEngine('mpv')
+      onSwitchToMpv: () => this.onSelectEngine('mpv'),
+      onOpenSubPage: (sub: PlayerMenuSubPage) => this.onOpenSubPage(sub),
+      onStepBack: () => this.onStepBackMenu(),
+      onCloseMenu: () => this.onCloseMenu()
     })
   }
 
@@ -567,9 +595,10 @@ export struct PlayerOverlay {
   private enhancePopupBuilder() {
     PlayerEnhanceMenu({
       inSheet: this.usesBottomSheet(),
+      standaloneCard: false,
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
-      showBack: this.activeMenuRoot === 'more',
+      showBack: this.activeMenuRoot === 'more' && !this.supportsSideSubmenu(),
       mpvActive: this.snapshot?.engineId === 'mpv',
       anime4kPreset: this.anime4kPreset,
       debandMode: this.debandMode,
@@ -585,11 +614,7 @@ export struct PlayerOverlay {
 
   @Builder
   private morePopupBuilder() {
-    if (this.menuSubPage === 'more-enhance') {
-      this.enhancePopupBuilder()
-    } else {
-      this.moreMenu()
-    }
+    this.moreMenu()
   }
 
   private engineBadgeText(): string {
@@ -642,6 +667,14 @@ export struct PlayerOverlay {
       correlationId: this.correlationId,
       showCompactControls: compactBottomBar(this.widthVp),
       showEnhanceAction: !showsEnhanceButton(this.widthVp, this.pipSupported),
+      anime4kPreset: this.anime4kPreset,
+      debandMode: this.debandMode,
+      interpolationMode: this.interpolationMode,
+      showStatsOverlay: this.showStatsOverlay,
+      onSelectAnime4k: (p: Anime4kPreset) => this.onSelectAnime4k(p),
+      onSelectDeband: (m: DebandMode) => this.onSelectDeband(m),
+      onSelectInterpolation: (mode: InterpolationMode) => this.onSelectInterpolation(mode),
+      onToggleStatsOverlay: (on: boolean) => this.onToggleStatsOverlay(on),
       showPipAction: this.pipSupported && compactBottomBar(this.widthVp),
       engineLabel: this.snapshot?.engineId === 'mpv' ? 'MPV' : (this.snapshot?.engineId === 'avplayer' ? 'AVPlayer' : ''),
       mediaServerQuality: this.mediaServerQuality,
@@ -670,7 +703,8 @@ export struct PlayerOverlay {
       onSetOrientation: (o: PlayerDisplayOrientation) => this.onSetOrientation(o),
       onSetAspectMode: (m: VideoAspectMode) => this.onSetAspectMode(m),
       onOpenSubPage: (p: PlayerMenuSubPage) => this.onOpenSubPage(p),
-      onStepBack: () => this.onStepBackMenu()
+      onStepBack: () => this.onStepBackMenu(),
+      onCloseMenu: () => this.onCloseMenu()
     })
   }
 
@@ -751,6 +785,31 @@ export struct PlayerOverlay {
 
   private popupBgColor(): ResourceColor {
     return canUseMaterial(this.materialEnabled, this.materialLevel) ? Color.Transparent : '#141A24';
+  }
+
+  private popupTransition(fromTop: boolean): TransitionEffect {
+    return TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+        .combine(TransitionEffect.scale({ x: 0.95, y: 0.95 }).animation({ curve: Motion.springQuick }))
+        .combine(TransitionEffect.translate({ y: fromTop ? -6 : 6 }).animation({ curve: Motion.springQuick })),
+      TransitionEffect.OPACITY.animation({ duration: 110, curve: Curve.EaseIn })
+        .combine(TransitionEffect.scale({ x: 0.97, y: 0.97 }).animation({ duration: 110, curve: Curve.EaseIn }))
+        .combine(TransitionEffect.translate({ y: fromTop ? -4 : 4 }).animation({ duration: 110, curve: Curve.EaseIn }))
+    );
+  }
+
+  private isBufferComplete(): boolean {
+    return this.bufferSpeedText.startsWith('已全部缓存');
+  }
+
+  private bufferSpeedPrimary(): string {
+    const idx: number = this.bufferSpeedText.indexOf(' · ');
+    return idx >= 0 ? this.bufferSpeedText.slice(0, idx) : this.bufferSpeedText;
+  }
+
+  private bufferSpeedSecondary(): string {
+    const idx: number = this.bufferSpeedText.indexOf(' · ');
+    return idx >= 0 ? this.bufferSpeedText.slice(idx) : '';
   }
 
   private usesBottomSheet(): boolean {
@@ -1176,7 +1235,7 @@ export struct PlayerOverlay {
             .translate({ y: this.centerHudOffset() })
           Text(this.phase === 'buffering'
             ? (this.bufferSpeedText.length > 0 ? `缓冲中 · ${this.bufferSpeedText}` : '缓冲中…')
-            : '加载中…')
+            : (this.bufferSpeedText.length > 0 ? `加载中 · ${this.bufferSpeedText}` : '加载中…'))
             .fontSize(Tokens.fontCaption)
             .fontColor('#E6FFFFFF')
             .maxLines(1)
@@ -1260,11 +1319,13 @@ export struct PlayerOverlay {
                 placement: Placement.BottomRight,
                 enableArrow: false,
                 autoCancel: true,
-                popupColor: this.popupBgColor(),
+                targetSpace: 6,
+                transition: this.popupTransition(true),
+                popupColor: this.supportsSideSubmenu() ? Color.Transparent : this.popupBgColor(),
                 backgroundBlurStyle: BlurStyle.NONE,
-                backgroundEffect: this.popupEffect(),
+                backgroundEffect: this.supportsSideSubmenu() ? undefined : this.popupEffect(),
                 radius: Tokens.radiusL,
-                shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                shadow: this.supportsSideSubmenu() ? { radius: 0, color: Color.Transparent } : { radius: 36, color: '#66000000', offsetY: 12 },
                 onStateChange: (event: PopupStateChangeParam): void => {
                   if (!event.isVisible && this.activeMenuRoot === 'subtitle') this.onCloseMenu();
                 }
@@ -1281,11 +1342,13 @@ export struct PlayerOverlay {
                   placement: Placement.BottomRight,
                   enableArrow: false,
                   autoCancel: true,
-                  popupColor: this.popupBgColor(),
+                  targetSpace: 6,
+                  transition: this.popupTransition(true),
+                  popupColor: this.audioSupportsSideSubmenu() ? Color.Transparent : this.popupBgColor(),
                   backgroundBlurStyle: BlurStyle.NONE,
-                  backgroundEffect: this.popupEffect(),
+                  backgroundEffect: this.audioSupportsSideSubmenu() ? undefined : this.popupEffect(),
                   radius: Tokens.radiusL,
-                  shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                  shadow: this.audioSupportsSideSubmenu() ? { radius: 0, color: Color.Transparent } : { radius: 36, color: '#66000000', offsetY: 12 },
                   onStateChange: (event: PopupStateChangeParam): void => {
                     if (!event.isVisible && this.activeMenuRoot === 'audio') this.onCloseMenu();
                   }
@@ -1310,6 +1373,8 @@ export struct PlayerOverlay {
                   placement: Placement.BottomRight,
                   enableArrow: false,
                   autoCancel: true,
+                  targetSpace: 6,
+                  transition: this.popupTransition(true),
                   popupColor: this.popupBgColor(),
                   backgroundBlurStyle: BlurStyle.NONE,
                   backgroundEffect: this.popupEffect(),
@@ -1330,11 +1395,13 @@ export struct PlayerOverlay {
                 placement: Placement.BottomRight,
                 enableArrow: false,
                 autoCancel: true,
-                popupColor: this.popupBgColor(),
+                targetSpace: 6,
+                transition: this.popupTransition(true),
+                popupColor: this.supportsSideSubmenu() ? Color.Transparent : this.popupBgColor(),
                 backgroundBlurStyle: BlurStyle.NONE,
-                backgroundEffect: this.popupEffect(),
+                backgroundEffect: this.supportsSideSubmenu() ? undefined : this.popupEffect(),
                 radius: Tokens.radiusL,
-                shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                shadow: this.supportsSideSubmenu() ? { radius: 0, color: Color.Transparent } : { radius: 36, color: '#66000000', offsetY: 12 },
                 onStateChange: (event: PopupStateChangeParam): void => {
                   if (!event.isVisible && this.activeMenuRoot === 'more') this.onCloseMenu();
                 }
@@ -1377,6 +1444,35 @@ export struct PlayerOverlay {
             .hitTestBehavior(HitTestMode.None)
 
           Column({ space: Tokens.space2 }) {
+            if ((this.phase === 'playing' || this.phase === 'paused') && this.bufferSpeedText.length > 0) {
+              Row() {
+                Row({ space: 6 }) {
+                  Circle().width(5).height(5)
+                    .fill(this.isBufferComplete() ? '#86EFAC' : '#8CC2FF')
+                  Text() {
+                    Span(this.bufferSpeedPrimary())
+                      .fontSize(11)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#F2FFFFFF')
+                    if (this.bufferSpeedSecondary().length > 0) {
+                      Span(this.bufferSpeedSecondary())
+                        .fontSize(11)
+                        .fontColor('#99FFFFFF')
+                    }
+                  }
+                  .fontFeature("'tnum' 1")
+                  .maxLines(1)
+                }
+                .alignItems(VerticalAlign.Center)
+                .backgroundColor('#5C0D121A')
+                .borderRadius(12)
+                .padding({ left: 9, right: 10, top: 3, bottom: 3 })
+              }
+              .width('100%')
+              .justifyContent(FlexAlign.End)
+              .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
+              .hitTestBehavior(HitTestMode.None)
+            }
             Row({ space: this.isNarrowPhone() ? Tokens.space2 : Tokens.space3 }) {
               Text(formatPlaybackTime(this.currentPositionMs()))
                 .fontSize(Tokens.fontCaption)
@@ -1390,12 +1486,12 @@ export struct PlayerOverlay {
                     .width('100%')
                     .height(this.snapshot?.isSeeking ? 6 : 4)
                     .borderRadius(3)
-                    .backgroundColor('#4DFFFFFF')
+                    .backgroundColor('#33FFFFFF')
                   if (this.durationMs() > 0 && this.bufferedMs > this.currentPositionMs()) {
                     Row()
                       .height(this.snapshot?.isSeeking ? 6 : 4)
                       .borderRadius(3)
-                      .backgroundColor('#66FFFFFF')
+                      .backgroundColor('#85D4E6FF')
                       .width(`${Math.min(100, (this.bufferedMs / this.durationMs()) * 100)}%`)
                   }
                   Row()
@@ -1583,6 +1679,8 @@ export struct PlayerOverlay {
                   placement: Placement.TopLeft,
                   enableArrow: false,
                   autoCancel: true,
+                  targetSpace: 6,
+                  transition: this.popupTransition(false),
                   popupColor: this.popupBgColor(),
                   backgroundBlurStyle: BlurStyle.NONE,
                   backgroundEffect: this.popupEffect(),
@@ -1604,6 +1702,8 @@ export struct PlayerOverlay {
                   placement: Placement.TopLeft,
                   enableArrow: false,
                   autoCancel: true,
+                  targetSpace: 6,
+                  transition: this.popupTransition(false),
                   popupColor: this.popupBgColor(),
                   backgroundBlurStyle: BlurStyle.NONE,
                   backgroundEffect: this.popupEffect(),
@@ -1627,7 +1727,8 @@ export struct PlayerOverlay {
                   }
                   .bindPopup(!compactBottomBar(this.widthVp) && this.activeMenuRoot === 'playlist', {
                     builder: this.playlistPopupBuilder, placement: Placement.TopLeft, enableArrow: false,
-                    autoCancel: true, popupColor: this.popupBgColor(), backgroundBlurStyle: BlurStyle.NONE,
+                    autoCancel: true, targetSpace: 6, transition: this.popupTransition(false),
+                    popupColor: this.popupBgColor(), backgroundBlurStyle: BlurStyle.NONE,
                     backgroundEffect: this.popupEffect(), radius: Tokens.radiusL, shadow: { radius: 36, color: '#66000000', offsetY: 12 },
                     onStateChange: (event: PopupStateChangeParam): void => {
                       if (!event.isVisible && this.activeMenuRoot === 'playlist') this.onCloseMenu();
@@ -1678,7 +1779,8 @@ export struct PlayerOverlay {
                   }
                   .bindPopup(!compactBottomBar(this.widthVp) && this.activeMenuRoot === 'enhance', {
                     builder: this.enhancePopupBuilder, placement: Placement.Top, enableArrow: false,
-                    autoCancel: true, popupColor: this.popupBgColor(), backgroundBlurStyle: BlurStyle.NONE,
+                    autoCancel: true, targetSpace: 6, transition: this.popupTransition(false),
+                    popupColor: this.popupBgColor(), backgroundBlurStyle: BlurStyle.NONE,
                     backgroundEffect: this.popupEffect(), radius: Tokens.radiusL, shadow: { radius: 36, color: '#66000000', offsetY: 12 },
                     onStateChange: (event: PopupStateChangeParam): void => {
                       if (!event.isVisible && this.activeMenuRoot === 'enhance') this.onCloseMenu();

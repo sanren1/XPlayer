@@ -25,6 +25,9 @@ export interface TorrentStatus {
   readonly workingTrackers: number;
   readonly downloadedBytes: number;
   readonly totalBytes: number;
+  readonly listPeers?: number;
+  readonly listSeeds?: number;
+  readonly connectCandidates?: number;
 }
 
 export interface TorrentSessionSettings {
@@ -50,6 +53,8 @@ export function addSource(options: AddTorrentOptions): string;
 export function getMetadata(taskId: string, timeoutMs: number): Promise<TorrentMetadata>;
 export function selectFiles(taskId: string, fileIndices: Array<number>, sequential: boolean): void;
 export function prioritizeRange(taskId: string, fileIndex: number, offset: number, length: number): void;
+export function getContiguousEndOffset(taskId: string, fileIndex: number, fromOffset: number): number;
+export function prioritizeAhead(taskId: string, fileIndex: number, fromOffset: number): boolean;
 export function readFileRange(taskId: string, fileIndex: number, offset: number, length: number,
   timeoutMs: number): Promise<ArrayBuffer>;
 export function getDownloadStatus(taskId: string, includeFileBytes: boolean): Promise<TorrentStatus>;

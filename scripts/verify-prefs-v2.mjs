@@ -176,7 +176,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
     immersiveMaterialEnabled: false, immersiveMaterialLevel: 'exquisite',
     autoCheckUpdate: false, ignoredUpdateTag: 'v1.2.0',
     audioLanguagePriority: ['ja'], subtitleLanguagePriority: ['zh-hant', 'default', 'off'],
-    longPressSpeed: 3, networkBufferMb: 32, autoLoadSubtitles: false
+    longPressSpeed: 3, networkBufferMb: 32, autoLoadSubtitles: false, subtitleCodepage: 'gb18030'
   };
   assert.deepEqual(withPreferences(full, {}), full);
   assert.deepEqual(Object.keys(withPreferences(full, {})).sort(), Object.keys(full).sort());

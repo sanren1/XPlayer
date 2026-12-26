@@ -1,7 +1,9 @@
 import { common } from '@kit.AbilityKit';
-import { LengthMetrics } from '@kit.ArkUI';
+import { LengthMetrics, promptAction } from '@kit.ArkUI';
 import { fileIo } from '@kit.CoreFileKit';
 import { Tokens } from '../../../theme/Tokens';
+import { OnlineSubtitleService } from '../../../media/OnlineSubtitleService';
+import { formatCacheSize } from '../../../media/TmdbModel';
 import { getSubtitleFontsDir, ImportedSubtitleFont, listImportedSubtitleFonts } from '../../../player/SubtitleFontFiles';
 import { TouchFeedback } from '../../TouchFeedback';
 import { immersiveMenuMaterial } from '../../GlassSurface';
@@ -30,6 +32,7 @@ const SUB_COLOR_OPTIONS: string[] = SUBTITLE_COLORS.slice();
 const SUB_BORDER_COLOR_OPTIONS: string[] = SUBTITLE_BORDER_COLORS.slice();
 const SUB_LANG_LABELS: string[] = ['不自动选', '简中', '繁中', '英语', '日语', '关闭字幕'];
 const SUB_FALLBACK_LABELS: string[] = ['不设置', '简中', '繁中', '英语', '日语', '关闭字幕'];
+const SUB_CODEPAGE_LABELS: string[] = ['自动', 'UTF-8', 'GB18030', 'Big5', 'Shift-JIS'];
 const SUBTITLES_OFF: number = SUBTITLE_LANGUAGES.indexOf('off');
 
 @Component
@@ -38,6 +41,7 @@ export struct SubtitlesSettingsPage {
   @Prop topClearance: number = 72;
   @Prop bottomClearance: number = 20;
   @Link autoLoadSubtitles: boolean;
+  @Link subCodepageIndex: number;
   @Link subFontSize: number;
   @Link subBold: boolean;
   @Link subAssOverride: boolean;
@@ -54,10 +58,12 @@ export struct SubtitlesSettingsPage {
   @State private previewFontFamily: string = '';
   @State private importedFonts: Array<ImportedSubtitleFont> = [];
   @State private fontMenuOpen: boolean = false;
+  @State private onlineSubCacheText: string = '';
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   private previewFontSeq: number = 0;
   private importedFontsSeq: number = 0;
+  private onlineSubCacheSeq: number = 0;
   private touchFeedback: TouchFeedback | undefined = undefined;
   onChoice: (choice: SettingsChoice) => void = () => {};
   onSection: (section: string) => void = () => {};
@@ -70,6 +76,25 @@ export struct SubtitlesSettingsPage {
     this.touchFeedback = new TouchFeedback(this.getUIContext());
     this.refreshPreviewFont();
     void this.refreshImportedFonts();
+    void this.refreshOnlineSubCacheSize();
+  }
+
+  private async refreshOnlineSubCacheSize(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    const seq: number = ++this.onlineSubCacheSeq;
+    const bytes: number = await OnlineSubtitleService.cacheUsageBytes((host as common.UIAbilityContext).cacheDir);
+    if (seq === this.onlineSubCacheSeq) {
+      this.onlineSubCacheText = formatCacheSize(bytes);
+    }
+  }
+
+  private async clearOnlineSubtitleCache(): Promise<void> {
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    if (host === undefined) return;
+    await OnlineSubtitleService.clearCache((host as common.UIAbilityContext).cacheDir);
+    void this.refreshOnlineSubCacheSize();
+    promptAction.showToast({ message: '已清除在线字幕缓存' });
   }
 
   private ensureTouchFeedback(): TouchFeedback {
@@ -332,12 +357,26 @@ export struct SubtitlesSettingsPage {
         ListItemGroup() {
           ListItem() { ListRow({ title: '首选字幕', trailing: this.subtitlePrioritySummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onSection('subtitles') }) }
           ListItem() { SwitchRow({ title: '自动加载外挂字幕', on: this.autoLoadSubtitles, isEnabled: !this.isAvPlayer }) }
+          ListItem() { SelectRow({ title: '字幕编码', options: SUB_CODEPAGE_LABELS, selectedIndex: this.subCodepageIndex, isEnabled: !this.isAvPlayer, onChoice: this.onChoice }) }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
 
         settingsGroupHeader('外观（MPV）')
         ListItemGroup() {
           ListItem() { ListRow({ title: '字幕样式', trailing: this.styleSummary(), chevron: true, isEnabled: !this.isAvPlayer, onTap: (): void => this.onSection('subtitle-style') }) }
+        }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
+        .borderRadius(20).backgroundColor(Tokens.card).clip(true)
+
+        settingsGroupHeader('缓存')
+        ListItemGroup() {
+          ListItem() {
+            ListRow({
+              title: '清除在线字幕缓存',
+              trailing: this.onlineSubCacheText,
+              action: true,
+              onTap: (): void => { void this.clearOnlineSubtitleCache(); }
+            })
+          }
         }.divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
         .borderRadius(20).backgroundColor(Tokens.card).clip(true)
       }

@@ -17,7 +17,8 @@ export function formatBtErrorMessage(error: Error | string | undefined): string 
     case 'BT_TIMEOUT': return '连接节点超时';
     case 'BT_HTTP_TIMEOUT': return '网络请求超时';
     case 'BT_DIRECT_NETWORK': return '无法直连网络，请检查网络或 VPN 分流设置';
-    case 'BT_NO_PEERS': return '暂未找到可用节点';
+    case 'BT_NO_PEERS': return '暂未找到可用做种节点，可尝试切换其他高做种源';
+    case 'BT_BUFFER_STALLED': return '节点传输较慢，首段尚未就绪，可点重试继续缓冲';
     case 'BT_INVALID_URL': return '资源链接无效';
     case 'BT_TORRENT_FAILED':
     case 'BT_HTTP_FAILED': return '种子下载失败';

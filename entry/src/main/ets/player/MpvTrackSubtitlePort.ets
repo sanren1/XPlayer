@@ -70,7 +70,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private audioById: Map<string, AudioTrack> = new Map<string, AudioTrack>();
   private subtitleById: Map<string, SubtitleTrack> = new Map<string, SubtitleTrack>();
   /** Held until mpv has been replaced or the owning PlayerPage releases. */
-  private externalSubtitleFile: fileIo.File | undefined = undefined;
+  private externalSubtitleFiles: Array<fileIo.File> = [];
   private videoName: string = '';
   private autoSubtitleFiles: Array<fileIo.File> = [];
   private preferredDecodeMode: DecodeMode = 'auto';
@@ -567,12 +567,54 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
 
   setDecodeMode(mode: DecodeMode): boolean {
     this.preferredDecodeMode = mode;
-    if (this.player === undefined) return false;
+    const player: Player | undefined = this.player;
+    if (player === undefined) return false;
+    const targetHwdec: string = mpvHwdecValue(mode);
+    let mediaLoaded: boolean = this.numProp(player, 'duration') > 0;
+    if (!mediaLoaded) {
+      try {
+        const pos: number = player.native.getProperty('time-pos');
+        mediaLoaded = Number.isFinite(pos) && pos >= 0;
+      } catch (_) {
+        mediaLoaded = false;
+      }
+    }
+    const currentHwdec: string = this.strProp(player, 'hwdec');
+    if (!mediaLoaded || currentHwdec === targetHwdec) {
+      try {
+        player.native.setProperty('hwdec', targetHwdec);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    let wasPaused: boolean = false;
     try {
-      this.player.native.setProperty('hwdec', mpvHwdecValue(mode));
+      wasPaused = player.native.getPropertyBool('pause');
+    } catch (_) {
+      // Keep false so finally resumes playback if state read failed.
+    }
+    try {
+      if (!wasPaused) {
+        player.native.setProperty('pause', 'yes');
+      }
+      player.native.setProperty('hwdec', targetHwdec);
+      try {
+        player.native.command(['seek', '0', 'relative+keyframes']);
+      } catch (_) {
+        // Ignore if mpv is not yet ready to seek.
+      }
       return true;
     } catch (_) {
       return false;
+    } finally {
+      if (!wasPaused) {
+        try {
+          player.native.setProperty('pause', 'no');
+        } catch (_) {
+          // Ignore if player detached during the switch.
+        }
+      }
     }
   }
 
@@ -584,9 +626,11 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     this.subtitleStylePrefs = prefs;
     const assOverride: 'no' | 'force' = prefs.subtitleAssOverride === true ? 'force' : 'no';
     this.pendingSubAssOverride = assOverride;
+    this.pendingSubCodepage = prefs.subtitleCodepage ?? 'auto';
     const player: Player | undefined = this.player;
     if (player === undefined) return;
     try {
+      player.native.setProperty('sub-codepage', this.pendingSubCodepage);
       player.native.setProperty('sub-ass-override', assOverride);
       player.native.setProperty('sub-font-size', prefs.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT);
       player.native.setProperty('sub-bold', prefs.subtitleBold === true ? 'yes' : 'no');
@@ -623,6 +667,8 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     const player: Player | undefined = this.player;
     if (player === undefined) return;
     try {
+      player.native.setProperty('sub-use-margins', 'yes');
+      player.native.setProperty('sub-ass-force-margins', this.pendingSubPos > 100 ? 'yes' : 'no');
       player.native.setProperty('sub-pos', this.pendingSubPos);
       player.native.setProperty('sub-ass-override', this.pendingSubAssOverride);
       player.native.setProperty('sub-codepage', this.pendingSubCodepage);
@@ -632,11 +678,13 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   }
 
   setSubtitlePos(pos: number): boolean {
-    const clamped: number = Number.isFinite(pos) ? Math.max(50, Math.min(100, Math.round(pos))) : 100;
+    const clamped: number = Number.isFinite(pos) ? Math.max(50, Math.min(150, Math.round(pos))) : 100;
     this.pendingSubPos = clamped;
     if (this.player === undefined) return false;
     try {
-      this.player.native.setProperty('sub-pos', clamped);
+      this.player.native.setProperty('sub-use-margins', 'yes');
+      this.player.native.setProperty('sub-ass-force-margins', this.pendingSubPos > 100 ? 'yes' : 'no');
+      this.player.native.setProperty('sub-pos', this.pendingSubPos);
       return true;
     } catch (_) {
       return false;
@@ -745,7 +793,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       this.externalAudio.cancel();
     }
     if (player !== undefined && this.player !== player) {
-      this.closeExternalSubtitleFile();
+      this.closeExternalSubtitleFiles();
       this.closeAutoSubtitleFiles();
     }
     this.player = player;
@@ -868,21 +916,44 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       recordDiagnostic({ level: 'debug', category: 'fd', eventCode: 'FD_OPEN', protocol: 'local' });
       const fdUri: string = `fd://${opened.fd}`;
       this.player?.loadExternalSubtitleTrack(fdUri, fileName, subtitleLangCode(fileName));
-      const previous: fileIo.File | undefined = this.externalSubtitleFile;
-      this.externalSubtitleFile = opened;
+      this.externalSubtitleFiles.push(opened);
       opened = undefined;
-      this.closeExternalSubtitleFile(previous);
       return { status: 'applied' };
     } catch (_) {
       recordDiagnostic({ level: 'warn', category: 'fd', eventCode: 'FD_ERROR', protocol: 'local' });
-      this.closeExternalSubtitleFile(opened);
+      this.closeSingleExternalSubtitleFile(opened);
       return { status: 'failed' };
+    }
+  }
+
+  /**
+   * Mounts a local subtitle file (e.g. from online subtitle cache) and selects it.
+   * Keeps previously opened external subtitle FDs alive for switching and secondary dual subtitles.
+   */
+  addLocalSubtitleFile(filePath: string, displayName: string, lang?: string): boolean {
+    const player: Player | undefined = this.player;
+    if (player === undefined || filePath.trim().length === 0) return false;
+    let opened: fileIo.File | undefined = undefined;
+    try {
+      opened = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
+      recordDiagnostic({ level: 'debug', category: 'fd', eventCode: 'FD_OPEN', protocol: 'local' });
+      const safeName: string = displayName.trim().length > 0 ? displayName.trim() : '在线字幕';
+      const safeLang: string = lang !== undefined && lang.trim().length > 0 ? lang.trim() : 'und';
+      player.native.command(['sub-add', `fd://${opened.fd}`, 'select', safeName, safeLang]);
+      this.externalSubtitleFiles.push(opened);
+      opened = undefined;
+      this.refresh();
+      return true;
+    } catch (_) {
+      recordDiagnostic({ level: 'warn', category: 'fd', eventCode: 'FD_ERROR', protocol: 'local' });
+      this.closeSingleExternalSubtitleFile(opened);
+      return false;
     }
   }
 
   /** Closes external and auto-loaded sidecar subtitle FDs for the current session. */
   clearSessionExternalSubtitles(): void {
-    this.closeExternalSubtitleFile();
+    this.closeExternalSubtitleFiles();
     this.closeAutoSubtitleFiles();
   }
 
@@ -890,7 +961,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   release(): void {
     this.externalAudio.release();
     this.setDisplayListener(false);
-    this.closeExternalSubtitleFile();
+    this.closeExternalSubtitleFiles();
     this.closeAutoSubtitleFiles();
     this.player = undefined;
     this.audioById.clear();
@@ -985,14 +1056,21 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       this.commandContext?.engineId === context.engineId;
   }
 
-  private closeExternalSubtitleFile(file: fileIo.File | undefined = this.externalSubtitleFile): void {
+  private closeSingleExternalSubtitleFile(file: fileIo.File | undefined): void {
     if (file === undefined) return;
-    if (file === this.externalSubtitleFile) this.externalSubtitleFile = undefined;
     try {
       fileIo.closeSync(file);
       recordDiagnostic({ level: 'debug', category: 'fd', eventCode: 'FD_CLOSE', protocol: 'local' });
     } catch (_) {
       // The owning player/session is already being released; cleanup remains idempotent.
+    }
+  }
+
+  private closeExternalSubtitleFiles(): void {
+    const files: Array<fileIo.File> = this.externalSubtitleFiles;
+    this.externalSubtitleFiles = [];
+    for (const file of files) {
+      this.closeSingleExternalSubtitleFile(file);
     }
   }
 

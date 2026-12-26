@@ -10,7 +10,7 @@ import {
   parseTmdbSeasonBackdrop, parseTmdbSeasonPoster, parseTmdbSeasonVoteAverage, seasonDetailUrl, seasonImagesUrl
 } from './TmdbDetailModel';
 import {
-  AsyncLimiter, DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, ParsedTitle, PosterMatch,
+  AsyncLimiter, DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, FALLBACK_TMDB_API_BASE, ParsedTitle, PosterMatch,
   PickContext, SearchStep, TmdbAuth, TmdbDiscoveryItem, TmdbErrorCategory, TmdbImageSize, TmdbKind, TmdbResult, TmdbTestResult,
   authOf, classifyTmdbFailure, discoveryDiscoverUrl, discoveryNowPlayingUrl, discoveryOnTheAirUrl, discoveryTopRatedUrl, discoveryTrendingUrl,
   externalPosterFileName, findByImdbUrl, matchSource, parseTmdbDiscoveryList, rankCandidates, TmdbCandidate,
@@ -29,6 +29,7 @@ const MAX_IMAGE_CONCURRENT: number = 2;
 const TIMEOUT_MS: number = 10000;
 const FALLBACK_LANGUAGE: string = 'en-US'; // detail, season, and Latin-query search fallback
 const DISCOVERY_CACHE_TTL_MS: number = 6 * 60 * 60 * 1000;
+let preferredApiBase: string = DEFAULT_TMDB_API_BASE;
 
 interface CachedDiscoveryEnvelope {
   readonly savedAtMs: number;
@@ -231,6 +232,27 @@ export class TmdbClient {
     return pending;
   }
 
+  /** Fetches the English (`en-US`) title using the 7-day detail cache first. */
+  async englishTitle(kind: TmdbKind, id: number): Promise<string | undefined> {
+    if (!Number.isInteger(id) || id <= 0) return undefined;
+    const cached: TmdbDetailInfo | undefined = await this.detailCache.getDetail(kind, id, FALLBACK_LANGUAGE);
+    if (cached !== undefined) {
+      const cachedTitle: string = cached.title.trim();
+      return cachedTitle.length > 0 && /[A-Za-z0-9\u00c0-\u024f\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(cachedTitle)
+        ? cachedTitle
+        : undefined;
+    }
+    const auth: TmdbAuth | undefined = this.auth;
+    if (auth === undefined) return undefined;
+    const fresh: TmdbDetailInfo | undefined = await this.requestDetail(kind, id, FALLBACK_LANGUAGE, auth);
+    if (fresh === undefined) return undefined;
+    await this.detailCache.putDetail(kind, id, FALLBACK_LANGUAGE, fresh);
+    const freshTitle: string = fresh.title.trim();
+    return freshTitle.length > 0 && /[A-Za-z0-9\u00c0-\u024f\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(freshTitle)
+      ? freshTitle
+      : undefined;
+  }
+
   /** Fetches TMDB TV season episode info using the 7-day disk cache first. */
   season(tvId: number, seasonNumber: number): Promise<Map<number, TmdbEpisodeInfo> | undefined> {
     return this.seasonData(tvId, seasonNumber).then((data: TmdbSeasonData | undefined): Map<number, TmdbEpisodeInfo> | undefined =>
@@ -250,28 +272,49 @@ export class TmdbClient {
     return pending;
   }
 
-  /** Fetches TMDB weekly trending list (`/3/trending/{kind}/week`) with a 6-hour disk cache. */
-  async trending(kind: TmdbKind, cacheDir: string): Promise<Array<TmdbDiscoveryItem>> {
+  /** Fetches TMDB weekly trending list (`/3/trending/{kind}/week`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
+  async trending(kind: TmdbKind, cacheDir: string, page: number = 1): Promise<Array<TmdbDiscoveryItem>> {
     const auth: TmdbAuth | undefined = this.auth;
     if (auth === undefined) return [];
-    const url: string = discoveryTrendingUrl(kind, this.language, auth.apiKey, this.apiBase);
-    return this.fetchDiscoveryList(kind, url, cacheDir, `aggregate-tmdb-trending-${kind}.json`);
+    const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+    const url: string = discoveryTrendingUrl(kind, this.language, auth.apiKey, this.apiBase, safePage);
+    if (safePage === 1) {
+      return this.fetchDiscoveryList(kind, url, cacheDir, `aggregate-tmdb-trending-${kind}.json`);
+    }
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    return parseTmdbDiscoveryList(kind, reply.body);
   }
 
-  /** Fetches TMDB TV shows currently on the air (`/3/tv/on_the_air`) with a 6-hour disk cache. */
-  async onTheAir(cacheDir: string): Promise<Array<TmdbDiscoveryItem>> {
+  /** Fetches TMDB TV shows currently on the air (`/3/tv/on_the_air`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
+  async onTheAir(cacheDir: string, page: number = 1): Promise<Array<TmdbDiscoveryItem>> {
     const auth: TmdbAuth | undefined = this.auth;
     if (auth === undefined) return [];
-    const url: string = discoveryOnTheAirUrl(this.language, auth.apiKey, this.apiBase);
-    return this.fetchDiscoveryList('tv', url, cacheDir, 'aggregate-tmdb-on-the-air.json');
+    const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+    const url: string = discoveryOnTheAirUrl(this.language, auth.apiKey, this.apiBase, safePage);
+    if (safePage === 1) {
+      return this.fetchDiscoveryList('tv', url, cacheDir, 'aggregate-tmdb-on-the-air.json');
+    }
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    return parseTmdbDiscoveryList('tv', reply.body);
   }
 
-  /** Fetches TMDB movies currently playing in theaters (`/3/movie/now_playing`) with a 6-hour disk cache. */
-  async nowPlaying(cacheDir: string): Promise<Array<TmdbDiscoveryItem>> {
+  /** Fetches TMDB movies currently playing in theaters (`/3/movie/now_playing`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
+  async nowPlaying(cacheDir: string, page: number = 1): Promise<Array<TmdbDiscoveryItem>> {
     const auth: TmdbAuth | undefined = this.auth;
     if (auth === undefined) return [];
-    const url: string = discoveryNowPlayingUrl(this.language, auth.apiKey, this.apiBase);
-    return this.fetchDiscoveryList('movie', url, cacheDir, 'aggregate-tmdb-now-playing.json');
+    const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
+    const url: string = discoveryNowPlayingUrl(this.language, auth.apiKey, this.apiBase, safePage);
+    if (safePage === 1) {
+      return this.fetchDiscoveryList('movie', url, cacheDir, 'aggregate-tmdb-now-playing.json');
+    }
+    const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
+      this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));
+    if (reply.status !== 200 || typeof reply.body !== 'string') return [];
+    return parseTmdbDiscoveryList('movie', reply.body);
   }
 
   /** Fetches TMDB popular discovery list (`/3/discover/{kind}`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
@@ -839,7 +882,30 @@ export class TmdbClient {
     }
   }
 
+  private resolveApiRequestUrl(url: string): string {
+    if (this.apiBase === DEFAULT_TMDB_API_BASE && preferredApiBase !== DEFAULT_TMDB_API_BASE &&
+      url.startsWith(`${DEFAULT_TMDB_API_BASE}/`)) {
+      return `${preferredApiBase}${url.slice(DEFAULT_TMDB_API_BASE.length)}`;
+    }
+    return url;
+  }
+
   private async requestRaw(url: string, bearer: string | undefined, expected: http.HttpDataType): Promise<RawHttpResponse> {
+    const primaryUrl: string = this.resolveApiRequestUrl(url);
+    const first: RawHttpResponse = await this.executeRawHttp(primaryUrl, bearer, expected);
+    if (first.status === 0 && this.apiBase === DEFAULT_TMDB_API_BASE &&
+      primaryUrl.startsWith(`${DEFAULT_TMDB_API_BASE}/`)) {
+      const fallbackUrl: string = `${FALLBACK_TMDB_API_BASE}${primaryUrl.slice(DEFAULT_TMDB_API_BASE.length)}`;
+      const retry: RawHttpResponse = await this.executeRawHttp(fallbackUrl, bearer, expected);
+      if (retry.status === 200) {
+        preferredApiBase = FALLBACK_TMDB_API_BASE;
+      }
+      return retry;
+    }
+    return first;
+  }
+
+  private async executeRawHttp(url: string, bearer: string | undefined, expected: http.HttpDataType): Promise<RawHttpResponse> {
     const task: http.HttpRequest = http.createHttp();
     try {
       const headers: Record<string, string> = {};

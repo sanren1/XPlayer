@@ -362,9 +362,10 @@ export struct GlassSurface {
       .width(this.fitWidth ? undefined : '100%')
       .height(this.fillHeight ? '100%' : undefined)
       .backgroundColor(this.dialogFrosted() ? Tokens.dialogTint : Tokens.panel)
-      .backdropBlur(this.dialogFrosted() ? 36 : 0)
-      .border({ width: 1, color: $r('app.color.xp_glass_edge') })
+      .backgroundBlurStyle(this.dialogFrosted() ? mapGlassBlurStyle(this.materialLevel) : BlurStyle.NONE)
+      .border(this.dialogFrosted() ? { width: 0.8, color: $r('app.color.xp_glass_edge') } : undefined)
       .borderRadius(this.radius)
+      .clip(true)
     } else if (this.activeMaterial() !== undefined && this.translucent && this.interactive) {
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.fitWidth) {

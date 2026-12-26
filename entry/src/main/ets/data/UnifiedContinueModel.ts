@@ -19,6 +19,7 @@ export interface BtProgressEntry {
   readonly positionMs: number;
   readonly durationMs: number;
   readonly updatedAtMs: number;
+  readonly trackers?: ReadonlyArray<string>;
 }
 
 export interface MediaServerContinueEntry {
@@ -47,6 +48,7 @@ export interface UnifiedContinueItem {
   readonly networkKey?: string;
   readonly btInfoHash?: string;
   readonly btFileIndex?: number;
+  readonly btTrackers?: ReadonlyArray<string>;
   readonly mediaServerItemId?: string;
   readonly mediaServerSubtitle?: string;
   readonly thumbPath?: string;
@@ -57,10 +59,23 @@ interface Candidate {
   readonly completed: boolean;
 }
 
-export function btContinueMagnet(infoHash: string): string | undefined {
-  if (/^[0-9a-f]{40}$/.test(infoHash)) return `magnet:?xt=urn:btih:${infoHash}`;
-  if (/^[0-9a-f]{64}$/.test(infoHash)) return `magnet:?xt=urn:btmh:1220${infoHash}`;
-  return undefined;
+export function btContinueMagnet(infoHash: string, trackers?: ReadonlyArray<string>): string | undefined {
+  let base: string | undefined;
+  if (/^[0-9a-f]{40}$/.test(infoHash)) base = `magnet:?xt=urn:btih:${infoHash}`;
+  else if (/^[0-9a-f]{64}$/.test(infoHash)) base = `magnet:?xt=urn:btmh:1220${infoHash}`;
+  if (base === undefined) return undefined;
+  if (trackers === undefined || trackers.length === 0) return base;
+  const seen: Set<string> = new Set<string>();
+  const parts: Array<string> = [base];
+  for (const raw of trackers) {
+    if (seen.size >= 20) break;
+    if (typeof raw !== 'string') continue;
+    const value: string = raw.trim();
+    if (!/^(?:https?|udp):\/\/[^\s\u0000-\u001f\u007f]+$/.test(value) || seen.has(value)) continue;
+    seen.add(value);
+    parts.push(`&tr=${encodeURIComponent(value)}`);
+  }
+  return parts.join('');
 }
 
 function fraction(positionMs: number, durationMs: number): number {
@@ -91,9 +106,14 @@ export function mergeContinueWatching(local: ReadonlyArray<PlaybackHistoryRecord
   }
   for (const row of bt) {
     if (btContinueMagnet(row.infoHash) === undefined || !Number.isInteger(row.fileIndex) || row.fileIndex < 0) continue;
-    add({ id: `bt:${row.infoHash}:${row.fileIndex}`, sourceKind: 'bt', title: row.title, positionMs: row.positionMs,
-      durationMs: row.durationMs, progress: fraction(row.positionMs, row.durationMs), updatedAtMs: row.updatedAtMs,
-      btInfoHash: row.infoHash, btFileIndex: row.fileIndex }, false);
+    const entry: UnifiedContinueItem = row.trackers !== undefined && row.trackers.length > 0
+      ? { id: `bt:${row.infoHash}:${row.fileIndex}`, sourceKind: 'bt', title: row.title, positionMs: row.positionMs,
+        durationMs: row.durationMs, progress: fraction(row.positionMs, row.durationMs), updatedAtMs: row.updatedAtMs,
+        btInfoHash: row.infoHash, btFileIndex: row.fileIndex, btTrackers: row.trackers }
+      : { id: `bt:${row.infoHash}:${row.fileIndex}`, sourceKind: 'bt', title: row.title, positionMs: row.positionMs,
+        durationMs: row.durationMs, progress: fraction(row.positionMs, row.durationMs), updatedAtMs: row.updatedAtMs,
+        btInfoHash: row.infoHash, btFileIndex: row.fileIndex };
+    add(entry, false);
   }
   if (mediaServer !== undefined) {
     for (const row of mediaServer) {

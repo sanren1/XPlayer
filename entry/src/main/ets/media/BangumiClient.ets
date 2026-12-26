@@ -19,13 +19,21 @@ import {
   pickBangumiStrictRating,
   rewriteBangumiHost
 } from './BangumiModel';
+import {
+  MIKAN_ALT_ORIGIN,
+  MIKAN_CALENDAR_URL,
+  MIKAN_ORIGIN,
+  MIKAN_SEARCH_URL_BASE,
+  parseMikanCalendarHtml,
+  parseMikanSearchHtml
+} from './MikanCalendarModel';
 
 const BANGUMI_SEARCH_URL: string = 'https://api.bgm.tv/v0/search/subjects?limit=5';
 const BANGUMI_CALENDAR_URL: string = 'https://api.bgm.tv/calendar';
 const BANGUMI_DISCOVERY_SEARCH_URL: string = 'https://api.bgm.tv/v0/search/subjects?limit=20';
 const BANGUMI_SUBJECT_DETAIL_BASE_URL: string = 'https://api.bgm.tv/v0/subjects/';
 const BANGUMI_EPISODES_BASE_URL: string = 'https://api.bgm.tv/v0/episodes?subject_id=';
-const BANGUMI_TIMEOUT_MS: number = 8000;
+const BANGUMI_TIMEOUT_MS: number = 4500;
 const BANGUMI_USER_AGENT: string = 'XPlayer/1.0.1 (HarmonyOS)';
 const CALENDAR_CACHE_FILE: string = 'aggregate-bgm-calendar.json';
 const CALENDAR_CACHE_TTL_MS: number = 6 * 60 * 60 * 1000;
@@ -34,6 +42,7 @@ const MAX_POSTER_CONCURRENCY: number = 3;
 
 let preferredApiIndex: number = 0;
 let preferredImageIndex: number = 0;
+let preferredMikanImageIndex: number = 0;
 let activePosterDownloads: number = 0;
 const posterWaitQueue: Array<() => void> = [];
 const inFlightPosters: Map<string, Promise<string | undefined>> = new Map<string, Promise<string | undefined>>();
@@ -77,7 +86,9 @@ function releasePosterSlot(): void {
 
 interface CachedCalendarEnvelope {
   readonly savedAtMs: number;
-  readonly raw: string;
+  readonly source?: 'bangumi' | 'mikan';
+  readonly days?: Array<BangumiCalendarDay>;
+  readonly raw?: string;
 }
 
 export interface BangumiSubjectHint {
@@ -209,6 +220,79 @@ async function getBangumiRaw(requestUrl: string): Promise<string | undefined> {
   return undefined;
 }
 
+async function getMikanHtml(requestUrl: string): Promise<string | undefined> {
+  const headers: Record<string, string> = {
+    'Accept': 'text/html,application/xhtml+xml',
+    'User-Agent': BANGUMI_USER_AGENT
+  };
+  const task: http.HttpRequest = http.createHttp();
+  try {
+    const response: http.HttpResponse = await task.request(requestUrl, {
+      method: http.RequestMethod.GET,
+      expectDataType: http.HttpDataType.STRING,
+      header: headers as Object,
+      usingCache: false,
+      usingProxy: true,
+      connectTimeout: BANGUMI_TIMEOUT_MS,
+      readTimeout: BANGUMI_TIMEOUT_MS,
+      maxRedirects: 2
+    });
+    const rawStatus: number = Number(response.responseCode);
+    const status: number = Number.isSafeInteger(rawStatus) && rawStatus > 0 ? rawStatus : 0;
+    if (status === 200 && typeof response.result === 'string') {
+      report(status);
+      return response.result;
+    }
+    report(status, classifyTmdbFailure(status));
+    return undefined;
+  } catch (error) {
+    const errObj: Object = error as Object;
+    const errCode: number | undefined = readErrorCode(errObj);
+    const errMsg: string | undefined = readErrorMessage(errObj);
+    report(errCode ?? 0, classifyTmdbFailure(0, errCode, errMsg));
+    return undefined;
+  } finally {
+    task.destroy();
+  }
+}
+
+function isValidCachedDays(rawDays: Object | undefined): Array<BangumiCalendarDay> | undefined {
+  if (!Array.isArray(rawDays)) return undefined;
+  const out: Array<BangumiCalendarDay> = [];
+  for (let i: number = 0; i < (rawDays as Array<Object>).length; i++) {
+    const dayObj: Object = (rawDays as Array<Object>)[i];
+    if (dayObj === null || typeof dayObj !== 'object' || Array.isArray(dayObj)) continue;
+    const dayRec: Record<string, Object> = dayObj as Record<string, Object>;
+    const wd: Object | undefined = dayRec['weekday'];
+    const rawItems: Object | undefined = dayRec['items'];
+    if (typeof wd !== 'number' || !Number.isInteger(wd) || wd < 1 || wd > 7 || !Array.isArray(rawItems)) continue;
+    const items: Array<BangumiCalendarEntry> = [];
+    for (let j: number = 0; j < (rawItems as Array<Object>).length; j++) {
+      const itemObj: Object = (rawItems as Array<Object>)[j];
+      if (itemObj === null || typeof itemObj !== 'object' || Array.isArray(itemObj)) continue;
+      const itemRec: Record<string, Object> = itemObj as Record<string, Object>;
+      const id: Object | undefined = itemRec['id'];
+      const name: Object | undefined = itemRec['name'];
+      const nameCn: Object | undefined = itemRec['nameCn'];
+      if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) continue;
+      if (typeof name !== 'string' || typeof nameCn !== 'string') continue;
+      if (name.length === 0 && nameCn.length === 0) continue;
+      const airDate: string = typeof itemRec['airDate'] === 'string' ? itemRec['airDate'] as string : '';
+      const posterUrl: string | undefined = typeof itemRec['posterUrl'] === 'string'
+        ? itemRec['posterUrl'] as string
+        : undefined;
+      const rating: number | undefined = typeof itemRec['rating'] === 'number' && Number.isFinite(itemRec['rating'] as number)
+        ? itemRec['rating'] as number
+        : undefined;
+      items.push({ id, name, nameCn, airDate, weekday: wd, posterUrl, rating });
+    }
+    if (items.length > 0) {
+      out.push({ weekday: wd, items });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalendarDay> | undefined> {
   if (cacheDir.length === 0) return undefined;
   const target: string = `${cacheDir}/${CALENDAR_CACHE_FILE}`;
@@ -219,10 +303,13 @@ async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalenda
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
     const env: Record<string, Object> = parsed as Record<string, Object>;
     const savedAtMs: Object | undefined = env['savedAtMs'];
-    const raw: Object | undefined = env['raw'];
-    if (typeof savedAtMs !== 'number' || typeof raw !== 'string') return undefined;
+    if (typeof savedAtMs !== 'number') return undefined;
     const age: number = Date.now() - savedAtMs;
     if (!Number.isFinite(age) || age < 0 || age >= CALENDAR_CACHE_TTL_MS) return undefined;
+    const cachedDays: Array<BangumiCalendarDay> | undefined = isValidCachedDays(env['days']);
+    if (cachedDays !== undefined) return cachedDays;
+    const raw: Object | undefined = env['raw'];
+    if (typeof raw !== 'string') return undefined;
     const days: Array<BangumiCalendarDay> = parseBangumiCalendar(raw);
     return days.length > 0 ? days : undefined;
   } catch (_) {
@@ -230,10 +317,14 @@ async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalenda
   }
 }
 
-async function writeCalendarCache(cacheDir: string, raw: string): Promise<void> {
+async function writeCalendarCache(
+  cacheDir: string,
+  days: Array<BangumiCalendarDay>,
+  source: 'bangumi' | 'mikan'
+): Promise<void> {
   const target: string = `${cacheDir}/${CALENDAR_CACHE_FILE}`;
   const part: string = `${target}.part`;
-  const envelope: CachedCalendarEnvelope = { savedAtMs: Date.now(), raw };
+  const envelope: CachedCalendarEnvelope = { savedAtMs: Date.now(), source, days };
   try {
     try {
       await fs.mkdir(cacheDir);
@@ -310,23 +401,35 @@ export async function fetchBangumiRating(
   return undefined;
 }
 
-/** Fetches the public weekly anime broadcast calendar (`GET /calendar`) with a 6-hour disk cache. */
+/** Fetches the public weekly anime broadcast calendar (`GET /calendar`) with Mikan fallback and a 6-hour disk cache. */
 export async function fetchBangumiCalendar(cacheDir: string): Promise<Array<BangumiCalendarDay>> {
   const cached: Array<BangumiCalendarDay> | undefined = await readCalendarCache(cacheDir);
   if (cached !== undefined) return cached;
   const raw: string | undefined = await getBangumiRaw(BANGUMI_CALENDAR_URL);
-  if (raw === undefined) return [];
-  const days: Array<BangumiCalendarDay> = parseBangumiCalendar(raw);
-  if (days.length > 0 && cacheDir.length > 0) {
-    await writeCalendarCache(cacheDir, raw);
+  if (raw !== undefined) {
+    const days: Array<BangumiCalendarDay> = parseBangumiCalendar(raw);
+    if (days.length > 0) {
+      if (cacheDir.length > 0) await writeCalendarCache(cacheDir, days, 'bangumi');
+      return days;
+    }
   }
-  return days;
+  const mikanHtml: string | undefined = await getMikanHtml(MIKAN_CALENDAR_URL);
+  if (mikanHtml === undefined) return [];
+  const fallbackDays: Array<BangumiCalendarDay> = parseMikanCalendarHtml(mikanHtml);
+  if (fallbackDays.length > 0 && cacheDir.length > 0) {
+    await writeCalendarCache(cacheDir, fallbackDays, 'mikan');
+  }
+  return fallbackDays;
 }
 
-/** Searches Bangumi anime subjects (`type: [2]`, up to 20 items) for the aggregate discovery page. */
+/** Searches Bangumi anime subjects (`type: [2]`, up to 20 items) with Mikan search fallback when all mirrors fail. */
 export async function searchBangumiAnime(keyword: string): Promise<Array<BangumiCalendarEntry>> {
-  const raw: string | undefined = await queryBangumiRaw(keyword, [2], BANGUMI_DISCOVERY_SEARCH_URL, 1);
-  return raw === undefined ? [] : parseBangumiSearchSubjects(raw);
+  const cleaned: string = keyword.trim();
+  if (cleaned.length < 1) return [];
+  const raw: string | undefined = await queryBangumiRaw(cleaned, [2], BANGUMI_DISCOVERY_SEARCH_URL, 1);
+  if (raw !== undefined) return parseBangumiSearchSubjects(raw);
+  const mikanHtml: string | undefined = await getMikanHtml(`${MIKAN_SEARCH_URL_BASE}${encodeURIComponent(cleaned)}`);
+  return mikanHtml === undefined ? [] : parseMikanSearchHtml(mikanHtml);
 }
 
 /** Fetches Bangumi subject detail (`GET /v0/subjects/{id}`) to enrich summary and aliases. */
@@ -343,7 +446,25 @@ export async function fetchBangumiEpisodes(subjectId: number): Promise<Array<Ban
   return raw === undefined ? [] : parseBangumiEpisodes(raw);
 }
 
-async function downloadPosterToCache(canonicalUrl: string, cacheDir: string, target: string): Promise<string | undefined> {
+const MIKAN_IMAGE_ORIGINS: ReadonlyArray<string> = [MIKAN_ORIGIN, MIKAN_ALT_ORIGIN];
+
+function rewriteMikanOrigin(url: string, targetOrigin: string): string {
+  const lower: string = url.toLowerCase();
+  if (lower.startsWith(`${MIKAN_ORIGIN}/`)) {
+    return `${targetOrigin}${url.slice(MIKAN_ORIGIN.length)}`;
+  }
+  if (lower.startsWith(`${MIKAN_ALT_ORIGIN}/`)) {
+    return `${targetOrigin}${url.slice(MIKAN_ALT_ORIGIN.length)}`;
+  }
+  return url;
+}
+
+async function downloadPosterToCache(
+  canonicalUrl: string,
+  cacheDir: string,
+  target: string,
+  isMikan: boolean
+): Promise<string | undefined> {
   await acquirePosterSlot();
   try {
     try {
@@ -357,10 +478,14 @@ async function downloadPosterToCache(canonicalUrl: string, cacheDir: string, tar
     };
     const postersDir: string = `${cacheDir}/posters`;
     const part: string = `${target}.part`;
-    const order: Array<number> = orderedOriginIndices(BANGUMI_IMAGE_ORIGINS.length, preferredImageIndex);
+    const origins: ReadonlyArray<string> = isMikan ? MIKAN_IMAGE_ORIGINS : BANGUMI_IMAGE_ORIGINS;
+    const preferred: number = isMikan ? preferredMikanImageIndex : preferredImageIndex;
+    const order: Array<number> = orderedOriginIndices(origins.length, preferred);
     for (let i: number = 0; i < order.length; i++) {
       const idx: number = order[i];
-      const targetUrl: string = rewriteBangumiHost(canonicalUrl, BANGUMI_IMAGE_ORIGINS[idx]);
+      const targetUrl: string = isMikan
+        ? rewriteMikanOrigin(canonicalUrl, origins[idx])
+        : rewriteBangumiHost(canonicalUrl, origins[idx]);
       const task: http.HttpRequest = http.createHttp();
       try {
         const response: http.HttpResponse = await task.request(targetUrl, {
@@ -395,7 +520,11 @@ async function downloadPosterToCache(canonicalUrl: string, cacheDir: string, tar
           await fs.close(file);
         }
         await fs.rename(part, target);
-        preferredImageIndex = idx;
+        if (isMikan) {
+          preferredMikanImageIndex = idx;
+        } else {
+          preferredImageIndex = idx;
+        }
         report(status);
         return target;
       } catch (error) {
@@ -418,12 +547,20 @@ async function downloadPosterToCache(canonicalUrl: string, cacheDir: string, tar
   }
 }
 
-/** Downloads and caches a Bangumi cover poster locally with mirror fallback and bounded concurrency (max 3, max 5 MB). */
+/** Downloads and caches a Bangumi or Mikan cover poster locally with mirror fallback and bounded concurrency (max 3, max 5 MB). */
 export async function fetchBangumiPoster(posterUrl: string, cacheDir: string): Promise<string | undefined> {
-  if (cacheDir.length === 0 || posterUrl.trim().length === 0) return undefined;
-  const canonicalOrigin: string = BANGUMI_IMAGE_ORIGINS[0];
-  const canonicalUrl: string = rewriteBangumiHost(posterUrl, canonicalOrigin);
-  if (!canonicalUrl.toLowerCase().startsWith(`${canonicalOrigin}/`)) return undefined;
+  const trimmed: string = posterUrl.trim();
+  if (cacheDir.length === 0 || trimmed.length === 0) return undefined;
+  const lower: string = trimmed.toLowerCase();
+  const isMikan: boolean = lower.startsWith(`${MIKAN_ORIGIN}/`) || lower.startsWith(`${MIKAN_ALT_ORIGIN}/`);
+  let canonicalUrl: string;
+  if (isMikan) {
+    canonicalUrl = rewriteMikanOrigin(trimmed, MIKAN_ORIGIN);
+  } else {
+    const canonicalOrigin: string = BANGUMI_IMAGE_ORIGINS[0];
+    canonicalUrl = rewriteBangumiHost(trimmed, canonicalOrigin);
+    if (!canonicalUrl.toLowerCase().startsWith(`${canonicalOrigin}/`)) return undefined;
+  }
   const target: string = `${cacheDir}/posters/bgm_${hashPosterKey(canonicalUrl)}.jpg`;
   try {
     if (await fs.access(target)) return target;
@@ -432,7 +569,7 @@ export async function fetchBangumiPoster(posterUrl: string, cacheDir: string): P
   }
   const existing: Promise<string | undefined> | undefined = inFlightPosters.get(target);
   if (existing !== undefined) return existing;
-  const task: Promise<string | undefined> = downloadPosterToCache(canonicalUrl, cacheDir, target).finally((): void => {
+  const task: Promise<string | undefined> = downloadPosterToCache(canonicalUrl, cacheDir, target, isMikan).finally((): void => {
     inFlightPosters.delete(target);
   });
   inFlightPosters.set(target, task);

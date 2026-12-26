@@ -50,6 +50,7 @@ import {
   LONG_PRESS_SPEEDS,
   NETWORK_BUFFER_DEFAULT_MB,
   NETWORK_BUFFER_OPTIONS,
+  SUBTITLE_CODEPAGES,
   SUBTITLE_FONT_SIZE_DEFAULT,
   SUBTITLE_LANGUAGES,
   TONE_MAPPING_MODES,
@@ -71,6 +72,7 @@ import type {
   MpvGpuBackend,
   NetworkBufferOption,
   PreferencesPatch,
+  SubtitleCodepage,
   SubtitleLanguagePreference,
   ToneMappingMode
 } from '../../data/PreferencesModel';
@@ -160,6 +162,7 @@ export struct SettingsContent {
   @State @Watch('emit') longPressIndex: number = 1;
   @State @Watch('emit') networkBufferIndex: number = 1;
   @State @Watch('emit') autoLoadSubtitles: boolean = true;
+  @State @Watch('emit') subCodepageIndex: number = 0;
   @State @Watch('emit') subFontSize: number = SUBTITLE_FONT_SIZE_DEFAULT;
   @State @Watch('emit') subBold: boolean = false;
   @State @Watch('emit') subAssOverride: boolean = false;
@@ -514,6 +517,8 @@ export struct SettingsContent {
     const nbIdx: number = NETWORK_BUFFER_OPTIONS.indexOf(this.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB);
     this.networkBufferIndex = nbIdx >= 0 ? nbIdx : 1;
     this.autoLoadSubtitles = this.settings.autoLoadSubtitles ?? true;
+    const scpIdx: number = SUBTITLE_CODEPAGES.indexOf(this.settings.subtitleCodepage ?? 'auto');
+    this.subCodepageIndex = scpIdx >= 0 ? scpIdx : 0;
     this.subFontSize = this.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT;
     this.subBold = this.settings.subtitleBold ?? false;
     this.subAssOverride = this.settings.subtitleAssOverride ?? false;
@@ -585,6 +590,7 @@ export struct SettingsContent {
     const defaultSpeed: number = PLAYBACK_SPEEDS[this.speedIndex] ?? 1.0;
     const longPressSpeed: number = LONG_PRESS_SPEEDS[this.longPressIndex] ?? 2;
     const networkBufferMb: NetworkBufferOption = NETWORK_BUFFER_OPTIONS[this.networkBufferIndex] ?? NETWORK_BUFFER_DEFAULT_MB;
+    const subtitleCodepage: SubtitleCodepage = SUBTITLE_CODEPAGES[this.subCodepageIndex] ?? 'auto';
     const volumeBoostPercent: number = VOLUME_BOOST_OPTIONS[this.boostIndex] ?? 100;
     const seekStepSeconds: number = SEEK_STEPS[this.seekStepIndex] ?? 10;
     const audioLanguagePriority: AudioLanguagePreference[] =
@@ -615,6 +621,7 @@ export struct SettingsContent {
       longPressSpeed === (this.settings.longPressSpeed ?? 2) &&
       networkBufferMb === (this.settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB) &&
       this.autoLoadSubtitles === (this.settings.autoLoadSubtitles ?? true) &&
+      subtitleCodepage === (this.settings.subtitleCodepage ?? 'auto') &&
       this.subFontSize === (this.settings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT) &&
       this.subBold === (this.settings.subtitleBold ?? false) &&
       this.subAssOverride === (this.settings.subtitleAssOverride ?? false) &&
@@ -657,6 +664,7 @@ export struct SettingsContent {
       longPressSpeed,
       networkBufferMb,
       autoLoadSubtitles: this.autoLoadSubtitles,
+      subtitleCodepage,
       subtitleFontSize: this.subFontSize,
       subtitleBold: this.subBold,
       subtitleAssOverride: this.subAssOverride,
@@ -862,6 +870,7 @@ export struct SettingsContent {
       SubtitlesSettingsPage({
         isAvPlayer: this.engineIndex === 0,
         autoLoadSubtitles: this.autoLoadSubtitles,
+        subCodepageIndex: this.subCodepageIndex,
         subFontSize: this.subFontSize,
         subBold: this.subBold,
         subAssOverride: this.subAssOverride,

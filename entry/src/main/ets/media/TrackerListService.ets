@@ -7,7 +7,7 @@ import {
   parseTrackerList, sanitizeBtTrackerUrl
 } from './TrackerListModel';
 
-const TRACKER_TIMEOUT_MS: number = 10000;
+const TRACKER_TIMEOUT_MS: number = 5000;
 const TRACKER_USER_AGENT: string = 'XPlayer/1.1.1 (HarmonyOS)';
 const MAX_MERGED_NETWORK_TRACKERS: number = 150;
 

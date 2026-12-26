@@ -10,7 +10,9 @@ import {
   ReadOnlyRangeProxyOptions
 } from './ReadOnlyRangeProxyCore';
 
-const SOCKET_TIMEOUT_MS: number = 5000;
+const SOCKET_TIMEOUT_MS: number = 120000;
+const REQUEST_HEADER_TIMEOUT_MS: number = 5000;
+const SEND_SLICE_BYTES: number = 64 * 1024;
 
 interface ProxyConnectionState {
   readonly connection: socket.TCPSocketConnection;
@@ -19,6 +21,8 @@ interface ProxyConnectionState {
   closed: boolean;
   processing: boolean;
   timeout: number;
+  abortResolve?: () => void;
+  abortSignal: Promise<void>;
   readonly onMessage: (info: socket.SocketMessageInfo) => void;
   readonly onClose: () => void;
   readonly onError: (error: Error) => void;
@@ -78,6 +82,10 @@ export class LoopbackWebDavRangeProxy {
     }
   }
 
+  getLastReadOffset(): number {
+    return this.core?.getLastReadOffset() ?? 0;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -101,6 +109,10 @@ export class LoopbackWebDavRangeProxy {
       try { void connection.close().catch((): void => undefined); } catch (_) { }
       return;
     }
+    let abortResolve: (() => void) | undefined;
+    const abortSignal: Promise<void> = new Promise<void>((resolve): void => {
+      abortResolve = resolve;
+    });
     const state: ProxyConnectionState = {
       connection,
       buffer: new Uint8Array(MAX_RANGE_PROXY_REQUEST_BYTES),
@@ -108,11 +120,13 @@ export class LoopbackWebDavRangeProxy {
       closed: false,
       processing: false,
       timeout: 0,
+      abortResolve,
+      abortSignal,
       onMessage: (info: socket.SocketMessageInfo): void => { this.receive(state, info.message); },
       onClose: (): void => { this.closeConnection(state); },
       onError: (_error: Error): void => { this.closeConnection(state); }
     };
-    state.timeout = setTimeout((): void => this.closeConnection(state), SOCKET_TIMEOUT_MS);
+    state.timeout = setTimeout((): void => this.closeConnection(state), REQUEST_HEADER_TIMEOUT_MS);
     this.connections.set(connection.clientId, state);
     connection.on('message', state.onMessage);
     connection.on('close', state.onClose);
@@ -148,10 +162,16 @@ export class LoopbackWebDavRangeProxy {
     // Each send is awaited (backpressure); a closed connection stops the source reads promptly.
     void core.serve(request,
       async (chunk: Uint8Array): Promise<void> => {
-        if (state.closed || this.closed) throw new Error('RANGE_PROXY_CLIENT_GONE');
-        await state.connection.send({ data: chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer });
+        for (let offset: number = 0; offset < chunk.byteLength; offset += SEND_SLICE_BYTES) {
+          if (state.closed || this.closed) throw new Error('RANGE_PROXY_CLIENT_GONE');
+          const end: number = Math.min(offset + SEND_SLICE_BYTES, chunk.byteLength);
+          await state.connection.send({
+            data: chunk.buffer.slice(chunk.byteOffset + offset, chunk.byteOffset + end) as ArrayBuffer
+          });
+        }
       },
-      (): boolean => state.closed || this.closed
+      (): boolean => state.closed || this.closed,
+      state.abortSignal
     ).then((status: number): void => {
       // Temporary: numeric HTTP status only, to confirm on device what mpv/AVPlayer was answered.
       recordDiagnostic({ level: 'debug', category: 'network', eventCode: 'NETWORK_PROXY', platformCode: status });
@@ -161,6 +181,8 @@ export class LoopbackWebDavRangeProxy {
   private closeConnection(state: ProxyConnectionState): void {
     if (state.closed) return;
     state.closed = true;
+    state.abortResolve?.();
+    state.abortResolve = undefined;
     clearTimeout(state.timeout);
     this.connections.delete(state.connection.clientId);
     try { state.connection.off('message', state.onMessage); } catch (_) { }

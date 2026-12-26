@@ -2,7 +2,8 @@ import type { ReadOnlyNetworkRange } from './ReadOnlyNetworkSource';
 
 export const MAX_RANGE_PROXY_REQUEST_BYTES: number = 16384;
 export const MAX_RANGE_PROXY_READ_BYTES: number = 1048576;
-export const MAX_RANGE_PROXY_CONNECTIONS: number = 4;
+export const MAX_RANGE_PROXY_CONNECTIONS: number = 8;
+const TAIL_PROBE_MAX_BYTES: number = 2 * 1024 * 1024;
 
 export interface ReadOnlyRangeProxyFile {
   readonly size: number;
@@ -20,6 +21,23 @@ interface ProxyReply {
   readonly status: number;
   readonly head: Uint8Array;
   readonly range?: ReadOnlyNetworkRange;
+}
+
+function raceAbort<T>(work: Promise<T>, aborted: () => boolean, abortSignal?: Promise<void>): Promise<T | undefined> {
+  if (aborted()) {
+    work.catch((): void => undefined);
+    return Promise.resolve(undefined);
+  }
+  if (abortSignal === undefined) {
+    return work;
+  }
+  work.catch((): void => undefined);
+  let flag: boolean = false;
+  const cancelled: Promise<undefined> = abortSignal.then((): undefined => {
+    flag = true;
+    return undefined;
+  });
+  return Promise.race([work, cancelled]).then((value: T | undefined): T | undefined => flag || aborted() ? undefined : value);
 }
 
 function errorReply(status: number, reason: string, contentRange?: string): ProxyReply {
@@ -40,6 +58,7 @@ export class ReadOnlyRangeProxyCore {
   private prefetchAnchor: number = -1;
   private open: boolean = true;
   private activeReads: number = 0;
+  private lastDemandOffset: number = 0;
 
   constructor(file: ReadOnlyRangeProxyFile, capability: string, options?: ReadOnlyRangeProxyOptions) {
     if (!Number.isSafeInteger(file.size) || file.size < 0 || !/^[0-9a-f]{64}$/.test(capability)) {
@@ -76,7 +95,12 @@ export class ReadOnlyRangeProxyCore {
    * piece of the file in memory when caching is off, or serving from a bounded sliding-window
    * read-ahead cache when bufferBytes > 0. Returns the HTTP status; stops reading as soon as aborted() is true.
    */
-  async serve(request: string, send: (chunk: Uint8Array) => Promise<void>, aborted: () => boolean): Promise<number> {
+  async serve(
+    request: string,
+    send: (chunk: Uint8Array) => Promise<void>,
+    aborted: () => boolean,
+    abortSignal?: Promise<void>
+  ): Promise<number> {
     const reply: ProxyReply = this.prepare(request);
     const range: ReadOnlyNetworkRange | undefined = reply.range;
     if (range === undefined) {
@@ -86,12 +110,23 @@ export class ReadOnlyRangeProxyCore {
     this.activeReads += 1;
     try {
       const end: number = range.offset + range.length;
+      const isTailProbe: boolean = range.offset > 0 &&
+        end >= this.file.size - TAIL_PROBE_MAX_BYTES &&
+        range.length <= TAIL_PROBE_MAX_BYTES;
       let offset: number = range.offset;
+      if (!isTailProbe) this.lastDemandOffset = offset;
       // Read the first piece before the header so a source failure can still answer 502.
       let piece: Uint8Array;
       try {
-        piece = await this.readNextPiece(offset, end);
+        const firstResult: Uint8Array | undefined = await raceAbort(
+          this.readNextPiece(offset, end, isTailProbe),
+          aborted,
+          abortSignal
+        );
+        if (firstResult === undefined) return 410;
+        piece = firstResult;
       } catch (_) {
+        if (aborted()) return 410;
         const status: number = this.open ? 502 : 410;
         await send(response(status, status === 502 ? 'Bad Gateway' : 'Gone'));
         return status;
@@ -100,15 +135,21 @@ export class ReadOnlyRangeProxyCore {
         if (!aborted()) await send(response(410, 'Gone'));
         return 410;
       }
-      if (this.cacheEnabled) this.onChunkAccessed(Math.floor(offset / this.chunkBytes));
+      if (this.cacheEnabled && !isTailProbe) this.onChunkAccessed(Math.floor(offset / this.chunkBytes));
       await send(reply.head);
       for (;;) {
         await send(piece);
         offset += piece.length;
         if (offset >= end || !this.open || aborted()) return reply.status;
-        piece = await this.readNextPiece(offset, end);
-        if (!this.open || aborted()) return reply.status;
-        if (this.cacheEnabled) this.onChunkAccessed(Math.floor(offset / this.chunkBytes));
+        if (!isTailProbe) this.lastDemandOffset = offset;
+        const nextPiece: Uint8Array | undefined = await raceAbort(
+          this.readNextPiece(offset, end, isTailProbe),
+          aborted,
+          abortSignal
+        );
+        if (nextPiece === undefined || !this.open || aborted()) return reply.status;
+        piece = nextPiece;
+        if (this.cacheEnabled && !isTailProbe) this.onChunkAccessed(Math.floor(offset / this.chunkBytes));
       }
     } catch (_) {
       return 0; // mid-stream failure: the caller closes the connection and the client sees a short body
@@ -117,8 +158,8 @@ export class ReadOnlyRangeProxyCore {
     }
   }
 
-  private async readNextPiece(offset: number, end: number): Promise<Uint8Array> {
-    if (!this.cacheEnabled) {
+  private async readNextPiece(offset: number, end: number, bypassCache: boolean = false): Promise<Uint8Array> {
+    if (!this.cacheEnabled || bypassCache) {
       return this.readPiece(offset, Math.min(this.chunkBytes, end - offset));
     }
     const chunkIndex: number = Math.floor(offset / this.chunkBytes);
@@ -131,6 +172,10 @@ export class ReadOnlyRangeProxyCore {
   }
 
   private getChunk(chunkIndex: number): Promise<Uint8Array> {
+    if (this.prefetchAnchor >= 0 && Math.abs(chunkIndex - this.prefetchAnchor) > this.aheadLimit()) {
+      this.prefetchEpoch += 1;
+      this.prefetching = false;
+    }
     const cached: Promise<Uint8Array> | undefined = this.chunkCache.get(chunkIndex);
     if (cached !== undefined) {
       this.chunkCache.delete(chunkIndex);
@@ -154,13 +199,21 @@ export class ReadOnlyRangeProxyCore {
   }
 
   private onChunkAccessed(chunkIndex: number): void {
+    if (this.prefetchAnchor >= 0 && Math.abs(chunkIndex - this.prefetchAnchor) > this.aheadLimit()) {
+      this.prefetchEpoch += 1;
+      this.prefetching = false;
+    }
     this.prefetchAnchor = chunkIndex;
     this.evictOutsideWindow(chunkIndex);
     this.schedulePrefetch();
   }
 
   private aheadLimit(): number {
-    return Math.min(Math.max(1, this.maxChunks - 2), 4);
+    return Math.min(Math.max(1, this.maxChunks - 4), 8);
+  }
+
+  getLastReadOffset(): number {
+    return this.lastDemandOffset;
   }
 
   private evictOutsideWindow(anchor: number): void {

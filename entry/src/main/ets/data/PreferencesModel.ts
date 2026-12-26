@@ -46,6 +46,8 @@ export type AudioLanguagePreference = 'default' | 'zh' | 'ja' | 'en';
 export type SubtitleLanguagePreference = 'default' | 'zh-hans' | 'zh-hant' | 'en' | 'ja' | 'off';
 export const AUDIO_LANGUAGES: ReadonlyArray<AudioLanguagePreference> = ['default', 'zh', 'ja', 'en'];
 export const SUBTITLE_LANGUAGES: ReadonlyArray<SubtitleLanguagePreference> = ['default', 'zh-hans', 'zh-hant', 'en', 'ja', 'off'];
+export type SubtitleCodepage = 'auto' | 'utf-8' | 'gb18030' | 'big5' | 'shift_jis';
+export const SUBTITLE_CODEPAGES: ReadonlyArray<SubtitleCodepage> = ['auto', 'utf-8', 'gb18030', 'big5', 'shift_jis'];
 export const LANGUAGE_PRIORITY_LEVELS: number = 3;
 export const SUBTITLE_FONT_SIZE_MIN: number = 24;
 export const SUBTITLE_FONT_SIZE_MAX: number = 96;
@@ -139,6 +141,7 @@ export interface AppPreferences {
   readonly networkBufferMb?: NetworkBufferOption;
   /** MPV only: attach same-folder subtitle files automatically. */
   readonly autoLoadSubtitles?: boolean;
+  readonly subtitleCodepage?: SubtitleCodepage;
   readonly subtitleScalePercent?: number;
   readonly subtitleDelayMs?: number;
   readonly subtitleFontSize?: number;
@@ -214,6 +217,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   longPressSpeed: 2.0,
   networkBufferMb: NETWORK_BUFFER_DEFAULT_MB,
   autoLoadSubtitles: true,
+  subtitleCodepage: 'auto',
   subtitleScalePercent: 100,
   subtitleDelayMs: 0,
   subtitleFontSize: SUBTITLE_FONT_SIZE_DEFAULT,
@@ -322,6 +326,7 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.longPressSpeed === undefined || LONG_PRESS_SPEEDS.indexOf(settings.longPressSpeed) >= 0) &&
     (settings.networkBufferMb === undefined || NETWORK_BUFFER_OPTIONS.indexOf(settings.networkBufferMb) >= 0) &&
     (settings.autoLoadSubtitles === undefined || typeof settings.autoLoadSubtitles === 'boolean') &&
+    (settings.subtitleCodepage === undefined || SUBTITLE_CODEPAGES.includes(settings.subtitleCodepage)) &&
     (scale === undefined || (Number.isInteger(scale) && scale >= 50 && scale <= 200)) &&
     (delay === undefined || (Number.isInteger(delay) && delay >= -60000 && delay <= 60000)) &&
     (settings.subtitleFontSize === undefined || (Number.isInteger(settings.subtitleFontSize) &&
@@ -400,6 +405,7 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     longPressSpeed: settings.longPressSpeed ?? DEFAULT_PREFERENCES.longPressSpeed,
     networkBufferMb: settings.networkBufferMb ?? NETWORK_BUFFER_DEFAULT_MB,
     autoLoadSubtitles: settings.autoLoadSubtitles ?? DEFAULT_PREFERENCES.autoLoadSubtitles,
+    subtitleCodepage: settings.subtitleCodepage ?? 'auto',
     subtitleScalePercent: settings.subtitleScalePercent ?? DEFAULT_PREFERENCES.subtitleScalePercent,
     subtitleDelayMs: settings.subtitleDelayMs ?? DEFAULT_PREFERENCES.subtitleDelayMs,
     subtitleFontSize: settings.subtitleFontSize ?? DEFAULT_PREFERENCES.subtitleFontSize,
@@ -457,6 +463,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
     const debandMode: DebandMode = data['debandMode'] as DebandMode;
     const toneMappingMode: ToneMappingMode = data['toneMappingMode'] as ToneMappingMode;
     const deinterlaceMode: DeinterlaceMode = data['deinterlaceMode'] as DeinterlaceMode;
+    const subtitleCodepage: SubtitleCodepage = data['subtitleCodepage'] as SubtitleCodepage;
     const audioEffectPreset: AudioEffectPreset = data['audioEffectPreset'] as AudioEffectPreset;
     const audioChannelMode: AudioChannelMode = data['audioChannelMode'] as AudioChannelMode;
     const settings: AppPreferences = {
@@ -509,6 +516,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       longPressSpeed: pick(data['longPressSpeed'], LONG_PRESS_SPEEDS, 2.0),
       networkBufferMb: pick(data['networkBufferMb'], NETWORK_BUFFER_OPTIONS, NETWORK_BUFFER_DEFAULT_MB) as NetworkBufferOption,
       autoLoadSubtitles: typeof data['autoLoadSubtitles'] === 'boolean' ? data['autoLoadSubtitles'] as boolean : true,
+      subtitleCodepage: SUBTITLE_CODEPAGES.includes(subtitleCodepage) ? subtitleCodepage : 'auto',
       subtitleScalePercent: inRange(data['subtitleScalePercent'], 50, 200, DEFAULT_PREFERENCES.subtitleScalePercent),
       subtitleDelayMs: inRange(data['subtitleDelayMs'], -60000, 60000, DEFAULT_PREFERENCES.subtitleDelayMs),
       subtitleFontSize: inRange(data['subtitleFontSize'], SUBTITLE_FONT_SIZE_MIN, SUBTITLE_FONT_SIZE_MAX, SUBTITLE_FONT_SIZE_DEFAULT),
@@ -651,6 +659,7 @@ export interface PreferencesPatch {
   readonly longPressSpeed?: number;
   readonly networkBufferMb?: NetworkBufferOption;
   readonly autoLoadSubtitles?: boolean;
+  readonly subtitleCodepage?: SubtitleCodepage;
   readonly subtitleScalePercent?: number;
   readonly subtitleDelayMs?: number;
   readonly subtitleFontSize?: number;
@@ -724,6 +733,7 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     longPressSpeed: patch.longPressSpeed !== undefined ? patch.longPressSpeed : s.longPressSpeed,
     networkBufferMb: patch.networkBufferMb !== undefined ? patch.networkBufferMb : s.networkBufferMb,
     autoLoadSubtitles: patch.autoLoadSubtitles !== undefined ? patch.autoLoadSubtitles : s.autoLoadSubtitles,
+    subtitleCodepage: patch.subtitleCodepage ?? s.subtitleCodepage,
     subtitleScalePercent: patch.subtitleScalePercent !== undefined ? patch.subtitleScalePercent : s.subtitleScalePercent,
     subtitleDelayMs: patch.subtitleDelayMs !== undefined ? patch.subtitleDelayMs : s.subtitleDelayMs,
     subtitleFontSize: patch.subtitleFontSize !== undefined ? patch.subtitleFontSize : s.subtitleFontSize,

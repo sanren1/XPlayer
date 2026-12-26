@@ -485,7 +485,7 @@ export function posterFileName(posterPath: string): string {
   return posterPath.slice(1);
 }
 
-const EXTERNAL_POSTER_URL_RE: RegExp = /^https:\/\/(lain\.bgm\.tv|s4\.anilist\.co)\/[^\s\u0000-\u001f]+$/i;
+const EXTERNAL_POSTER_URL_RE: RegExp = /^https:\/\/(lain\.bgm\.tv|s4\.anilist\.co|mikanime\.tv|mikanani\.me)\/[^\s\u0000-\u001f]+$/i;
 
 /** Allows only HTTPS poster URLs from whitelisted fallback image hosts. */
 export function sanitizeExternalPosterUrl(raw: string | undefined): string | undefined {
@@ -814,26 +814,32 @@ export function parseTmdbDiscoveryList(kind: TmdbKind, rawJson: string): Array<T
 }
 
 /** Builds TMDB v3 `/3/trending/{kind}/week` URL. */
-export function discoveryTrendingUrl(kind: TmdbKind, language: string, apiKey: string | undefined, apiBase?: string): string {
+export function discoveryTrendingUrl(kind: TmdbKind, language: string, apiKey: string | undefined, apiBase?: string, page: number = 1): string {
   const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
   let url: string = `${base}/3/trending/${kind}/week?language=${encodeURIComponent(language)}`;
   if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  if (safePage > 1) url += `&page=${safePage}`;
   return url;
 }
 
 /** Builds TMDB v3 `/3/tv/on_the_air` URL. */
-export function discoveryOnTheAirUrl(language: string, apiKey: string | undefined, apiBase?: string): string {
+export function discoveryOnTheAirUrl(language: string, apiKey: string | undefined, apiBase?: string, page: number = 1): string {
   const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
   let url: string = `${base}/3/tv/on_the_air?language=${encodeURIComponent(language)}`;
   if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  if (safePage > 1) url += `&page=${safePage}`;
   return url;
 }
 
 /** Builds TMDB v3 `/3/movie/now_playing` URL. */
-export function discoveryNowPlayingUrl(language: string, apiKey: string | undefined, apiBase?: string): string {
+export function discoveryNowPlayingUrl(language: string, apiKey: string | undefined, apiBase?: string, page: number = 1): string {
   const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
+  const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
   let url: string = `${base}/3/movie/now_playing?language=${encodeURIComponent(language)}`;
   if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
+  if (safePage > 1) url += `&page=${safePage}`;
   return url;
 }
 

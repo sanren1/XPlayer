@@ -11,7 +11,8 @@ import {
   BT_STREAM_CACHE_LIMIT_BYTES, findMatchingSubtitleFiles, formatBtErrorMessage, matchBtSelectedFiles, planBtCacheEviction,
   sanitizeTorrentFileName
 } from '../entry/src/main/ets/media/BtStreamModel.ts';
-import { ReadOnlyRangeProxyCore } from '../entry/src/main/ets/media/ReadOnlyRangeProxyCore.ts';
+import { MAX_RANGE_PROXY_CONNECTIONS, ReadOnlyRangeProxyCore } from '../entry/src/main/ets/media/ReadOnlyRangeProxyCore.ts';
+import { btContinueMagnet } from '../entry/src/main/ets/data/UnifiedContinueModel.ts';
 import { btExtra, btPlaybackTitle, compareBtFilePaths } from '../entry/src/main/ets/components/bt/BtFileOrder.ts';
 import { planBtSavePaths, splitBtRelativePath } from '../entry/src/main/ets/media/BtFileTreeModel.ts';
 import { MAX_BT_RSS_BYTES, btResourceLocations, collectSubgroups, decodeXmlEntities, filterBtItems, mergeCrossSiteItems, parseDmhyRss, parseGenericBtRss, parseMikanRss } from
@@ -118,10 +119,17 @@ const read = path => readFileSync(new URL(`../entry/src/main/${path}`, import.me
 const proxy = read('ets/media/LoopbackBtRangeProxy.ets');
 assert.match(proxy, /startFile\([\s\S]+readFileRange\(taskId, fileIndex, range\.offset, range\.length/);
 assert.match(proxy, /btStream: true/);
+assert.match(proxy, /BT_PROXY_BUFFER_BYTES: number = 24 \* 1024 \* 1024/);
+assert.match(proxy, /getLastReadOffset\(\): number/);
 const session = read('ets/media/BtStreamSession.ets');
 assert.match(session, /BUFFER_TIMEOUT_MS: number = 60_000/);
-assert.match(session, /prebufferMb \* MIB[\s\S]*512 \* 1024/);
-assert.match(session, /removeTask\(taskId, false\)[\s\S]*await this\.proxy\.close\(\)/);
+assert.match(session, /prebufferMb \* MIB[\s\S]*1024 \* 1024/);
+assert.match(session, /removeTask\(taskId, true\)[\s\S]*await this\.proxy\.close\(\)/);
+assert.match(session, /export interface BtBufferProgressSnapshot/);
+assert.match(session, /static activeBufferProgress\(/);
+const torrentDts = read('cpp/types/libxplayer_torrent/index.d.ts');
+assert.match(torrentDts, /export function getContiguousEndOffset\(/);
+assert.match(torrentDts, /export function prioritizeAhead\(/);
 const cpp = read('cpp/torrent_napi.cpp');
 assert.doesNotMatch(session, /getDefaultHttpProxy|proxyHost/);
 assert.match(session, /allowSystemProxy: settings\.btUseSystemProxy \?\? false/);
@@ -151,6 +159,43 @@ assert.match(cpp, /MetadataValue\(value, task->infoHash,/);
 assert.match(cpp, /void Shutdown\(\)[\s\S]*item\.second->cancelled = true;[\s\S]*Wake\(\);\s*for[\s\S]*std::unique_lock lock\(item\.second->workers\)[\s\S]*session_\.reset\(\)/);
 assert.match(cpp, /napi_create_async_work[\s\S]*std::shared_lock lock\(work\.task->workers\);\s*Engine::CheckActive\(\*work\.task\);\s*work\.execute\(\)/);
 assert.match(cpp, /napi_delete_async_work\(env, work->work\);[\s\S]*work->result\(value\)[\s\S]*catch \(\.\.\.\)/);
+assert.match(cpp, /isCompanionAuxFile/);
+assert.match(cpp, /lastTopFirst/);
+assert.match(cpp, /BT_NO_PEERS/);
+assert.match(cpp, /BT_BUFFER_STALLED/);
+assert.match(cpp, /AdaptiveAheadBytes/);
+assert.match(cpp, /napi_value GetContiguousEndOffset\(/);
+assert.match(cpp, /napi_value PrioritizeAhead\(/);
+assert.match(cpp, /napi_value PrioritizeAhead\([\s\S]*?task->lastTopFirst[\s\S]*?task->lastTopLast[\s\S]*?activeFile == file && topFirst >= 0/);
+assert.match(cpp, /\{"getContiguousEndOffset", nullptr, Call<GetContiguousEndOffset>/);
+assert.match(cpp, /\{"prioritizeAhead", nullptr, Call<PrioritizeAhead>/);
+const mib = 1024 * 1024;
+const tailReadOffsets = [];
+const tailProxy = new ReadOnlyRangeProxyCore({
+  size: 10 * mib,
+  readAt: async ({ offset, length }) => {
+    tailReadOffsets.push(offset);
+    return new Uint8Array(length).buffer;
+  },
+  close: async () => {}
+}, token, { btStream: true, chunkBytes: mib, bufferBytes: 2 * mib });
+assert.match(decode(await tailProxy.handleRequest(req('0-1023'))), /^HTTP\/1\.1 206/);
+await new Promise(setImmediate);
+await new Promise(setImmediate);
+assert.equal(tailReadOffsets.filter(o => o === 0).length, 1);
+assert.equal(tailReadOffsets.filter(o => o === mib).length, 1);
+assert.equal(tailProxy.prefetchAnchor, 0);
+assert.match(decode(await tailProxy.handleRequest(req(`${10 * mib - 1024}-${10 * mib - 1}`))), /^HTTP\/1\.1 206/);
+assert.equal(tailProxy.prefetchAnchor, 0, 'tail probe must not overwrite prefetchAnchor');
+assert.equal(tailReadOffsets.filter(o => o === 8 * mib || o === 9 * mib).length, 0, 'tail probe must not prefetch tail chunks');
+assert.match(decode(await tailProxy.handleRequest(req('0-1023'))), /^HTTP\/1\.1 206/);
+assert.equal(tailReadOffsets.filter(o => o === 0).length, 1, 'tail probe must not evict cached head chunk');
+assert.match(decode(await tailProxy.handleRequest(req(`${mib}-${mib + 1023}`))), /^HTTP\/1\.1 206/);
+assert.equal(tailReadOffsets.filter(o => o === mib).length, 1, 'tail probe must not evict prefetched chunk');
+assert.match(decode(await tailProxy.handleRequest(req(`${3 * mib}-${3 * mib + 1023}`))), /^HTTP\/1\.1 206/);
+assert.equal(tailProxy.getLastReadOffset(), 3 * mib, 'non-tail demand read must update getLastReadOffset');
+assert.match(decode(await tailProxy.handleRequest(req(`${10 * mib - 1024}-${10 * mib - 1}`))), /^HTTP\/1\.1 206/);
+assert.equal(tailProxy.getLastReadOffset(), 3 * mib, 'tail probe must not modify getLastReadOffset');
 assert.match(read('ets/components/bt/BtBrowseContent.ets'), /new BtStreamSession\([^\n]+mode === 'download'\)/);
 assert.match(session, /downloadPickerRoot = downloadPicker \? context\.cacheDir \+ '\/bt-download\/'/);
 assert.match(session, /if \(this\.downloadPickerRoot\.length > 0\) \{\s*if \(taskId\.length > 0\) \{\s*torrentNapi\.removeTask\(taskId, true\);/);
@@ -299,6 +344,8 @@ assert.equal((await subscriptions.listCustomSites()).length, 0);
 
 for (const [code, message] of Object.entries({
   BT_HTTP_TIMEOUT: '网络请求超时', BT_INVALID_URL: '资源链接无效', BT_DOWNLOAD_FAILED: 'BT 下载未完成',
+  BT_NO_PEERS: '暂未找到可用做种节点，可尝试切换其他高做种源',
+  BT_BUFFER_STALLED: '节点传输较慢，首段尚未就绪，可点重试继续缓冲',
   BT_COPY_READ_FAILED: '无法读取下载缓存', BT_COPY_WRITE_FAILED: '无法写入所选目录',
   BT_READ_FAILED: '无法读取视频数据', BT_METADATA_MISSING: '种子文件列表尚未获取'
 })) assert.equal(formatBtErrorMessage(new Error(code)), message);
@@ -508,23 +555,64 @@ assert.deepEqual([
   'Show/S1/01.mkv', 'Show/S1/01.5.mkv', 'Show/S1/2.mkv', 'Show/第一季/10.mkv', 'Show/Season 2/01.mkv'
 ]);
 
+let inFlight = 0;
+let maxInFlight = 0;
+const deferred = new Map();
 const sourceService = runInNewContext(stripTypeScriptTypes(read('ets/media/BtSourceService.ets')
   .replace(/^import[^;]+;\s*$/gm, '').replace(/^export /gm, '') + '\nBtSourceService'), {
   BtSubscriptionService: { forCache: () => ({
     activeRssRules: async () => Array.from({ length: 6 }, (_, id) => ({ id: String(id) }))
   }) },
+  BtJsonSourceClient: { query: async () => [] },
+  BtStremioClient: { queryMovie: async () => [], queryEpisode: async () => [] },
   GenericRssClient: { query: async rule => {
-    if (rule.id === '0') throw new Error('offline');
-    return rule.id === '5' ? [{ id: 'last' }] : [];
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      return await new Promise((resolve, reject) => {
+        deferred.set(rule.id, { resolve, reject });
+      });
+    } finally {
+      inFlight -= 1;
+    }
   } },
-  filterBtItems
+  filterBtItems,
+  filterBtItemsByRelevance: items => items,
+  filterBtQualityBaseline: items => items
 });
 const batchProgress = [];
-const siteResult = await sourceService.query('', 'all', {}, '/cache', (batch, completed, total) => {
+const queryPromise = sourceService.query('', 'all', {}, '/cache', (batch, completed, total) => {
   batchProgress.push([completed, total, batch.items.length, batch.failedSites.length]);
   return true;
 });
-assert.deepEqual(batchProgress, [[4, 6, 0, 1], [6, 6, 1, 1]]);
+const tick = () => new Promise(setImmediate);
+await tick();
+assert.equal(maxInFlight, 4, 'concurrency pool must start at most 4 workers');
+assert.deepEqual([...deferred.keys()].sort(), ['0', '1', '2', '3']);
+deferred.get('2').resolve([]);
+await tick();
+assert.equal(deferred.has('4'), true, 'finishing one source must immediately pull the next');
+deferred.get('0').reject(new Error('offline'));
+await tick();
+assert.equal(deferred.has('5'), true, 'failed source must immediately pull the next');
+deferred.get('1').resolve([]);
+await tick();
+deferred.get('3').resolve([]);
+await tick();
+deferred.get('4').resolve([]);
+await tick();
+deferred.get('5').resolve([{ id: 'last' }]);
+const siteResult = await queryPromise;
+assert.equal(maxInFlight, 4, 'concurrency must never exceed 4');
+assert.deepEqual(batchProgress, [
+  [1, 6, 0, 0],
+  [2, 6, 0, 1],
+  [3, 6, 0, 1],
+  [4, 6, 0, 1],
+  [5, 6, 0, 1],
+  [6, 6, 1, 1]
+]);
+assert.deepEqual(Array.from(siteResult.failedSites), ['0']);
 assert.equal(siteResult.items[0].id, 'last');
 assert.match(btBrowse, /!this\.loading && this\.filteredItems\(\)\.length === 0/);
 
@@ -595,6 +683,13 @@ console.log('PASS: BT batch search feedback, season/episode order, playback retr
 const home = read('ets/pages/HomePage.ets');
 assert.match(home, /onPageShow\(\): void \{\s*const stopped: Promise<void> = stopBtPlayerPlayback\(\)[\s\S]*?void stopped\.then\(\(\): Promise<void> => this\.loadHistory\(\)\)/);
 assert.match(home, /onBtChange: \(patch: PreferencesPatch\): void => this\.update\(patch\)/);
+assert.match(home, /BtContinueDialogHost\(/);
+const btContinueHost = read('ets/components/bt/BtContinueDialogHost.ets');
+assert.match(btContinueHost, /\bBtBufferDialog\b/);
+assert.match(btContinueHost, /session\.prepare\(/);
+assert.match(btContinueHost, /session\.start\(/);
+assert.match(btContinueHost, /\bpushBtPlayback\b/);
+assert.doesNotMatch(btContinueHost, /\.border\s*\(/);
 const homePlayback = read('ets/components/home/HomePlayback.ets');
 assert.match(homePlayback, /function pushBtPlayback[\s\S]*setBtPlayerPlayback\(playback\)[\s\S]*rememberPlaybackPosition: false, historyEntry: false/);
 assert.match(read('ets/player/LocalMediaSourceResolver.ets'), /if \(btPlayerPlayback\(media\.uri\) !== undefined\) return \{ media, closeFd: false \}/);
@@ -609,3 +704,110 @@ assert.match(trackerDialog, /sanitizeBtTrackerUrl\(this\.urlInput, ''\)/);
 assert.match(subscriptionDialog, /sanitizeBtTrackerUrl\(this\.input, ''\)/);
 assert.match(settings, /trimBtStreamCache/);
 console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wiring.');
+
+// Batch 3: continue magnet tracker dedup/filter, prefetch epoch jump abort, and native/engine contracts
+{
+  const bare = btContinueMagnet(hash);
+  assert.equal(bare, `magnet:?xt=urn:btih:${hash}`);
+  const withTrackers = btContinueMagnet(hash, [
+    'udp://a.example:1337/announce',
+    'udp://a.example:1337/announce',
+    'invalid://bad'
+  ]);
+  assert.equal(
+    withTrackers,
+    `magnet:?xt=urn:btih:${hash}&tr=${encodeURIComponent('udp://a.example:1337/announce')}`
+  );
+
+  // Large forward jump must increment prefetchEpoch and abort old prefetch loop
+  const jumpReadOffsets = [];
+  let releaseOldPrefetch;
+  const oldPrefetchGate = new Promise(resolve => { releaseOldPrefetch = resolve; });
+  const jumpProxy = new ReadOnlyRangeProxyCore({
+    size: 20 * mib,
+    readAt: async ({ offset, length }) => {
+      jumpReadOffsets.push(offset);
+      if (offset === mib) await oldPrefetchGate;
+      return new Uint8Array(length).buffer;
+    },
+    close: async () => {}
+  }, token, { btStream: true, chunkBytes: mib, bufferBytes: 8 * mib });
+  assert.match(decode(await jumpProxy.handleRequest(req('0-1023'))), /^HTTP\/1\.1 206/);
+  await tick();
+  const epochBefore = jumpProxy.prefetchEpoch;
+  assert.ok(jumpReadOffsets.includes(mib), 'reading offset 0 should start prefetching chunk 1');
+  assert.match(decode(await jumpProxy.handleRequest(req(`${12 * mib}-${12 * mib + 1023}`))), /^HTTP\/1\.1 206/);
+  assert.ok(jumpProxy.prefetchEpoch > epochBefore, 'large jump must increment prefetchEpoch');
+  assert.equal(jumpProxy.prefetchAnchor, 12);
+  releaseOldPrefetch();
+  await tick();
+  await tick();
+  assert.equal(jumpReadOffsets.includes(2 * mib), false, 'stale prefetch loop must abort instead of reading chunk 2');
+  assert.equal(jumpReadOffsets.includes(12 * mib), true, 'new jump position must be served');
+
+  for (const tokenStr of ['bt-dht-state.bin', 'save_dht_state', 'piece_timeout', 'ForceReannounce', 'active_downloads', 'readGeneration', 'BT_RANGE_SUPERSEDED', 'no_connect_privileged_ports', 'dht_state.nodes.size()']) {
+    assert.ok(cpp.includes(tokenStr), `torrent_napi.cpp must contain ${tokenStr}`);
+  }
+  const webDavProxySrc = read('ets/media/LoopbackWebDavRangeProxy.ets');
+  assert.ok(webDavProxySrc.includes('state.abortSignal'),
+    'LoopbackWebDavRangeProxy.ets must pass state.abortSignal');
+  assert.ok(webDavProxySrc.includes('SEND_SLICE_BYTES'),
+    'LoopbackWebDavRangeProxy.ets must slice sends with SEND_SLICE_BYTES');
+  const rejectPending = [];
+  const abortResolvers = [];
+  let failHangingRead = true;
+  const abortProxy = new ReadOnlyRangeProxyCore({
+    size: 4096,
+    readAt: async ({ length }) => {
+      if (!failHangingRead) return new Uint8Array(length).buffer;
+      return new Promise((_, reject) => { rejectPending.push(reject); });
+    },
+    close: async () => {}
+  }, token, { btStream: true });
+  const abortedServes = Array.from({ length: MAX_RANGE_PROXY_CONNECTIONS }, () => {
+    let closed = false;
+    const signal = new Promise((resolve) => {
+      abortResolvers.push(() => { closed = true; resolve(); });
+    });
+    return abortProxy.serve(req('0-15'), async () => {}, () => closed, signal);
+  });
+  await tick();
+  assert.match(decode(await abortProxy.handleRequest(req('0-15'))), /^HTTP\/1\.1 503 /);
+  for (const trigger of abortResolvers) trigger();
+  const abortedStatuses = await Promise.all(abortedServes);
+  assert.deepEqual(abortedStatuses, Array(MAX_RANGE_PROXY_CONNECTIONS).fill(410));
+  for (const rejectRead of rejectPending) rejectRead(new Error('late failure'));
+  await tick();
+  failHangingRead = false;
+  assert.match(decode(await abortProxy.handleRequest(req('0-15'))), /^HTTP\/1\.1 206 /);
+  await abortProxy.close();
+  for (const tokenStr of ['BtResumePrebufferHint', 'prioritizeAhead', 'extractMagnetTrackers']) {
+    assert.ok(session.includes(tokenStr), `BtStreamSession.ets must contain ${tokenStr}`);
+  }
+  assert.ok(proxy.includes('BT_RANGE_TIMEOUT_MS: number = 30_000'),
+    'LoopbackBtRangeProxy.ets must contain BT_RANGE_TIMEOUT_MS: number = 30_000');
+  assert.ok(cpp.includes('download_payload_rate < 4 * 1024'),
+    'torrent_napi.cpp must reannounce when download_payload_rate < 4 * 1024');
+  const mpvEngineSrc = read('ets/player/MpvPlayerEngine.ets');
+  for (const tokenStr of ['cache-pause-initial', 'cache-pause-wait']) {
+    assert.ok(mpvEngineSrc.includes(tokenStr), `MpvPlayerEngine.ets must contain ${tokenStr}`);
+  }
+  assert.ok(cpp.includes('lt::torrent_handle::query_pieces'), 'torrent_napi.cpp must snapshot piece bitfields with query_pieces');
+  assert.ok(cpp.includes('status = task->handle.status(lt::status_flags_t{})'), 'StatusSnapshot::Read must use lt::status_flags_t{}');
+  assert.match(cpp, /void Read\([^)]*bool includeTrackers\)/);
+  assert.doesNotMatch(cpp.slice(cpp.indexOf('napi_value GetContiguousEndOffset('), cpp.indexOf('napi_value PrioritizeAhead(')), /have_piece\(/);
+  assert.doesNotMatch(cpp.slice(cpp.indexOf('napi_value PrioritizeAhead('), cpp.indexOf('napi_value ReadFileRange(')), /have_piece\(/);
+  assert.doesNotMatch(cpp, /have_piece\(/);
+  assert.match(session, /if \(safeDurationMs <= 0\)[\s\S]*?return \{\s*bufferedMs: 0,\s*contiguousAheadBytes: 0,/);
+  for (const tokenStr of ['close_redundant_connections', 'listPeers', 'connectCandidates']) {
+    assert.ok(cpp.includes(tokenStr), `torrent_napi.cpp must contain ${tokenStr}`);
+  }
+  assert.ok(!cpp.includes('.resume.bin'), 'torrent_napi.cpp must not contain .resume.bin');
+  assert.match(session, /async prepare\([\s\S]*?else await trimBtStreamCache\(this\.context\.cacheDir, 0\);/);
+  assert.match(session, /async stop\([\s\S]*?await trimBtStreamCache\(this\.context\.cacheDir, 0\);/);
+  assert.match(cpp, /napi_value SelectFiles\([\s\S]*?engine\.ForceReannounce\(\*task\);/);
+  assert.match(session, /selectFiles\(this\.taskId, selected, true\);[\s\S]*?state === 'checking'/);
+  assert.ok(read('ets/components/bt/BtBufferDialog.ets').includes('正在校验本地缓存 ${pct}%…'),
+    'BtBufferDialog.ets must display checking percentage');
+  console.log('PASS: BT continue trackers, prefetch epoch jump abort, and native/engine contracts.');
+}

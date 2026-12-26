@@ -407,10 +407,9 @@ export struct BtBrowseContent {
     }
   }
 
-  private isAllDiscoveryBoard(): boolean {
-    if (this.activeSearchTerm.length > 0 || !this.hasTmdbKey) return false;
-    return (this.activeTab === 'tv' && this.tvBoard === 'all') ||
-      (this.activeTab === 'movie' && this.movieBoard === 'all');
+  private isPagedDiscoveryBoard(): boolean {
+    return !this.isBtMode() && this.activeSearchTerm.length === 0 && this.hasTmdbKey &&
+      (this.activeTab === 'tv' || this.activeTab === 'movie');
   }
 
   private switchTab(tab: AggregateTab): void {
@@ -505,8 +504,9 @@ export struct BtBrowseContent {
           hasMore = lists[0].length > 0;
         } else {
           rows = this.tvBoard === 'trending'
-            ? await client.trending('tv', cacheDir)
-            : await client.onTheAir(cacheDir);
+            ? await client.trending('tv', cacheDir, 1)
+            : await client.onTheAir(cacheDir, 1);
+          hasMore = rows.length > 0;
         }
       } else if (this.activeTab === 'movie') {
         if (term.length > 0) {
@@ -520,8 +520,9 @@ export struct BtBrowseContent {
           hasMore = lists[0].length > 0;
         } else {
           rows = this.movieBoard === 'trending'
-            ? await client.trending('movie', cacheDir)
-            : await client.nowPlaying(cacheDir);
+            ? await client.trending('movie', cacheDir, 1)
+            : await client.nowPlaying(cacheDir, 1);
+          hasMore = rows.length > 0;
         }
       }
       if (!this.alive || this.discoveryQueryId !== id) return;
@@ -544,15 +545,32 @@ export struct BtBrowseContent {
 
   private async loadMoreDiscovery(): Promise<void> {
     if (this.discoveryLoading || this.discoveryLoadingMore || !this.discoveryHasMore) return;
-    if (!this.isAllDiscoveryBoard()) return;
+    if (!this.isPagedDiscoveryBoard()) return;
     const client: TmdbClient | undefined = this.tmdbClient;
     if (client === undefined) return;
     const id: number = this.discoveryQueryId;
-    const kind: 'tv' | 'movie' = this.activeTab === 'tv' ? 'tv' : 'movie';
+    const cacheDir: string = this.context().cacheDir;
     const nextPage: number = this.discoveryPage + 1;
     this.discoveryLoadingMore = true;
     try {
-      const more: Array<TmdbDiscoveryItem> = await client.discoverPopular(kind, this.context().cacheDir, nextPage);
+      let more: Array<TmdbDiscoveryItem> = [];
+      if (this.activeTab === 'tv') {
+        if (this.tvBoard === 'all') {
+          more = await client.discoverPopular('tv', cacheDir, nextPage);
+        } else if (this.tvBoard === 'trending') {
+          more = await client.trending('tv', cacheDir, nextPage);
+        } else {
+          more = await client.onTheAir(cacheDir, nextPage);
+        }
+      } else {
+        if (this.movieBoard === 'all') {
+          more = await client.discoverPopular('movie', cacheDir, nextPage);
+        } else if (this.movieBoard === 'trending') {
+          more = await client.trending('movie', cacheDir, nextPage);
+        } else {
+          more = await client.nowPlaying(cacheDir, nextPage);
+        }
+      }
       if (!this.alive || this.discoveryQueryId !== id) return;
       if (more.length === 0) {
         this.discoveryHasMore = false;
@@ -780,10 +798,19 @@ export struct BtBrowseContent {
         const index: number = matchBtSelectedFiles([file], metadata.files)[0].index;
         return await session.start(index, this.rememberPosition, this.prebufferMb);
       } catch (error) {
+        const failure: Error = error as Error;
+        const code: string = typeof error === 'string' ? error : failure.message;
+        if (code === 'BT_CANCELLED' || !this.alive || id !== this.attemptId) {
+          await session.stop();
+          if (this.session === session) this.session = undefined;
+          throw failure;
+        }
+        if (this.nextLocation >= this.locations.length) {
+          throw failure;
+        }
         await session.stop();
         this.checkAttempt(id);
         this.session = undefined;
-        if (this.nextLocation >= this.locations.length) throw error as Error;
         metadata = undefined;
       }
     }
@@ -1448,7 +1475,7 @@ export struct BtBrowseContent {
               }
             }, (work: DiscoveryWorkItem): string => `${work.key}:${this.badgeFor(work)}:${this.snapshotVersion}`)
           }.width('100%')
-          if (this.isAllDiscoveryBoard() && this.discoveryHasMore && this.ownedFilter === 'all') {
+          if (this.isPagedDiscoveryBoard() && this.discoveryHasMore && this.ownedFilter === 'all') {
             Row() {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.space2 }) {

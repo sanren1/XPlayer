@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   BANGUMI_API_ORIGINS,
   BANGUMI_IMAGE_ORIGINS,
@@ -12,8 +13,15 @@ import {
   discoveryNowPlayingUrl,
   discoveryOnTheAirUrl,
   discoveryTrendingUrl,
-  parseTmdbDiscoveryList
+  parseTmdbDiscoveryList,
+  sanitizeExternalPosterUrl
 } from '../entry/src/main/ets/media/TmdbModel.ts';
+import {
+  MIKAN_ALT_ORIGIN,
+  MIKAN_ORIGIN,
+  parseMikanCalendarHtml,
+  parseMikanSearchHtml
+} from '../entry/src/main/ets/media/MikanCalendarModel.ts';
 import {
   bangumiEntryToWorkItem,
   buildBtSearchKeywords,
@@ -192,6 +200,14 @@ import {
     discoveryNowPlayingUrl('zh-CN', 'k1'),
     'https://api.themoviedb.org/3/movie/now_playing?language=zh-CN&api_key=k1'
   );
+  assert.match(discoveryTrendingUrl('tv', 'zh-CN', 'k1', undefined, 2), /&page=2$/);
+  assert.match(discoveryOnTheAirUrl('zh-CN', 'k1', undefined, 3), /&page=3$/);
+  assert.match(discoveryNowPlayingUrl('zh-CN', 'k1', undefined, 2), /&page=2$/);
+  const btBrowseSrc = readFileSync(new URL('../entry/src/main/ets/components/bt/BtBrowseContent.ets', import.meta.url), 'utf8');
+  assert.ok(btBrowseSrc.includes('isPagedDiscoveryBoard'), 'BtBrowseContent must contain isPagedDiscoveryBoard');
+  assert.match(btBrowseSrc, /client\.trending\([^)]*nextPage\)/);
+  assert.match(btBrowseSrc, /client\.onTheAir\([^)]*nextPage\)/);
+  assert.match(btBrowseSrc, /client\.nowPlaying\([^)]*nextPage\)/);
 
   const workFromTmdb = tmdbItemToWorkItem(movieItems[0]);
   assert.equal(workFromTmdb.key, 'tmdb:movie:603');
@@ -377,6 +393,106 @@ import {
 
   const bySource = groupBtItemsByMode(btItems, 'source');
   assert.deepEqual(bySource.map((g) => [g.label, g.items.length]), [['Mikan', 3], ['DMHY', 1], ['Nyaa', 1]]);
+}
+
+// 8. Mikan HTML calendar/search fallback parsing & poster host whitelist
+{
+  const calendarHtml = `
+    <div class="sk-bangumi" data-dayofweek="0">
+      <ul class="list-inline an-ul">
+        <li>
+          <span class="b-lazy" data-src="/images/Bangumi/202612/sun.jpg?width=400&amp;height=400" data-bangumiid="1001"></span>
+          <div class="an-info"><a href="/Home/Bangumi/1001" class="an-text" title="Tom &amp; Jerry &lt;Special&gt; &#39;A&#39; &#x2605; &#65;">fallback</a></div>
+        </li>
+        <li>
+          <span class="b-lazy" data-src="/images/Bangumi/202612/sun.jpg" data-bangumiid="1001"></span>
+          <a href="/Home/Bangumi/1001" class="an-text" title="Duplicate Entry">Duplicate</a>
+        </li>
+      </ul>
+    </div>
+    <div class="sk-bangumi" data-dayofweek="2">
+      <ul class="list-inline an-ul">
+        <li>
+          <span class="b-lazy" data-src="/images/Bangumi/202612/tue.jpg" data-bangumiid="2002"></span>
+          <div class="an-text">Test &quot;Show&quot; S2</div>
+        </li>
+        <li>
+          <span class="b-lazy" data-src="https://evil.example/bad.jpg" data-bangumiid="2003"></span>
+          <div class="an-text" title="No Valid Poster">No Valid Poster</div>
+        </li>
+        <li>
+          <span class="b-lazy" data-src="/images/Bangumi/202612/zero.jpg" data-bangumiid="0"></span>
+          <div class="an-text" title="Invalid Zero">Invalid Zero</div>
+        </li>
+      </ul>
+    </div>
+    <div class="sk-bangumi" data-dayofweek="7">
+      <ul class="list-inline an-ul">
+        <li><span data-bangumiid="7001" data-src="/images/Bangumi/202612/ova.jpg"></span><a class="an-text" title="OVA Ignored">OVA</a></li>
+      </ul>
+    </div>
+    <div class="sk-bangumi" data-dayofweek="8">
+      <ul class="list-inline an-ul">
+        <li><span data-bangumiid="8001" data-src="/images/Bangumi/202612/movie.jpg"></span><a class="an-text" title="Movie Ignored">Movie</a></li>
+      </ul>
+    </div>
+  `;
+  const days = parseMikanCalendarHtml(calendarHtml);
+  assert.deepEqual(days.map((d) => d.weekday), [2, 7], 'weekday 0 maps to 7, sorted ascending, 7/8 ignored');
+  assert.equal(days[0].items.length, 2, 'zero bangumi id must be dropped');
+  assert.equal(days[0].items[0].id, 2002);
+  assert.equal(days[0].items[0].nameCn, 'Test "Show" S2');
+  assert.equal(days[0].items[0].posterUrl, 'https://mikanime.tv/images/Bangumi/202612/tue.jpg');
+  assert.equal(days[0].items[1].posterUrl, undefined, 'non-/images/Bangumi/ src must be ignored');
+  assert.equal(days[1].items.length, 1, 'duplicate id within same weekday must be deduplicated');
+  assert.equal(days[1].items[0].id, 1001);
+  assert.equal(days[1].items[0].nameCn, "Tom & Jerry <Special> 'A' ★ A");
+  assert.equal(days[1].items[0].posterUrl, 'https://mikanime.tv/images/Bangumi/202612/sun.jpg?width=400&height=400');
+  assert.deepEqual(parseMikanCalendarHtml(''), []);
+
+  const searchHtml = `
+    <ul class="list-inline an-ul">
+      <li>
+        <a href="/Home/Bangumi/3891" target="_blank">
+          <span class="b-lazy" data-src="/images/Bangumi/202604/frieren.jpg"></span>
+          <div class="an-text" title="葬送的芙莉莲 &amp; 第二季">葬送的芙莉莲</div>
+        </a>
+      </li>
+      <li>
+        <a href="/Home/Bangumi/3891" target="_blank">
+          <span class="b-lazy" data-src="/images/Bangumi/202604/frieren2.jpg"></span>
+          <div class="an-text" title="Duplicate">Duplicate</div>
+        </a>
+      </li>
+      <li>
+        <a href="/Home/Episode/abcdef123456">Not a subject</a>
+      </li>
+      <li>
+        <a href="/Home/Bangumi/4000" target="_blank">
+          <span class="b-lazy" data-src="/images/Bangumi/202604/other.jpg"></span>
+          <div class="an-text">迷宫饭</div>
+        </a>
+      </li>
+    </ul>
+  `;
+  const searchResults = parseMikanSearchHtml(searchHtml);
+  assert.deepEqual(searchResults.map((x) => x.id), [3891, 4000]);
+  assert.equal(searchResults[0].weekday, 0);
+  assert.equal(searchResults[0].nameCn, '葬送的芙莉莲 & 第二季');
+  assert.equal(searchResults[0].posterUrl, 'https://mikanime.tv/images/Bangumi/202604/frieren.jpg');
+  assert.equal(searchResults[1].nameCn, '迷宫饭');
+  assert.deepEqual(parseMikanSearchHtml('<a href="/Home/Episode/123" title="Episode">Ep</a>'), []);
+
+  assert.equal(
+    sanitizeExternalPosterUrl(`${MIKAN_ORIGIN}/images/Bangumi/202604/a.jpg`),
+    'https://mikanime.tv/images/Bangumi/202604/a.jpg'
+  );
+  assert.equal(
+    sanitizeExternalPosterUrl(`${MIKAN_ALT_ORIGIN}/images/Bangumi/202604/a.jpg`),
+    'https://mikanani.me/images/Bangumi/202604/a.jpg'
+  );
+  assert.equal(sanitizeExternalPosterUrl('http://mikanime.tv/images/Bangumi/a.jpg'), undefined);
+  assert.equal(sanitizeExternalPosterUrl('https://evil.mikanime.tv/a.jpg'), undefined);
 }
 
 console.log('verify-aggregate-matching: ALL OK');

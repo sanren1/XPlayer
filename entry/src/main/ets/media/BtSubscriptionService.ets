@@ -2,20 +2,22 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { fetchBtHttp } from './BtHttp';
+import { normalizeStremioAddonUrl } from './BtStremioModel';
 import {
-  BtJsonAdapterKind, BtSourceCategory, BtSourceRule, BtSubscriptionRecord, BtSubscriptionState,
+  BtJsonAdapterKind, BtJsonMapping, BtSourceCategory, BtSourceRule, BtSubscriptionRecord, BtSubscriptionState,
   CUSTOM_SITE_SUBSCRIPTION_ID, CustomBtSiteOptions, CustomRssSiteUrls,
   DEFAULT_MOVIE_TV_JSON_RULES, DEFAULT_XPLAYER_SUBSCRIPTION_NAME, DEFAULT_XPLAYER_SUBSCRIPTION_URL,
   MAX_BT_SUBSCRIPTION_BYTES, MOVIE_TV_JSON_SEED_VERSION, ParsedBtSubscription, XPLAYER_SUBSCRIPTION_MIRRORS, buildRssSearchUrl,
   decodeBtSubscriptionState, dedupeBtSourceRules, effectiveBtSourceCategories, isBtJsonAdapterKind,
-  normalizeBtSourceCategories, normalizeCustomRssSiteUrl, parseBtSubscription, ruleMatchesCategory
+  normalizeBtJsonMapping, normalizeBtSourceCategories, normalizeCustomRssSiteUrl, parseBtSubscription, ruleMatchesCategory
 } from './BtSubscriptionModel';
 import { sanitizeBtTrackerUrl } from './TrackerListModel';
 
 interface ResolvedCustomSiteConfig {
   readonly urls: CustomRssSiteUrls;
-  readonly factoryId: 'rss' | 'json';
+  readonly factoryId: 'rss' | 'json' | 'stremio';
   readonly jsonAdapter?: BtJsonAdapterKind;
+  readonly jsonMapping?: BtJsonMapping;
   readonly categories?: Array<BtSourceCategory>;
 }
 
@@ -93,25 +95,60 @@ export class BtSubscriptionService {
           for (let i: number = 0; i < state.rules.length; i++) {
             const rule: BtSourceRule = state.rules[i];
             if (rule.id === 'preset:yts-movies') {
-              const nextSearch: string = rule.searchUrl.replace(/^https:\/\/yts\.mx\//i, 'https://yts.lt/');
+              const nextSearch: string = rule.searchUrl.replace(/^https:\/\/yts\.(?:mx|lt)\//i, 'https://yts.bz/');
               const nextLatest: string | undefined = rule.latestUrl !== undefined
-                ? rule.latestUrl.replace(/^https:\/\/yts\.mx\//i, 'https://yts.lt/')
+                ? rule.latestUrl.replace(/^https:\/\/yts\.(?:mx|lt)\//i, 'https://yts.bz/')
                 : undefined;
               if (nextSearch !== rule.searchUrl || nextLatest !== rule.latestUrl) {
                 state.rules[i] = {
                   id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
                   factoryId: rule.factoryId, searchUrl: nextSearch, latestUrl: nextLatest, tier: rule.tier,
                   nsfw: rule.nsfw, supported: rule.supported, enabled: rule.enabled,
-                  categories: rule.categories, jsonAdapter: rule.jsonAdapter
+                  categories: rule.categories, jsonAdapter: rule.jsonAdapter, jsonMapping: rule.jsonMapping
                 };
               }
             }
+            if (version < 5 && rule.id === 'preset:solidtorrents-video' &&
+              /^https:\/\/solidtorrents\.to\//i.test(rule.searchUrl)) {
+              const nextSearch: string = rule.searchUrl.replace(/^https:\/\/solidtorrents\.to\//i, 'https://bitsearch.eu/');
+              state.rules[i] = {
+                id: rule.id,
+                subscriptionId: rule.subscriptionId,
+                name: 'BitSearch (SolidTorrents)',
+                description: 'BitSearch / SolidTorrents 公开视频 JSON 源',
+                factoryId: rule.factoryId,
+                searchUrl: nextSearch,
+                latestUrl: rule.latestUrl,
+                tier: rule.tier,
+                nsfw: rule.nsfw,
+                supported: rule.supported,
+                enabled: rule.enabled,
+                categories: rule.categories,
+                jsonAdapter: rule.jsonAdapter,
+                jsonMapping: rule.jsonMapping
+              };
+            }
           }
-          const v2NewIds: Set<string> = new Set<string>(['preset:apibay-movies', 'preset:apibay-tv', 'preset:apibay-other']);
-          for (const preset of DEFAULT_MOVIE_TV_JSON_RULES) {
-            if (v2NewIds.has(preset.id) && !existingIds.has(preset.id)) {
-              state.rules.push(preset);
-              existingIds.add(preset.id);
+          if (version < 2) {
+            const v2NewIds: Set<string> = new Set<string>(['preset:apibay-movies', 'preset:apibay-tv', 'preset:apibay-other']);
+            for (const preset of DEFAULT_MOVIE_TV_JSON_RULES) {
+              if (v2NewIds.has(preset.id) && !existingIds.has(preset.id)) {
+                state.rules.push(preset);
+                existingIds.add(preset.id);
+              }
+            }
+          }
+          if (version < 4) {
+            const v4NewIds: Set<string> = new Set<string>([
+              'preset:torrentio',
+              'preset:solidtorrents-video',
+              'preset:torrents-csv'
+            ]);
+            for (const preset of DEFAULT_MOVIE_TV_JSON_RULES) {
+              if (v4NewIds.has(preset.id) && !existingIds.has(preset.id)) {
+                state.rules.push(preset);
+                existingIds.add(preset.id);
+              }
             }
           }
         }
@@ -178,12 +215,24 @@ export class BtSubscriptionService {
   }
 
   private resolveCustomSiteConfig(rawSearchUrl: string, options?: CustomBtSiteOptions): ResolvedCustomSiteConfig | undefined {
-    const factoryId: 'rss' | 'json' = options?.factoryId === 'json' ? 'json' : 'rss';
+    const factoryId: 'rss' | 'json' | 'stremio' = options?.factoryId === 'json'
+      ? 'json' : options?.factoryId === 'stremio' ? 'stremio' : 'rss';
     let jsonAdapter: BtJsonAdapterKind | undefined = undefined;
+    let jsonMapping: BtJsonMapping | undefined = undefined;
     let urls: CustomRssSiteUrls | undefined = undefined;
-    if (factoryId === 'json') {
-      if (!isBtJsonAdapterKind(options?.jsonAdapter)) return undefined;
-      jsonAdapter = options!.jsonAdapter;
+    if (factoryId === 'stremio') {
+      const normalized: string | undefined = normalizeStremioAddonUrl(rawSearchUrl);
+      urls = normalized !== undefined ? { searchUrl: normalized, latestUrl: normalized } : undefined;
+    } else if (factoryId === 'json') {
+      jsonMapping = normalizeBtJsonMapping(options?.jsonMapping as Object | undefined);
+      if (isBtJsonAdapterKind(options?.jsonAdapter)) {
+        jsonAdapter = options!.jsonAdapter;
+      } else if (jsonMapping !== undefined) {
+        jsonAdapter = 'generic';
+      } else {
+        return undefined;
+      }
+      if (jsonAdapter === 'generic' && jsonMapping === undefined) return undefined;
       const trimmed: string = rawSearchUrl.trim();
       const latest: string | undefined = buildRssSearchUrl(trimmed, '');
       urls = latest !== undefined ? { searchUrl: trimmed, latestUrl: latest } : undefined;
@@ -196,6 +245,7 @@ export class BtSubscriptionService {
       urls,
       factoryId,
       jsonAdapter,
+      jsonMapping,
       categories: normalizedCategories.length > 0 ? normalizedCategories : undefined
     };
   }
@@ -205,7 +255,9 @@ export class BtSubscriptionService {
     if (config === undefined) return Promise.reject(new Error('BT_INVALID_URL'));
     const host: string = config.urls.searchUrl.match(/^https:\/\/([^/?#:]+)/i)?.[1] ?? '自定义站点';
     const name: string = rawName.trim() || host;
-    const description: string = config.factoryId === 'json' ? '自定义 JSON 站点' : '自定义 RSS 站点';
+    const description: string = config.factoryId === 'stremio'
+      ? '自定义 Stremio 插件源'
+      : config.factoryId === 'json' ? '自定义 JSON 站点' : '自定义 RSS 站点';
     return this.update((state: BtSubscriptionState): void => {
       const key: string = config.urls.searchUrl.toLowerCase();
       if (state.rules.some((rule: BtSourceRule): boolean =>
@@ -225,7 +277,8 @@ export class BtSubscriptionService {
         supported: true,
         enabled: true,
         categories: config.categories,
-        jsonAdapter: config.jsonAdapter
+        jsonAdapter: config.jsonAdapter,
+        jsonMapping: config.jsonMapping
       });
     });
   }
@@ -248,7 +301,9 @@ export class BtSubscriptionService {
       const categories: Array<BtSourceCategory> | undefined = options?.categories !== undefined
         ? config.categories : prev.categories;
       const description: string = prev.factoryId === config.factoryId ? prev.description :
-        (config.factoryId === 'json' ? '自定义 JSON 站点' : '自定义 RSS 站点');
+        (config.factoryId === 'stremio'
+          ? '自定义 Stremio 插件源'
+          : config.factoryId === 'json' ? '自定义 JSON 站点' : '自定义 RSS 站点');
       state.rules[index] = {
         id: prev.id,
         subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
@@ -262,7 +317,8 @@ export class BtSubscriptionService {
         supported: true,
         enabled: prev.enabled,
         categories,
-        jsonAdapter: config.jsonAdapter
+        jsonAdapter: config.jsonAdapter,
+        jsonMapping: config.jsonMapping
       };
       if (options?.categories !== undefined && state.categoryOverrides !== undefined) {
         state.categoryOverrides = this.withoutCategoryOverrides(state.categoryOverrides, new Set<string>([ruleId]));
@@ -281,7 +337,9 @@ export class BtSubscriptionService {
   }
 
   async activeRssRules(): Promise<Array<BtSourceRule>> {
-    return (await this.listRules()).filter((rule: BtSourceRule): boolean => rule.supported && rule.enabled);
+    return (await this.listRules()).filter((rule: BtSourceRule): boolean =>
+      rule.supported && rule.enabled &&
+      (rule.factoryId === 'rss' || rule.factoryId === 'json' || rule.factoryId === 'stremio'));
   }
 
   async activeRulesForCategory(category?: BtSourceCategory): Promise<Array<BtSourceRule>> {
@@ -289,6 +347,11 @@ export class BtSubscriptionService {
     const active: Array<BtSourceRule> = await this.activeRssRules();
     if (category === undefined) return active;
     return active.filter((rule: BtSourceRule): boolean => ruleMatchesCategory(rule, category));
+  }
+
+  async activeStremioRules(category?: BtSourceCategory): Promise<Array<BtSourceRule>> {
+    const active: Array<BtSourceRule> = await this.activeRulesForCategory(category);
+    return active.filter((rule: BtSourceRule): boolean => rule.factoryId === 'stremio');
   }
 
   setRuleCategories(ruleId: string, categories: Array<BtSourceCategory>): Promise<void> {
@@ -396,7 +459,8 @@ export class BtSubscriptionService {
     return {
       id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
       factoryId: rule.factoryId, searchUrl: rule.searchUrl, latestUrl: rule.latestUrl, tier: rule.tier,
-      nsfw: rule.nsfw, supported: rule.supported, enabled, categories: rule.categories, jsonAdapter: rule.jsonAdapter
+      nsfw: rule.nsfw, supported: rule.supported, enabled, categories: rule.categories,
+      jsonAdapter: rule.jsonAdapter, jsonMapping: rule.jsonMapping
     };
   }
 
@@ -404,7 +468,8 @@ export class BtSubscriptionService {
     return {
       id: rule.id, subscriptionId: rule.subscriptionId, name: rule.name, description: rule.description,
       factoryId: rule.factoryId, searchUrl: rule.searchUrl, latestUrl: rule.latestUrl, tier: rule.tier,
-      nsfw: rule.nsfw, supported: rule.supported, enabled: rule.enabled, categories, jsonAdapter: rule.jsonAdapter
+      nsfw: rule.nsfw, supported: rule.supported, enabled: rule.enabled, categories,
+      jsonAdapter: rule.jsonAdapter, jsonMapping: rule.jsonMapping
     };
   }
 

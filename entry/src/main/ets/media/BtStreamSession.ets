@@ -4,6 +4,8 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import torrentNapi from 'libxplayer_torrent.so';
 import type { AddTorrentOptions, TorrentFileInfo, TorrentMetadata, TorrentStatus } from 'libxplayer_torrent.so';
 import { BtProgressStore } from '../data/BtProgressStore';
+import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
+import type { BtProgressEntry } from '../data/UnifiedContinueModel';
 import type { AppPreferences, PreferencesPatch } from '../data/PreferencesModel';
 import { BtDownloadManager, cleanBtDownloadCache } from './BtDownloadManager';
 import { TrackerListService } from './TrackerListService';
@@ -70,12 +72,24 @@ export interface BtSourceInput {
   readonly torrentBytes?: ArrayBuffer;
 }
 
+export interface BtResumePrebufferHint {
+  readonly positionMs: number;
+  readonly durationMs: number;
+}
+
 export interface BtStreamPlayback {
   readonly streamUrl: string;
   readonly title: string;
   readonly subtitleFiles: Array<string>;
   readonly resumePositionMs: number;
   readonly stop: (positionMs?: number, durationMs?: number) => Promise<void>;
+}
+
+export interface BtBufferProgressSnapshot {
+  readonly bufferedMs: number;
+  readonly contiguousAheadBytes: number;
+  readonly downloadRate: number;
+  readonly numPeers: number;
 }
 
 let playerPlayback: BtStreamPlayback | undefined;
@@ -144,15 +158,109 @@ export function trimBtStreamCache(cacheDir: string, limitBytes: number = BT_STRE
   return next;
 }
 
+function extractMagnetTrackers(magnet?: string): Array<string> {
+  if (magnet === undefined || magnet.length === 0) return [];
+  const seen: Set<string> = new Set<string>();
+  const regex: RegExp = /[?&]tr=([^&#]+)/gi;
+  let match: RegExpExecArray | null = regex.exec(magnet);
+  while (match !== null && seen.size < 20) {
+    try {
+      const decoded: string = decodeURIComponent(match[1]).trim();
+      if (/^(?:https?|udp):\/\/[^\s\u0000-\u001f\u007f]+$/.test(decoded)) {
+        seen.add(decoded);
+      }
+    } catch (_) {
+      // Skip malformed percent-encoded tracker entry.
+    }
+    match = regex.exec(magnet);
+  }
+  return Array.from(seen);
+}
+
 export class BtStreamSession {
   private readonly context: common.UIAbilityContext;
   private readonly progressStore: BtProgressStore;
   private readonly cacheLimitBytes: number;
   private readonly downloadPickerRoot: string;
-  private readonly proxy: LoopbackBtRangeProxy = new LoopbackBtRangeProxy();
+  private proxy: LoopbackBtRangeProxy = new LoopbackBtRangeProxy();
   private taskId: string = '';
   private metadata: TorrentMetadata | undefined;
+  private sourceTrackers: Array<string> = [];
+  private activeFileIndex: number = -1;
+  private activeFileSize: number = 0;
+  private lastPrioritizeAheadMs: number = 0;
+  private lastContiguousEnd: number = -1;
   private closed: boolean = false;
+
+  static activeStatus(): TorrentStatus | undefined {
+    for (const session of activeStreams.values()) {
+      const st: TorrentStatus | undefined = session.status();
+      if (st !== undefined) return st;
+    }
+    return undefined;
+  }
+
+  static activeBufferProgress(positionMs: number, durationMs: number): BtBufferProgressSnapshot | undefined {
+    for (const session of activeStreams.values()) {
+      if (session.closed || session.taskId.length === 0 || session.activeFileIndex < 0 || session.activeFileSize <= 0) {
+        continue;
+      }
+      const st: TorrentStatus | undefined = session.status();
+      const fileSize: number = session.activeFileSize;
+      const safePositionMs: number = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
+      const safeDurationMs: number = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+      let fromOffset: number = session.proxy.getLastReadOffset();
+      if (fromOffset <= 0 && safeDurationMs > 0 && safePositionMs > 0) {
+        fromOffset = Math.floor((safePositionMs / safeDurationMs) * fileSize);
+      }
+      fromOffset = Math.min(fileSize - 1, Math.max(0, Math.floor(fromOffset)));
+      const nowMs: number = Date.now();
+      if (safeDurationMs <= 0) {
+        if (nowMs - session.lastPrioritizeAheadMs >= 5000) {
+          session.lastPrioritizeAheadMs = nowMs;
+          try {
+            torrentNapi.prioritizeAhead(session.taskId, session.activeFileIndex, fromOffset);
+          } catch (_) {
+            // Ignore transient native errors during periodic background readahead sampling.
+          }
+        }
+        return {
+          bufferedMs: 0,
+          contiguousAheadBytes: 0,
+          downloadRate: st?.downloadRate ?? 0,
+          numPeers: st?.numPeers ?? 0
+        };
+      }
+      let contiguousEnd: number = fromOffset;
+      try {
+        contiguousEnd = torrentNapi.getContiguousEndOffset(session.taskId, session.activeFileIndex, fromOffset);
+      } catch (_) {
+        contiguousEnd = fromOffset;
+      }
+      const aheadBytes: number = Math.max(0, contiguousEnd - fromOffset);
+      const bufferedMs: number = contiguousEnd >= fileSize
+        ? safeDurationMs
+        : Math.min(safeDurationMs, Math.max(safePositionMs, safePositionMs + Math.round((aheadBytes / fileSize) * safeDurationMs)));
+      const targetAheadBytes: number = Math.min(96 * MIB, Math.max(32 * MIB, Math.floor(fileSize / 10)));
+      if (contiguousEnd < fileSize && aheadBytes < targetAheadBytes &&
+        (nowMs - session.lastPrioritizeAheadMs >= 5000 || contiguousEnd !== session.lastContiguousEnd)) {
+        session.lastPrioritizeAheadMs = nowMs;
+        session.lastContiguousEnd = contiguousEnd;
+        try {
+          torrentNapi.prioritizeAhead(session.taskId, session.activeFileIndex, fromOffset);
+        } catch (_) {
+          // Ignore transient native errors during periodic background readahead sampling.
+        }
+      }
+      return {
+        bufferedMs,
+        contiguousAheadBytes: aheadBytes,
+        downloadRate: st?.downloadRate ?? 0,
+        numPeers: st?.numPeers ?? 0
+      };
+    }
+    return undefined;
+  }
 
   constructor(context: common.UIAbilityContext, cacheLimitBytes: number = BT_STREAM_CACHE_LIMIT_BYTES,
     downloadPicker: boolean = false) {
@@ -168,13 +276,14 @@ export class BtStreamSession {
 
   async prepare(source: BtSourceInput, trackerUrl: string): Promise<TorrentMetadata> {
     try {
+      this.sourceTrackers = extractMagnetTrackers(source.magnet);
       const trackers: Array<string> = await withTimeout<Array<string>>(
         TrackerListService.forCache(this.context.cacheDir).getTrackers(trackerUrl),
         TRACKER_FETCH_TIMEOUT_MS,
         (): Array<string> => Array.from(FALLBACK_TRACKERS)
       );
       if (this.downloadPickerRoot.length > 0) await cleanBtDownloadCache(this.context.cacheDir);
-      else await cacheMaintenance;
+      else await trimBtStreamCache(this.context.cacheDir, 0);
       this.checkOpen();
       const root: string = this.downloadPickerRoot || this.context.cacheDir + '/bt-stream';
       torrentNapi.initSession(this.context.cacheDir);
@@ -193,18 +302,35 @@ export class BtStreamSession {
     }
   }
 
-  async start(fileIndex: number, remember: boolean, prebufferMb: number = 2): Promise<BtStreamPlayback> {
+  async start(fileIndex: number, remember: boolean, prebufferMb: number = 2,
+    resumeHint?: BtResumePrebufferHint): Promise<BtStreamPlayback> {
     try {
       this.checkOpen();
       const metadata: TorrentMetadata | undefined = this.metadata;
       const file: TorrentFileInfo | undefined = metadata?.files.find((item: TorrentFileInfo): boolean => item.index === fileIndex);
       if (metadata === undefined || file === undefined || !file.isVideo || file.size <= 0) throw new Error('BT_INVALID_FILE');
+      this.activeFileIndex = fileIndex;
+      this.activeFileSize = file.size;
+      const savedEntry: BtProgressEntry | undefined = remember
+        ? await this.progressStore.readEntry(metadata.infoHash, fileIndex).catch((): undefined => undefined)
+        : undefined;
+      this.checkOpen();
       const subtitles: Array<TorrentFileInfo> = findMatchingSubtitleFiles(metadata.files, fileIndex)
         .filter((item: TorrentFileInfo): boolean => item.size > 0 && item.size <= 8 * MIB);
       const selected: Array<number> = [fileIndex, ...subtitles.map((item: TorrentFileInfo): number => item.index)];
       torrentNapi.selectFiles(this.taskId, selected, true);
-      const headBytes: number = Math.min(file.size, prebufferMb * MIB);
-      const tailBytes: number = Math.min(file.size - headBytes, 512 * 1024);
+      const checkDeadline: number = Date.now() + 90_000;
+      while (this.status()?.state === 'checking' && Date.now() < checkDeadline) {
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 300); });
+        this.checkOpen();
+      }
+      const isLargeFile: boolean = file.size >= 2 * 1024 * MIB;
+      const headBytes: number = isLargeFile
+        ? Math.min(file.size, Math.max(prebufferMb * MIB, 6 * MIB))
+        : Math.min(file.size, prebufferMb * MIB);
+      const tailBytes: number = isLargeFile
+        ? Math.min(file.size - headBytes, 2 * 1024 * 1024)
+        : Math.min(file.size - headBytes, 1024 * 1024);
       torrentNapi.prioritizeRange(this.taskId, fileIndex, 0, headBytes);
       const headPromise: Promise<ArrayBuffer> =
         torrentNapi.readFileRange(this.taskId, fileIndex, 0, headBytes, BUFFER_TIMEOUT_MS);
@@ -226,24 +352,108 @@ export class BtStreamSession {
       this.checkOpen();
       const subtitleFiles: Array<string> = await subtitlePromise;
       this.checkOpen();
-      const resumePositionMs: number = remember ? await this.progressStore.read(metadata.infoHash, fileIndex).catch((): number => 0) : 0;
+      let effectivePosMs: number = 0;
+      let effectiveDurMs: number = 0;
+      if (resumeHint !== undefined &&
+        Number.isFinite(resumeHint.positionMs) && resumeHint.positionMs > 5000 &&
+        Number.isFinite(resumeHint.durationMs) && resumeHint.durationMs > 0) {
+        effectivePosMs = resumeHint.positionMs;
+        effectiveDurMs = resumeHint.durationMs;
+      } else if (savedEntry !== undefined &&
+        Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 5000 &&
+        Number.isFinite(savedEntry.durationMs) && savedEntry.durationMs > 0) {
+        effectivePosMs = savedEntry.positionMs;
+        effectiveDurMs = savedEntry.durationMs;
+      }
+      let hasResumePrebuffer: boolean = false;
+      let resumeOffset: number = 0;
+      if (effectivePosMs > 5000 && effectiveDurMs > 0) {
+        const ratio: number = Math.max(0.01, Math.min(0.98, effectivePosMs / effectiveDurMs));
+        resumeOffset = Math.floor(ratio * file.size);
+        if (resumeOffset >= headBytes && resumeOffset < file.size - tailBytes) {
+          hasResumePrebuffer = true;
+          const resumeLen: number = Math.min(4 * MIB, file.size - resumeOffset);
+          torrentNapi.prioritizeRange(this.taskId, fileIndex, resumeOffset, resumeLen);
+          await torrentNapi.readFileRange(this.taskId, fileIndex, resumeOffset, resumeLen, BUFFER_TIMEOUT_MS);
+          this.checkOpen();
+        }
+      }
+      const resumePositionMs: number = savedEntry !== undefined
+        ? savedEntry.positionMs
+        : (remember ? await this.progressStore.read(metadata.infoHash, fileIndex).catch((): number => 0) : 0);
       this.checkOpen();
+      try {
+        torrentNapi.prioritizeAhead(this.taskId, fileIndex, hasResumePrebuffer ? resumeOffset : 0);
+      } catch (_) {
+        // Best-effort readahead scheduling before proxy startup.
+      }
+      let contiguousEnd: number = 0;
+      try {
+        contiguousEnd = torrentNapi.getContiguousEndOffset(this.taskId, fileIndex, hasResumePrebuffer ? resumeOffset : 0);
+      } catch (_) {
+        contiguousEnd = 0;
+      }
+      const initialSt: TorrentStatus | undefined = this.status();
+      if (contiguousEnd < file.size &&
+        ((initialSt?.numPeers ?? 0) === 0 || ((initialSt?.numPeers ?? 0) <= 1 && (initialSt?.downloadRate ?? 0) < 4096))) {
+        const waitDeadline: number = Date.now() + 8_000;
+        while (Date.now() < waitDeadline) {
+          await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 500); });
+          this.checkOpen();
+          const cur: TorrentStatus | undefined = this.status();
+          if ((cur?.numPeers ?? 0) >= 2 || (cur?.downloadRate ?? 0) >= 4096) break;
+        }
+      }
       const streamUrl: string = await this.proxy.start(this.taskId, fileIndex, file.size);
       this.checkOpen();
       const title: string = sanitizeTorrentFileName(file.path);
+      const persistedTrackers: ReadonlyArray<string> | undefined = this.sourceTrackers.length > 0
+        ? this.sourceTrackers.slice(0, 20)
+        : (savedEntry?.trackers !== undefined && savedEntry.trackers.length > 0 ? savedEntry.trackers : undefined);
       const playback: BtStreamPlayback = {
         streamUrl, title, subtitleFiles, resumePositionMs,
         stop: async (positionMs?: number, durationMs?: number): Promise<void> => {
           if (!this.closed && remember && positionMs !== undefined) {
-            await this.progressStore.write({ infoHash: metadata.infoHash, fileIndex, title, positionMs,
-              durationMs: durationMs ?? 0, updatedAtMs: Date.now() }).catch((): void => {});
+            const entry: BtProgressEntry = persistedTrackers !== undefined
+              ? { infoHash: metadata.infoHash, fileIndex, title, positionMs,
+                durationMs: durationMs ?? 0, updatedAtMs: Date.now(), trackers: persistedTrackers }
+              : { infoHash: metadata.infoHash, fileIndex, title, positionMs,
+                durationMs: durationMs ?? 0, updatedAtMs: Date.now() };
+            await this.progressStore.write(entry).catch((): void => {});
           }
           await this.stop();
         }
       };
+      const st: TorrentStatus | undefined = this.status();
+      recordDiagnostic({
+        level: 'info',
+        category: 'network',
+        eventCode: 'NETWORK_RESULT',
+        protocol: 'bt',
+        state: 'success',
+        platformCode: st?.numSeeds ?? -1,
+        quantity: st?.numPeers ?? -1,
+        secondaryQuantity: st !== undefined ? Math.round(st.downloadRate / 1024) : -1
+      });
+      recordDiagnostic({
+        level: 'info',
+        category: 'network',
+        eventCode: 'NETWORK_RESULT',
+        protocol: 'bt',
+        state: 'pending',
+        platformCode: st?.listPeers ?? -1,
+        quantity: st?.listSeeds ?? -1,
+        secondaryQuantity: st?.connectCandidates ?? -1
+      });
       return playback;
     } catch (error) {
-      await this.stop();
+      const code: string | undefined = typeof error === 'string' ? error : (error as Error)?.message;
+      if (code === 'BT_CANCELLED') {
+        await this.stop();
+      } else {
+        await this.proxy.close().catch((): void => {});
+        this.proxy = new LoopbackBtRangeProxy();
+      }
       throw error as Error;
     }
   }
@@ -259,16 +469,16 @@ export class BtStreamSession {
       }
       return;
     }
-    if (taskId.length > 0) torrentNapi.removeTask(taskId, false);
+    if (taskId.length > 0) torrentNapi.removeTask(taskId, true);
     await this.proxy.close();
     if (taskId.length === 0) return;
     if (activeStreams.get(taskId) === this) activeStreams.delete(taskId);
     const dir: string = this.context.cacheDir + '/bt-stream/' + taskId;
     try {
-      if (await fs.access(dir)) fs.utimes(dir, Date.now());
-      await trimBtStreamCache(this.context.cacheDir, this.cacheLimitBytes);
+      if (await fs.access(dir)) await fs.rmdir(dir);
+      await trimBtStreamCache(this.context.cacheDir, 0);
     } catch (_) {
-      // Disk maintenance can run again from settings or on the next stop.
+      // Disk maintenance can run again from settings or on the next prepare/stop.
     }
   }
 
