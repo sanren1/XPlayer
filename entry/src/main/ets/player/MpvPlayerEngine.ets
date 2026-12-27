@@ -89,6 +89,25 @@ class SurfaceAwareMpvPlayer extends Player {
 export type MpvSurfaceControllerSink = (controller: Player | undefined) => void;
 
 let activeMpvEngine: MpvPlayerEngine | undefined = undefined;
+let pendingInitialStartUri: string = '';
+let pendingInitialStartMs: number = 0;
+
+export function setPendingMpvInitialStartPosition(uri: string, positionMs: number): void {
+  if (uri.length === 0 || !Number.isFinite(positionMs) || positionMs <= 0) {
+    pendingInitialStartUri = '';
+    pendingInitialStartMs = 0;
+    return;
+  }
+  pendingInitialStartUri = uri;
+  pendingInitialStartMs = Math.round(positionMs);
+}
+
+export function clearPendingMpvInitialStartPosition(uri?: string): void {
+  if (uri === undefined || pendingInitialStartUri === uri) {
+    pendingInitialStartUri = '';
+    pendingInitialStartMs = 0;
+  }
+}
 
 export function readActiveMpvBufferedMs(positionMs: number, durationMs: number): number {
   if (activeMpvEngine === undefined) return 0;
@@ -138,6 +157,9 @@ export class MpvPlayerEngine implements PlayerEngine {
   private activeFileInMpv: boolean = false;
   private seekInProgress: boolean = false;
   private pendingReopenStartSec: number = 0;
+  private pendingInitialStartMs: number = 0;
+  private pendingStartFromOpen: boolean = false;
+  private initialStartAppliedMs: number = -1;
   /** Phase of the last mpv error log that was recorded; see the stream.error listener. */
   private lastMpvErrorPhase: string | undefined = undefined;
   private readonly onRelease: (() => void) | undefined;
@@ -407,6 +429,10 @@ export class MpvPlayerEngine implements PlayerEngine {
     }
   }
 
+  setInitialStartPosition(positionMs: number): void {
+    this.pendingInitialStartMs = Number.isFinite(positionMs) && positionMs > 0 ? Math.round(positionMs) : 0;
+  }
+
   async open(source: OpenedMediaSource): Promise<void> {
     if (this.released) throw new Error('MPV engine has been released');
     const isReopen: boolean = this.source !== undefined;
@@ -425,7 +451,19 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.mediaOpenRequested = false;
     this.fileLoaded = false;
     this.seekInProgress = false;
-    this.pendingReopenStartSec = 0;
+    let initialStartMs: number = this.pendingInitialStartMs;
+    this.pendingInitialStartMs = 0;
+    if (source.fd === undefined && /^https?:\/\//i.test(source.media.uri)) {
+      if (initialStartMs <= 0 && pendingInitialStartUri === source.media.uri && pendingInitialStartMs > 0) {
+        initialStartMs = pendingInitialStartMs;
+      }
+    } else {
+      initialStartMs = 0;
+    }
+    clearPendingMpvInitialStartPosition();
+    this.pendingReopenStartSec = initialStartMs > 0 ? initialStartMs / 1000 : 0;
+    this.pendingStartFromOpen = initialStartMs > 0;
+    this.initialStartAppliedMs = -1;
     this.lastMpvErrorPhase = undefined;
     // The page expects a freshly opened local file to start playing; a resume
     // session that must stay paused issues an explicit pause() afterwards.
@@ -507,6 +545,15 @@ export class MpvPlayerEngine implements PlayerEngine {
 
   async seek(positionMs: number): Promise<void> {
     this.requireUsable();
+    if (this.initialStartAppliedMs >= 0) {
+      const appliedMs: number = this.initialStartAppliedMs;
+      this.initialStartAppliedMs = -1;
+      if (Math.abs(positionMs - appliedMs) <= 2000) {
+        this.lastSteadyPosMs = Math.max(0, positionMs);
+        this.hasSteadyPos = true;
+        return;
+      }
+    }
     try {
       this.player.seek(positionMs / 1000);
       this.lastSteadyPosMs = Math.max(0, positionMs);
@@ -540,6 +587,9 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.activeFileInMpv = false;
       this.fileLoaded = false;
       this.seekInProgress = false;
+      this.pendingInitialStartMs = 0;
+      this.pendingStartFromOpen = false;
+      this.initialStartAppliedMs = -1;
       this.publish({ phase: 'stopped', positionMs: 0 });
     } catch (_) {
       this.fail('MPV_STOP_FAILED', 'stop');
@@ -570,6 +620,9 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.activeFileInMpv = false;
     this.fileLoaded = false;
     this.seekInProgress = false;
+    this.pendingInitialStartMs = 0;
+    this.pendingStartFromOpen = false;
+    this.initialStartAppliedMs = -1;
     this.sessionGeneration += 1;
     this.rejectPendingOpen(new Error('MPV_RELEASED'));
     this.player.setSurfaceAttachedListener(undefined);
@@ -617,12 +670,16 @@ export class MpvPlayerEngine implements PlayerEngine {
         this.applyLoopbackBuffer(this.networkBufferMb);
       }
       const startSec: number = this.pendingReopenStartSec;
+      const fromOpen: boolean = this.pendingStartFromOpen;
       this.pendingReopenStartSec = 0;
+      this.pendingStartFromOpen = false;
       if (startSec > 0) {
         this.lastSteadyPosMs = Math.round(startSec * 1000);
         this.hasSteadyPos = true;
+        this.initialStartAppliedMs = fromOpen ? Math.round(startSec * 1000) : -1;
         this.player.open(new Media(uri, { start: startSec }), false);
       } else {
+        this.initialStartAppliedMs = -1;
         this.player.open(new Media(uri), false);
       }
     } catch (_) {

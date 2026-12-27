@@ -61,6 +61,7 @@ export function getDownloadStatus(taskId: string, includeFileBytes: boolean): Pr
 export function getStatus(taskId: string, includeFileBytes?: boolean): TorrentStatus | undefined;
 export function pauseTask(taskId: string): void;
 export function resumeTask(taskId: string): void;
+export function refreshPeers(taskId: string): boolean;
 export function reconnectTask(taskId: string): boolean;
 export function removeTask(taskId: string, deleteFiles: boolean): void;
 export function shutdownSession(): void;

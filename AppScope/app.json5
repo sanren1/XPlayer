@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.xplayer.ohos",
     "vendor": "XPlayer",
-    "versionCode": 10202,
-    "versionName": "1.2.2",
+    "versionCode": 10203,
+    "versionName": "1.2.3",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

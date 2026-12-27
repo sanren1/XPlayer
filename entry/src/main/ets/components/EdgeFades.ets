@@ -16,7 +16,7 @@ export struct EdgeFades {
       }
       Blank().hitTestBehavior(HitTestMode.Transparent)
       if (this.showBottom) {
-        Column().width('100%').height(this.bottomInset + Tokens.fadeEdge)
+        Column().width('100%').height((this.bottomInset + Tokens.fadeEdge) / 2)
           .linearGradient({ direction: GradientDirection.Top, colors: [[Tokens.bg, 0.0], [Tokens.bgClear, 1.0]] }).hitTestBehavior(HitTestMode.Transparent)
       }
     }

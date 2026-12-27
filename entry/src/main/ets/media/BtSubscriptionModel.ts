@@ -9,7 +9,7 @@ export const DEFAULT_XPLAYER_SUBSCRIPTION_NAME: string = 'XPlayer 官方订阅�
 export const CUSTOM_SITE_SUBSCRIPTION_ID: string = '__custom_sites__';
 export const MAX_BT_SUBSCRIPTION_BYTES: number = 1024 * 1024;
 
-export const MOVIE_TV_JSON_SEED_VERSION: number = 5;
+export const MOVIE_TV_JSON_SEED_VERSION: number = 6;
 
 export interface BtJsonMapping {
   readonly itemsPath?: string;
@@ -194,7 +194,6 @@ export const DEFAULT_MOVIE_TV_JSON_RULES: ReadonlyArray<BtSourceRule> = [
     jsonAdapter: 'generic',
     categories: ['movie', 'tv', 'other'],
     searchUrl: 'https://torrents-csv.com/service/search?q={keyword}&size=40',
-    latestUrl: 'https://torrents-csv.com/service/new',
     jsonMapping: {
       itemsPath: 'torrents',
       title: 'name',

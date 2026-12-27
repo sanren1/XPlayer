@@ -5,9 +5,16 @@ import type { MediaItem } from '../../media/MediaItem';
 import torrentNapi from 'libxplayer_torrent.so';
 import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
 import { SavedLocalFolder } from '../../data/LocalFolderModel';
-import { AppPreferences, DEFAULT_PREFERENCES } from '../../data/PreferencesModel';
+import { AppPreferences, DEFAULT_PREFERENCES, MaterialLevelOption } from '../../data/PreferencesModel';
 import { formatSize } from '../../data/MediaInfoModel';
 import { loadTmdbKey, peekTmdbKey } from '../../data/TmdbKey';
+import {
+  clearWatchMark,
+  ensureWatchMarksLoaded,
+  peekWatchMark,
+  peekWatchMarksByCategory,
+  setWatchMark
+} from '../../data/WatchMarkStore';
 import {
   AggregateTab,
   DiscoveryWorkItem,
@@ -24,6 +31,7 @@ import {
 import { fetchBangumiCalendar, fetchBangumiPoster, searchBangumiAnime } from '../../media/BangumiClient';
 import { BangumiCalendarDay, BangumiCalendarEntry } from '../../media/BangumiModel';
 import { BtDownloadManager } from '../../media/BtDownloadManager';
+import { isSearchOnlyGenericJsonRule } from '../../media/BtJsonSourceClient';
 import {
   BtMergedResourceItem,
   BtResourceItem,
@@ -31,7 +39,6 @@ import {
   BtResourceOffer,
   BtSiteId,
   btResourceLocations,
-  collectSubgroups,
   mergeCrossSiteItems
 } from '../../media/BtRssModel';
 import { BtEndpoints, BtSearchResult, BtSourceService } from '../../media/BtSourceService';
@@ -42,14 +49,23 @@ import { displayNameFromUri, LocalFolderRepository, PickedLocalFolder } from '..
 import { CopyTransferView, EMPTY_COPY_TRANSFER, transferActiveCount } from '../../media/TransferCenterModel';
 import { MikanClient } from '../../media/MikanClient';
 import { TmdbClient, TmdbEndpoints } from '../../media/TmdbClient';
-import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, TmdbDiscoveryItem } from '../../media/TmdbModel';
+import {
+  DEFAULT_TMDB_API_BASE,
+  DEFAULT_TMDB_IMAGE_BASE,
+  DiscoveryGenreOption,
+  TMDB_MOVIE_GENRE_OPTIONS,
+  TMDB_TV_GENRE_OPTIONS,
+  TmdbDiscoverSortBy,
+  TmdbDiscoveryItem
+} from '../../media/TmdbModel';
 import { DEFAULT_DMHY_BASE_URL, DEFAULT_MIKAN_BASE_URL, DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
 import { TrackerListService } from '../../media/TrackerListService';
+import { WATCH_MARK_STORAGE_VERSION_KEY, WatchMarkStatus } from '../../media/WatchMarkModel';
 import { Tokens } from '../../theme/Tokens';
 import { Motion } from '../../theme/Motion';
 import { EdgeFades } from '../EdgeFades';
 import { EmptyState } from '../EmptyState';
-import { GlassSurface, ImmersivePressSurface, TouchLightButton } from '../GlassSurface';
+import { canUseMaterial, GlassSurface, immersiveMenuMaterial, ImmersivePressSurface, TouchLightButton } from '../GlassSurface';
 import { InteractiveSegmentBar, SegmentBarItem } from '../common/InteractiveSegmentBar';
 import { LocalTargetSheet } from '../home/LocalTargetSheet';
 import { BtAddLinkDialog, BtManualAction, BtManualSource } from './BtAddLinkDialog';
@@ -61,12 +77,64 @@ import { openAggregateDetail, playOwnedMediaMatch } from './AggregateDetailBridg
 import { BtHomeSection } from '../../data/HomePageModel';
 
 type BtSortMode = 'latest' | 'size' | 'seeders';
-type OwnedFilterMode = 'all' | 'owned';
+type DiscoveryStatusFilter = 'all' | 'owned' | 'want' | 'watched';
+type DiscoverySortMode = 'default' | 'rating';
 type TvBoardMode = 'all' | 'trending' | 'on_the_air';
 type MovieBoardMode = 'all' | 'trending' | 'now_playing';
 
+type BtSourceFilterState = 'ready' | 'need_keyword' | 'failed' | 'empty';
+
+interface BtSourceFilterOption {
+  readonly id: BtSiteId;
+  readonly name: string;
+  readonly count: number;
+  readonly state: BtSourceFilterState;
+}
+
+interface BtResolutionFilterOption {
+  readonly key: string;
+  readonly label: string;
+  readonly count: number;
+}
+
+interface DiscoveryStatusOption {
+  readonly key: DiscoveryStatusFilter;
+  readonly label: string;
+}
+
+interface AnimeRatingOption {
+  readonly value: number;
+  readonly label: string;
+  readonly shortLabel: string;
+}
+
+interface DiscoveryTabCacheEntry {
+  rawDiscoveryItems: Array<TmdbDiscoveryItem>;
+  discoveryItems: Array<DiscoveryWorkItem>;
+  discoveryPage: number;
+  discoveryHasMore: boolean;
+  lastLoadedGenreId: number;
+  lastLoadedSortMode: DiscoverySortMode;
+  boardKey: string;
+}
+
+function tabOrder(tab: AggregateTab): number {
+  if (tab === 'anime') return 0;
+  if (tab === 'tv') return 1;
+  if (tab === 'movie') return 2;
+  return 3;
+}
+
 const HEADER_VP: number = 52;
+const SUB_BAR_TOP_SNAP_VP: number = 36;
+const SUB_BAR_HIDE_MIN_OFFSET_VP: number = 72;
+const SUB_BAR_HIDE_DELTA_VP: number = 56;
+const SUB_BAR_SHOW_DELTA_VP: number = 40;
 const ACTION_PILL_HEIGHT: number = 44;
+const TARGET_GENRE_BATCH: number = 12;
+const MAX_EXTRA_GENRE_PAGES: number = 5;
+const MAX_POSTER_PATH_CACHE: number = 600;
+const DEFERRED_LOADING_MS: number = 180;
 const DMHY_BADGE_BG: string = '#26F59E0B';
 const DMHY_BADGE_TEXT: string = '#D97706';
 const AGGREGATE_TAB_ITEMS: Array<SegmentBarItem> = [
@@ -76,10 +144,27 @@ const AGGREGATE_TAB_ITEMS: Array<SegmentBarItem> = [
   { key: 'other', label: '其他' }
 ];
 const WEEKDAY_IDS: Array<number> = [1, 2, 3, 4, 5, 6, 7];
-const OWNED_FILTER_ITEMS: Array<SegmentBarItem> = [
+const DISCOVERY_STATUS_OPTIONS: Array<DiscoveryStatusOption> = [
   { key: 'all', label: '全部' },
-  { key: 'owned', label: '已有' }
+  { key: 'owned', label: '已有' },
+  { key: 'want', label: '想看' },
+  { key: 'watched', label: '看过' }
 ];
+const ANIME_RATING_OPTIONS: Array<AnimeRatingOption> = [
+  { value: 0, label: '全部', shortLabel: '全部' },
+  { value: 7.5, label: '7.5 分以上', shortLabel: '7.5+' },
+  { value: 8, label: '8.0 分以上', shortLabel: '8.0+' }
+];
+
+function resolutionRank(raw: string): number {
+  const lower: string = raw.trim().toLowerCase();
+  if (lower === '2160p' || lower === '4k') return 0;
+  if (lower === '1080p') return 1;
+  if (lower === '720p') return 2;
+  if (lower === '576p') return 3;
+  if (lower === '480p') return 4;
+  return 5;
+}
 const TV_BOARD_ITEMS: Array<SegmentBarItem> = [
   { key: 'all', label: '全部' },
   { key: 'trending', label: '热播' },
@@ -198,15 +283,19 @@ function formatRelativeDate(ms: number): string {
 struct BtFilterChip {
   @Prop label: string = '';
   @Prop active: boolean = false;
+  @Prop muted: boolean = false;
   onTap: () => void = () => {};
 
   build() {
-    Button(this.label, { type: ButtonType.Capsule }).height(Tokens.touchMin)
+    Button(this.label, { type: ButtonType.Capsule }).height(34)
+      .padding({ left: 13, right: 13 })
       .attributeModifier(new TouchFeedback(this.getUIContext()))
       .fontSize(Tokens.fontCaption)
-      .fontColor(this.active ? Tokens.accent : Tokens.text)
-      .backgroundColor(this.active ? Tokens.accentSoft : Tokens.card)
-      .margin({ right: Tokens.space1, bottom: Tokens.space1 })
+      .fontWeight(this.active ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.active ? Color.White : (this.muted ? Tokens.textSecondary : Tokens.text))
+      .backgroundColor(this.active ? Tokens.accentFill : (this.muted ? '#0C808080' : '#14808080'))
+      .opacity(this.muted ? 0.68 : 1)
+      .margin({ right: Tokens.space2, bottom: Tokens.space2 })
       .accessibilitySelected(this.active)
       .onClick((): void => { this.onTap(); })
   }
@@ -243,7 +332,10 @@ export struct BtBrowseContent {
   @State private activeTab: AggregateTab = 'anime';
   @State private keyword: string = '';
   @State private activeSearchTerm: string = '';
-  @State private ownedFilter: OwnedFilterMode = 'all';
+  @State private discoveryStatusFilter: DiscoveryStatusFilter = 'all';
+  @State private selectedGenreId: number = 0;
+  @State private animeMinRating: number = 0;
+  @State private discoveryFilterOpen: boolean = false;
   @State private selectedWeekday: number = todayWeekdayId();
   @State private tvBoard: TvBoardMode = 'all';
   @State private movieBoard: MovieBoardMode = 'all';
@@ -256,11 +348,16 @@ export struct BtBrowseContent {
   @State private discoveryLoadingMore: boolean = false;
   @State private discoveryHasMore: boolean = false;
   @Provide('ownedSnapshotVersion') private snapshotVersion: number = 0;
+  @Provide('watchMarkVersion') private watchMarkVersion: number = 0;
+  @StorageLink(WATCH_MARK_STORAGE_VERSION_KEY) @Watch('onGlobalWatchMarkChanged') private globalWatchMarkVersion: number = 0;
+  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
+  @State private discoverySortMode: DiscoverySortMode = 'default';
   @State private subBarVisible: boolean = true;
 
   @State private selectedSites: Array<BtSiteId> = [];
   @State private selectedResolutions: Array<string> = [];
-  @State private selectedSubgroups: Array<string> = [];
+  @State private btOnlySeeded: boolean = false;
   @State private items: Array<BtResourceItem> = [];
   @State private sources: Array<BtSourceRule> = [];
   @State private sortMode: BtSortMode = 'latest';
@@ -268,6 +365,10 @@ export struct BtBrowseContent {
   @State private barHeight: number = 0;
   @State private contentAlpha: number = 1;
   @State private contentOffset: number = 0;
+  @State private contentOffsetX: number = 0;
+  @State private activeSlot: number = 0;
+  @State private transitionDir: number = 1;
+  @State private outgoingItems: Array<DiscoveryWorkItem> = [];
   @State private failures: Array<string> = [];
   @State private loading: boolean = false;
   @State private searchProgress: string = '';
@@ -278,9 +379,13 @@ export struct BtBrowseContent {
   private discoveryQueryId: number = 0;
   private lastScrollOffset: number = 0;
   private scrollAccumDelta: number = 0;
+  private btListOriginOffset: number | undefined = undefined;
   private rawDiscoveryItems: Array<TmdbDiscoveryItem> = [];
-  private readonly discoveryScroller: Scroller = new Scroller();
+  private readonly discoveryScrollers: Array<Scroller> = [new Scroller(), new Scroller()];
   private readonly btListScroller: Scroller = new Scroller();
+  private holdOutgoingInActiveSlot: boolean = false;
+  private deferredLoadingTimer: number = -1;
+  private readonly posterPathCache: Map<string, string> = new Map<string, string>();
   private ownedSnapshot: OwnedLibrarySnapshot | undefined = undefined;
   private tmdbClient: TmdbClient | undefined = undefined;
   private tmdbClientKey: string = '';
@@ -299,18 +404,28 @@ export struct BtBrowseContent {
   private bufferDialog: CustomDialogController | undefined;
   private targetDialog: CustomDialogController | undefined;
   private initSessionTimer: number = -1;
+  private lastLoadedGenreId: number = 0;
+  private lastLoadedSortMode: DiscoverySortMode = 'default';
+  private failedSiteIds: Set<BtSiteId> = new Set<BtSiteId>();
+  private cachedMergedRef: Array<BtResourceItem> | undefined = undefined;
+  private cachedMergedList: Array<BtMergedResourceItem> = [];
   private cachedFilteredRef: Array<BtResourceItem> | undefined = undefined;
   private cachedFilteredKey: string = '';
   private cachedFilteredList: Array<BtMergedResourceItem> = [];
   private cachedDiscoveryRef: Array<DiscoveryWorkItem> | undefined = undefined;
   private cachedDiscoveryKey: string = '';
   private cachedDiscoveryList: Array<DiscoveryWorkItem> = [];
+  private readonly discoveryBoardCache: Map<string, DiscoveryTabCacheEntry> = new Map<string, DiscoveryTabCacheEntry>();
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
 
   aboutToAppear(): void {
     this.alive = true;
+    this.watchMarkVersion = this.globalWatchMarkVersion;
     this.barHeight = this.topInset + Tokens.space3 + (this.narrow ? HEADER_VP * 2 + Tokens.space2 : HEADER_VP) + 48;
     const cacheDir: string = this.context().cacheDir;
+    void ensureWatchMarksLoaded(this.context()).then((v: number): void => {
+      if (this.alive) this.watchMarkVersion = v;
+    }).catch((): void => {});
     this.initSessionTimer = setTimeout((): void => {
       this.initSessionTimer = -1;
       if (!this.alive) return;
@@ -373,6 +488,7 @@ export struct BtBrowseContent {
       clearTimeout(this.initSessionTimer);
       this.initSessionTimer = -1;
     }
+    this.clearDeferredLoadingTimer();
     this.queryId += 1;
     this.discoveryQueryId += 1;
     this.filesDialog?.close();
@@ -398,11 +514,12 @@ export struct BtBrowseContent {
     this.subBarVisible = true;
     this.lastScrollOffset = 0;
     this.scrollAccumDelta = 0;
+    this.btListOriginOffset = undefined;
   }
 
   private handleScrollDelta(delta: number, rawOffset: number): void {
     if (!Number.isFinite(delta) || !Number.isFinite(rawOffset)) return;
-    if (rawOffset <= 16) {
+    if (rawOffset <= SUB_BAR_TOP_SNAP_VP) {
       this.lastScrollOffset = Math.max(0, rawOffset);
       this.scrollAccumDelta = 0;
       if (!this.subBarVisible) this.subBarVisible = true;
@@ -414,12 +531,31 @@ export struct BtBrowseContent {
       this.scrollAccumDelta = 0;
     }
     this.scrollAccumDelta += delta;
-    if (delta > 0 && rawOffset > 28 && this.scrollAccumDelta >= 18) {
+    if (delta > 0 && rawOffset > SUB_BAR_HIDE_MIN_OFFSET_VP && this.scrollAccumDelta >= SUB_BAR_HIDE_DELTA_VP) {
       if (this.subBarVisible) this.subBarVisible = false;
       this.scrollAccumDelta = 0;
-    } else if (delta < 0 && this.scrollAccumDelta <= -10) {
+    } else if (delta < 0 && this.scrollAccumDelta <= -SUB_BAR_SHOW_DELTA_VP) {
       if (!this.subBarVisible) this.subBarVisible = true;
       this.scrollAccumDelta = 0;
+    }
+  }
+
+  private onGlobalWatchMarkChanged(): void {
+    this.watchMarkVersion = this.globalWatchMarkVersion;
+  }
+
+  private async updateWorkWatchMark(work: DiscoveryWorkItem, status: WatchMarkStatus | undefined): Promise<void> {
+    try {
+      const nextVersion: number = status === undefined
+        ? await clearWatchMark(this.context(), work.key)
+        : await setWatchMark(this.context(), work, status);
+      if (this.alive) {
+        this.watchMarkVersion = nextVersion;
+      }
+    } catch (_) {
+      if (this.alive) {
+        this.getUIContext().getPromptAction().showToast({ message: '保存标记失败' });
+      }
     }
   }
 
@@ -428,34 +564,225 @@ export struct BtBrowseContent {
       (this.activeTab === 'tv' || this.activeTab === 'movie');
   }
 
+  private usesServerGenreFilter(): boolean {
+    if (this.isBtMode() || this.activeSearchTerm.length > 0) return false;
+    if (this.discoveryStatusFilter !== 'all' && this.discoveryStatusFilter !== 'owned') return false;
+    if (this.activeTab === 'tv') return this.tvBoard === 'all';
+    if (this.activeTab === 'movie') return this.movieBoard === 'all';
+    return false;
+  }
+
+  private currentBoardKey(tab: AggregateTab): string {
+    if (tab === 'anime') return `anime:${this.selectedWeekday}`;
+    if (tab === 'tv') return `tv:${this.tvBoard}`;
+    if (tab === 'movie') return `movie:${this.movieBoard}`;
+    return 'other';
+  }
+
+  private clearDeferredLoadingTimer(): void {
+    if (this.deferredLoadingTimer >= 0) {
+      clearTimeout(this.deferredLoadingTimer);
+      this.deferredLoadingTimer = -1;
+    }
+  }
+
+  private cachePosterPath(cacheKey: string, filePath: string): void {
+    if (this.posterPathCache.has(cacheKey)) {
+      this.posterPathCache.delete(cacheKey);
+    }
+    this.posterPathCache.set(cacheKey, filePath);
+    if (this.posterPathCache.size > MAX_POSTER_PATH_CACHE) {
+      const oldest: IteratorResult<string> = this.posterPathCache.keys().next();
+      if (!oldest.done) {
+        this.posterPathCache.delete(oldest.value);
+      }
+    }
+  }
+
+  private peekPosterPath(cacheKey: string): string | undefined {
+    return this.posterPathCache.get(cacheKey);
+  }
+
+  private tvBoardOrder(mode: TvBoardMode): number {
+    if (mode === 'all') return 0;
+    if (mode === 'trending') return 1;
+    return 2;
+  }
+
+  private movieBoardOrder(mode: MovieBoardMode): number {
+    if (mode === 'all') return 0;
+    if (mode === 'trending') return 1;
+    return 2;
+  }
+
+  private saveCurrentDiscoveryCache(): void {
+    if (this.activeTab === 'other' || this.isBtMode()) return;
+    if (this.activeSearchTerm.length > 0 || this.discoveryLoading || this.failures.length > 0) return;
+    if (this.lastLoadedGenreId !== 0 || this.lastLoadedSortMode !== 'default') return;
+    if (this.discoveryItems.length === 0) return;
+    const key: string = this.currentBoardKey(this.activeTab);
+    this.discoveryBoardCache.set(key, {
+      rawDiscoveryItems: this.rawDiscoveryItems.slice(),
+      discoveryItems: this.discoveryItems.slice(),
+      discoveryPage: this.discoveryPage,
+      discoveryHasMore: this.discoveryHasMore,
+      lastLoadedGenreId: this.lastLoadedGenreId,
+      lastLoadedSortMode: this.lastLoadedSortMode,
+      boardKey: key
+    });
+  }
+
+  private applyCachedBoard(cached: DiscoveryTabCacheEntry): void {
+    this.rawDiscoveryItems = cached.rawDiscoveryItems.slice();
+    this.discoveryItems = cached.discoveryItems.slice();
+    this.discoveryPage = cached.discoveryPage;
+    this.discoveryHasMore = cached.discoveryHasMore;
+    this.lastLoadedGenreId = cached.lastLoadedGenreId;
+    this.lastLoadedSortMode = cached.lastLoadedSortMode;
+    this.discoveryLoading = false;
+    this.discoveryLoadingMore = false;
+    this.failures = [];
+  }
+
+  private scrollContentToTop(): void {
+    try {
+      this.discoveryScrollers[this.activeSlot].scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    } catch (_) {}
+    try {
+      this.btListScroller.scrollToIndex(0, false);
+    } catch (_) {}
+  }
+
+  private beginDiscoveryCrossFade(direction: number, frozenOutgoing?: Array<DiscoveryWorkItem>): void {
+    this.transitionDir = direction >= 0 ? 1 : -1;
+    this.outgoingItems = frozenOutgoing !== undefined ? frozenOutgoing : this.displayedDiscoveryItems().slice();
+    const nextSlot: number = this.activeSlot === 0 ? 1 : 0;
+    this.activeSlot = nextSlot;
+    try {
+      this.discoveryScrollers[nextSlot].scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    } catch (_) {}
+    this.contentAlpha = 1;
+    this.contentOffsetX = 0;
+    this.contentOffset = 0;
+  }
+
+  private discoverySlotTransition(): TransitionEffect {
+    const enter: TransitionEffect = TransitionEffect.OPACITY
+      .animation({ duration: 240, curve: Curve.FastOutSlowIn })
+      .combine(TransitionEffect.translate({ x: this.transitionDir * 16 })
+        .animation({ duration: 240, curve: Curve.FastOutSlowIn }));
+    const exit: TransitionEffect = TransitionEffect.OPACITY
+      .animation({ duration: 190, curve: Curve.EaseOut })
+      .combine(TransitionEffect.translate({ x: -this.transitionDir * 12 })
+        .animation({ duration: 190, curve: Curve.EaseOut }));
+    return TransitionEffect.asymmetric(enter, exit);
+  }
+
+  private slotItems(slot: number): Array<DiscoveryWorkItem> {
+    if (slot !== this.activeSlot || this.holdOutgoingInActiveSlot) {
+      return this.outgoingItems;
+    }
+    return this.displayedDiscoveryItems();
+  }
+
   private switchTab(tab: AggregateTab): void {
     if (tab === this.activeTab) return;
+    const prevTab: AggregateTab = this.activeTab;
+    const wasBtMode: boolean = this.isBtMode();
+    const direction: number = tabOrder(tab) > tabOrder(prevTab) ? 1 : -1;
+    const prevItems: Array<DiscoveryWorkItem> = !wasBtMode ? this.displayedDiscoveryItems().slice() : [];
+    this.saveCurrentDiscoveryCache();
+    this.clearDeferredLoadingTimer();
+    this.holdOutgoingInActiveSlot = false;
+    this.discoveryQueryId += 1;
+    this.queryId += 1;
     this.activeTab = tab;
-    this.ownedFilter = 'all';
+    this.discoveryStatusFilter = 'all';
+    this.selectedGenreId = 0;
+    this.discoverySortMode = 'default';
+    this.animeMinRating = 0;
+    this.discoveryFilterOpen = false;
+    this.lastLoadedGenreId = 0;
+    this.lastLoadedSortMode = 'default';
     this.ownedFileHits = [];
     this.filterOpen = false;
     this.selectedSites = [];
     this.selectedResolutions = [];
-    this.selectedSubgroups = [];
+    this.btOnlySeeded = false;
     this.sortMode = 'latest';
+    this.failures = [];
     this.activeSearchTerm = this.keyword.trim();
     this.resetSubBarScroll();
-    this.changeFilter((): void => {
+
+    const nextIsBtMode: boolean = this.isBtMode();
+    const cached: DiscoveryTabCacheEntry | undefined = this.activeSearchTerm.length === 0 && !nextIsBtMode
+      ? this.discoveryBoardCache.get(this.currentBoardKey(tab))
+      : undefined;
+    if (cached !== undefined) {
+      this.applyCachedBoard(cached);
+      if (!wasBtMode) {
+        this.beginDiscoveryCrossFade(direction, prevItems);
+      } else {
+        this.transitionDir = direction >= 0 ? 1 : -1;
+        this.contentAlpha = 1;
+        this.contentOffsetX = 0;
+        this.contentOffset = 0;
+        this.scrollContentToTop();
+      }
+      return;
+    }
+
+    if (!nextIsBtMode) {
+      if (!wasBtMode && prevItems.length > 0) {
+        this.outgoingItems = prevItems;
+        this.holdOutgoingInActiveSlot = true;
+        this.discoveryLoading = false;
+        this.discoveryLoadingMore = false;
+        this.transitionDir = direction >= 0 ? 1 : -1;
+        this.contentAlpha = 1;
+        this.contentOffsetX = 0;
+        this.contentOffset = 0;
+        void this.loadActiveTab(direction, prevItems);
+        return;
+      }
+      this.rawDiscoveryItems = [];
+      this.discoveryItems = [];
+      this.discoveryPage = 1;
+      this.discoveryHasMore = false;
+      this.discoveryLoading = true;
+      this.discoveryLoadingMore = false;
+      this.transitionDir = direction >= 0 ? 1 : -1;
+      this.contentAlpha = 1;
+      this.contentOffsetX = 0;
+      this.contentOffset = 0;
+      this.scrollContentToTop();
       void this.loadActiveTab();
-    });
+      return;
+    }
+
+    this.transitionDir = direction >= 0 ? 1 : -1;
+    this.contentAlpha = 1;
+    this.contentOffsetX = 0;
+    this.contentOffset = 0;
+    this.scrollContentToTop();
+    void this.loadActiveTab();
   }
 
-  private async loadActiveTab(): Promise<void> {
+  private async loadActiveTab(pendingCrossFadeDir?: number, frozenOutgoing?: Array<DiscoveryWorkItem>): Promise<void> {
+    const expectedTab: AggregateTab = this.activeTab;
+    const expectedQueryId: number = this.discoveryQueryId;
     if (this.activeTab === 'tv' || this.activeTab === 'movie') {
       const key: string | undefined = peekTmdbKey() ?? await loadTmdbKey().catch((): undefined => undefined);
-      if (!this.alive) return;
+      if (!this.alive || this.activeTab !== expectedTab || this.discoveryQueryId !== expectedQueryId) return;
       this.applyTmdbKey(key);
     }
     if (this.isBtMode()) {
+      this.clearDeferredLoadingTimer();
+      this.holdOutgoingInActiveSlot = false;
       await this.query();
       return;
     }
-    await this.loadDiscovery();
+    await this.loadDiscovery(pendingCrossFadeDir, frozenOutgoing);
   }
 
   private handleSearchInput(value: string): void {
@@ -474,13 +801,28 @@ export struct BtBrowseContent {
     void this.loadActiveTab();
   }
 
-  private async loadDiscovery(): Promise<void> {
+  private async loadDiscovery(pendingCrossFadeDir?: number, frozenOutgoing?: Array<DiscoveryWorkItem>): Promise<void> {
     const id: number = ++this.discoveryQueryId;
-    this.discoveryLoading = true;
+    this.clearDeferredLoadingTimer();
+    const hasPendingCrossFade: boolean = pendingCrossFadeDir !== undefined;
+    const crossFadeDir: number = pendingCrossFadeDir ?? 1;
+    const prevItems: Array<DiscoveryWorkItem> = hasPendingCrossFade
+      ? (frozenOutgoing !== undefined ? frozenOutgoing : this.displayedDiscoveryItems().slice())
+      : [];
+    if (hasPendingCrossFade && prevItems.length > 0) {
+      this.outgoingItems = prevItems;
+      this.holdOutgoingInActiveSlot = true;
+      this.discoveryLoading = false;
+      this.deferredLoadingTimer = setTimeout((): void => {
+        this.deferredLoadingTimer = -1;
+        if (!this.alive || this.discoveryQueryId !== id) return;
+        this.discoveryLoading = true;
+      }, DEFERRED_LOADING_MS);
+    } else {
+      this.holdOutgoingInActiveSlot = false;
+      this.discoveryLoading = true;
+    }
     this.discoveryLoadingMore = false;
-    this.discoveryPage = 1;
-    this.discoveryHasMore = false;
-    this.rawDiscoveryItems = [];
     this.failures = [];
     const term: string = this.activeSearchTerm;
     const cacheDir: string = this.context().cacheDir;
@@ -489,35 +831,76 @@ export struct BtBrowseContent {
         if (term.length > 0) {
           const entries: Array<BangumiCalendarEntry> = await searchBangumiAnime(term);
           if (!this.alive || this.discoveryQueryId !== id) return;
+          this.clearDeferredLoadingTimer();
+          this.rawDiscoveryItems = [];
+          this.discoveryPage = 1;
+          this.discoveryHasMore = false;
           this.discoveryItems = entries.map((entry: BangumiCalendarEntry): DiscoveryWorkItem => bangumiEntryToWorkItem(entry));
+          this.discoveryLoading = false;
+          this.holdOutgoingInActiveSlot = false;
+          if (hasPendingCrossFade) {
+            this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+          }
         } else {
           if (this.calendarDays.length === 0) {
             const days: Array<BangumiCalendarDay> = await fetchBangumiCalendar(cacheDir);
             if (!this.alive || this.discoveryQueryId !== id) return;
             this.calendarDays = days;
           }
+          this.clearDeferredLoadingTimer();
+          this.rawDiscoveryItems = [];
+          this.discoveryPage = 1;
+          this.discoveryHasMore = false;
           this.applyAnimeWeekday(this.selectedWeekday);
+          this.discoveryLoading = false;
+          this.holdOutgoingInActiveSlot = false;
+          if (hasPendingCrossFade) {
+            this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+          }
         }
         return;
       }
 
       const client: TmdbClient | undefined = this.tmdbClient;
       if (client === undefined) {
+        this.clearDeferredLoadingTimer();
+        this.rawDiscoveryItems = [];
+        this.discoveryPage = 1;
+        this.discoveryHasMore = false;
         this.discoveryItems = [];
+        this.discoveryLoading = false;
+        this.holdOutgoingInActiveSlot = false;
+        if (hasPendingCrossFade) {
+          this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+        }
         return;
       }
       let rows: Array<TmdbDiscoveryItem> = [];
       let hasMore: boolean = false;
+      const requestGenreId: number = this.selectedGenreId > 0 ? this.selectedGenreId : 0;
+      const requestSortMode: DiscoverySortMode = this.discoverySortMode;
+      const apiSortBy: TmdbDiscoverSortBy = requestSortMode === 'rating' ? 'vote_average.desc' : 'popularity.desc';
       if (this.activeTab === 'tv') {
         if (term.length > 0) {
           rows = await client.searchMedia('tv', term);
         } else if (this.tvBoard === 'all') {
-          const lists: Array<Array<TmdbDiscoveryItem>> = await Promise.all([
-            client.discoverPopular('tv', cacheDir, 1),
-            client.topRated('tv', cacheDir, 1)
-          ]);
-          rows = interleaveDiscoveryItems(lists[0], lists[1]);
-          hasMore = lists[0].length > 0;
+          if (requestGenreId > 0 || requestSortMode === 'rating') {
+            rows = await client.discoverPopular(
+              'tv',
+              cacheDir,
+              1,
+              requestGenreId > 0 ? requestGenreId : undefined,
+              apiSortBy
+            );
+            hasMore = rows.length > 0;
+          } else {
+            const lists: Array<Array<TmdbDiscoveryItem>> = await Promise.all([
+              client.discoverPopular('tv', cacheDir, 1),
+              client.topRated('tv', cacheDir, 1)
+            ]);
+            rows = interleaveDiscoveryItems(lists[0], lists[1]);
+            hasMore = lists[0].length > 0;
+          }
         } else {
           rows = this.tvBoard === 'trending'
             ? await client.trending('tv', cacheDir, 1)
@@ -528,12 +911,23 @@ export struct BtBrowseContent {
         if (term.length > 0) {
           rows = await client.searchMedia('movie', term);
         } else if (this.movieBoard === 'all') {
-          const lists: Array<Array<TmdbDiscoveryItem>> = await Promise.all([
-            client.discoverPopular('movie', cacheDir, 1),
-            client.topRated('movie', cacheDir, 1)
-          ]);
-          rows = interleaveDiscoveryItems(lists[0], lists[1]);
-          hasMore = lists[0].length > 0;
+          if (requestGenreId > 0 || requestSortMode === 'rating') {
+            rows = await client.discoverPopular(
+              'movie',
+              cacheDir,
+              1,
+              requestGenreId > 0 ? requestGenreId : undefined,
+              apiSortBy
+            );
+            hasMore = rows.length > 0;
+          } else {
+            const lists: Array<Array<TmdbDiscoveryItem>> = await Promise.all([
+              client.discoverPopular('movie', cacheDir, 1),
+              client.topRated('movie', cacheDir, 1)
+            ]);
+            rows = interleaveDiscoveryItems(lists[0], lists[1]);
+            hasMore = lists[0].length > 0;
+          }
         } else {
           rows = this.movieBoard === 'trending'
             ? await client.trending('movie', cacheDir, 1)
@@ -542,21 +936,90 @@ export struct BtBrowseContent {
         }
       }
       if (!this.alive || this.discoveryQueryId !== id) return;
+      this.clearDeferredLoadingTimer();
+      const onAllBoard: boolean = term.length === 0 &&
+        ((this.activeTab === 'tv' && this.tvBoard === 'all') ||
+          (this.activeTab === 'movie' && this.movieBoard === 'all'));
+      this.discoveryPage = 1;
+      this.lastLoadedGenreId = onAllBoard ? requestGenreId : 0;
+      this.lastLoadedSortMode = onAllBoard ? requestSortMode : 'default';
       this.rawDiscoveryItems = rows;
       this.discoveryItems = rows.map((row: TmdbDiscoveryItem): DiscoveryWorkItem => tmdbItemToWorkItem(row));
       this.discoveryHasMore = hasMore;
+      this.discoveryLoading = false;
+      this.holdOutgoingInActiveSlot = false;
+      if (hasPendingCrossFade) {
+        this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+      }
     } catch (_) {
       if (this.alive && this.discoveryQueryId === id) {
+        this.clearDeferredLoadingTimer();
         this.rawDiscoveryItems = [];
+        this.discoveryPage = 1;
         this.discoveryItems = [];
         this.discoveryHasMore = false;
         this.failures = [this.activeTab === 'anime' ? 'Bangumi' : 'TMDB'];
+        this.discoveryLoading = false;
+        this.holdOutgoingInActiveSlot = false;
+        if (hasPendingCrossFade) {
+          this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+        }
       }
     } finally {
       if (this.alive && this.discoveryQueryId === id) {
+        this.clearDeferredLoadingTimer();
         this.discoveryLoading = false;
+        this.holdOutgoingInActiveSlot = false;
+        if (this.needsNonAllGenreTopUp()) {
+          void this.loadMoreDiscovery();
+        }
       }
     }
+  }
+
+  private isGenreFilteredDiscovery(): boolean {
+    return this.selectedGenreId > 0 && (this.activeTab === 'tv' || this.activeTab === 'movie');
+  }
+
+  private needsNonAllGenreTopUp(): boolean {
+    if (!this.isPagedDiscoveryBoard() || this.usesServerGenreFilter()) return false;
+    if (!this.isGenreFilteredDiscovery()) return false;
+    if (this.discoveryStatusFilter !== 'all') return false;
+    if (!this.discoveryHasMore || this.discoveryLoading || this.discoveryLoadingMore) return false;
+    return this.displayedDiscoveryItems().length < TARGET_GENRE_BATCH;
+  }
+
+  private async fetchDiscoveryPage(client: TmdbClient, cacheDir: string, page: number): Promise<Array<TmdbDiscoveryItem>> {
+    const nextPage: number = page;
+    const apiSortBy: TmdbDiscoverSortBy = this.discoverySortMode === 'rating' ? 'vote_average.desc' : 'popularity.desc';
+    if (this.activeTab === 'tv') {
+      if (this.tvBoard === 'all') {
+        return client.discoverPopular(
+          'tv',
+          cacheDir,
+          nextPage,
+          this.selectedGenreId > 0 ? this.selectedGenreId : undefined,
+          apiSortBy
+        );
+      }
+      if (this.tvBoard === 'trending') {
+        return client.trending('tv', cacheDir, nextPage);
+      }
+      return client.onTheAir(cacheDir, nextPage);
+    }
+    if (this.movieBoard === 'all') {
+      return client.discoverPopular(
+        'movie',
+        cacheDir,
+        nextPage,
+        this.selectedGenreId > 0 ? this.selectedGenreId : undefined,
+        apiSortBy
+      );
+    }
+    if (this.movieBoard === 'trending') {
+      return client.trending('movie', cacheDir, nextPage);
+    }
+    return client.nowPlaying(cacheDir, nextPage);
   }
 
   private async loadMoreDiscovery(): Promise<void> {
@@ -566,39 +1029,35 @@ export struct BtBrowseContent {
     if (client === undefined) return;
     const id: number = this.discoveryQueryId;
     const cacheDir: string = this.context().cacheDir;
-    const nextPage: number = this.discoveryPage + 1;
+    const genreFiltered: boolean = this.isGenreFilteredDiscovery();
+    const maxPages: number = genreFiltered ? MAX_EXTRA_GENRE_PAGES : 1;
+    const prevVisibleCount: number = this.displayedDiscoveryItems().length;
     this.discoveryLoadingMore = true;
     try {
-      let more: Array<TmdbDiscoveryItem> = [];
-      if (this.activeTab === 'tv') {
-        if (this.tvBoard === 'all') {
-          more = await client.discoverPopular('tv', cacheDir, nextPage);
-        } else if (this.tvBoard === 'trending') {
-          more = await client.trending('tv', cacheDir, nextPage);
-        } else {
-          more = await client.onTheAir(cacheDir, nextPage);
+      for (let step: number = 0; step < maxPages; step++) {
+        const nextPage: number = this.discoveryPage + 1;
+        const more: Array<TmdbDiscoveryItem> = await this.fetchDiscoveryPage(client, cacheDir, nextPage);
+        if (!this.alive || this.discoveryQueryId !== id) return;
+        if (more.length === 0) {
+          this.discoveryHasMore = false;
+          return;
         }
-      } else {
-        if (this.movieBoard === 'all') {
-          more = await client.discoverPopular('movie', cacheDir, nextPage);
-        } else if (this.movieBoard === 'trending') {
-          more = await client.trending('movie', cacheDir, nextPage);
-        } else {
-          more = await client.nowPlaying(cacheDir, nextPage);
+        const prevRawCount: number = this.rawDiscoveryItems.length;
+        const merged: Array<TmdbDiscoveryItem> = mergeDiscoveryItems(this.rawDiscoveryItems, more);
+        this.rawDiscoveryItems = merged;
+        this.discoveryItems = merged.map((row: TmdbDiscoveryItem): DiscoveryWorkItem => tmdbItemToWorkItem(row));
+        this.discoveryPage = nextPage;
+        if (merged.length === prevRawCount) {
+          this.discoveryHasMore = false;
+          return;
         }
-      }
-      if (!this.alive || this.discoveryQueryId !== id) return;
-      if (more.length === 0) {
-        this.discoveryHasMore = false;
-        return;
-      }
-      const prevCount: number = this.rawDiscoveryItems.length;
-      const merged: Array<TmdbDiscoveryItem> = mergeDiscoveryItems(this.rawDiscoveryItems, more);
-      this.rawDiscoveryItems = merged;
-      this.discoveryItems = merged.map((row: TmdbDiscoveryItem): DiscoveryWorkItem => tmdbItemToWorkItem(row));
-      this.discoveryPage = nextPage;
-      if (merged.length === prevCount) {
-        this.discoveryHasMore = false;
+        if (!genreFiltered) {
+          return;
+        }
+        const visibleCount: number = this.displayedDiscoveryItems().length;
+        if (visibleCount - prevVisibleCount >= TARGET_GENRE_BATCH) {
+          return;
+        }
       }
     } catch (_) {
       if (this.alive && this.discoveryQueryId === id) {
@@ -626,28 +1085,249 @@ export struct BtBrowseContent {
     return this.ownedSnapshot.badgeForWork(work);
   }
 
-  private displayedDiscoveryItems(): Array<DiscoveryWorkItem> {
-    const rawDiscovery: Array<DiscoveryWorkItem> = UIUtils.getTarget(this.discoveryItems);
-    const key: string = `${this.ownedFilter}|${this.snapshotVersion}`;
-    if (this.cachedDiscoveryRef === rawDiscovery && this.cachedDiscoveryKey === key) {
-      return this.ownedFilter === 'all' ? this.discoveryItems : this.cachedDiscoveryList;
+  private matchesDiscoveryTerm(work: DiscoveryWorkItem, lowerTerm: string): boolean {
+    if (lowerTerm.length === 0) return true;
+    if (work.title.toLowerCase().includes(lowerTerm)) return true;
+    if (work.originalTitle !== undefined && work.originalTitle.toLowerCase().includes(lowerTerm)) return true;
+    return false;
+  }
+
+  private hasSecondaryDiscoveryFilter(): boolean {
+    if (this.activeTab === 'tv' || this.activeTab === 'movie') {
+      return this.selectedGenreId > 0 || this.discoverySortMode === 'rating';
     }
-    const result: Array<DiscoveryWorkItem> = this.ownedFilter === 'all'
+    if (this.activeTab === 'anime') return this.animeMinRating > 0;
+    return false;
+  }
+
+  private currentGenreOptions(): Array<DiscoveryGenreOption> {
+    if (this.activeTab === 'movie') return TMDB_MOVIE_GENRE_OPTIONS.slice();
+    if (this.activeTab === 'tv') return TMDB_TV_GENRE_OPTIONS.slice();
+    return [];
+  }
+
+  private discoveryGenreLabel(genreId: number): string {
+    const options: ReadonlyArray<DiscoveryGenreOption> = this.currentGenreOptions();
+    for (let i: number = 0; i < options.length; i++) {
+      if (options[i].id === genreId) return options[i].label;
+    }
+    return '题材';
+  }
+
+  private animeRatingShortLabel(value: number): string {
+    for (let i: number = 0; i < ANIME_RATING_OPTIONS.length; i++) {
+      if (ANIME_RATING_OPTIONS[i].value === value) return ANIME_RATING_OPTIONS[i].shortLabel;
+    }
+    return '评分';
+  }
+
+  private discoveryFilterCount(): number {
+    let count: number = 0;
+    if (this.discoveryStatusFilter !== 'all') count += 1;
+    if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.selectedGenreId > 0) count += 1;
+    if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.discoverySortMode === 'rating') count += 1;
+    if (this.activeTab === 'anime' && this.animeMinRating > 0) count += 1;
+    return count;
+  }
+
+  private hasDiscoveryFilters(): boolean {
+    return this.discoveryFilterCount() > 0;
+  }
+
+  private discoveryFilterButtonLabel(): string {
+    const count: number = this.discoveryFilterCount();
+    if (count === 0) return '筛选';
+    if (count > 1) return `筛选 · ${count}`;
+    if (this.discoveryStatusFilter === 'owned') return '已有';
+    if (this.discoveryStatusFilter === 'want') return '想看';
+    if (this.discoveryStatusFilter === 'watched') return '看过';
+    if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.selectedGenreId > 0) {
+      return this.discoveryGenreLabel(this.selectedGenreId);
+    }
+    if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.discoverySortMode === 'rating') {
+      return '按评分';
+    }
+    if (this.activeTab === 'anime' && this.animeMinRating > 0) {
+      return this.animeRatingShortLabel(this.animeMinRating);
+    }
+    return '筛选';
+  }
+
+  private discoveryEmptyTitle(): string {
+    if (this.discoveryStatusFilter === 'want') {
+      return this.hasSecondaryDiscoveryFilter() ? '当前筛选下没有想看的作品' : '还没有标记想看的作品';
+    }
+    if (this.discoveryStatusFilter === 'watched') {
+      return this.hasSecondaryDiscoveryFilter() ? '当前筛选下没有看过的作品' : '还没有标记看过的作品';
+    }
+    if (this.hasDiscoveryFilters()) {
+      return this.discoveryStatusFilter === 'owned' && !this.hasSecondaryDiscoveryFilter()
+        ? '当前列表暂无已有作品'
+        : '当前筛选下没有匹配作品';
+    }
+    return '暂无内容';
+  }
+
+  private selectDiscoveryStatus(status: DiscoveryStatusFilter): void {
+    if (this.discoveryStatusFilter === status) return;
+    const prevStatus: DiscoveryStatusFilter = this.discoveryStatusFilter;
+    this.discoveryStatusFilter = status;
+    this.discoveryFilterOpen = false;
+    const returningFromWatchlist: boolean = (prevStatus === 'want' || prevStatus === 'watched') &&
+      (status === 'all' || status === 'owned');
+    if (returningFromWatchlist && this.usesServerGenreFilter() &&
+      (this.selectedGenreId !== this.lastLoadedGenreId || this.discoverySortMode !== this.lastLoadedSortMode)) {
+      this.resetSubBarScroll();
+      this.changeFilter((): void => {
+        void this.loadDiscovery();
+      });
+    } else {
+      this.changeFilter((): void => {});
+    }
+  }
+
+  private selectGenreFilter(genreId: number): void {
+    if (this.selectedGenreId === genreId) return;
+    const shouldReloadServer: boolean = this.usesServerGenreFilter();
+    this.selectedGenreId = genreId;
+    this.discoveryFilterOpen = false;
+    if (shouldReloadServer) {
+      this.resetSubBarScroll();
+      this.changeFilter((): void => {
+        void this.loadDiscovery();
+      });
+    } else {
+      this.changeFilter((): void => {});
+      if (this.needsNonAllGenreTopUp()) {
+        void this.loadMoreDiscovery();
+      }
+    }
+  }
+
+  private selectDiscoverySort(mode: DiscoverySortMode): void {
+    if (this.discoverySortMode === mode) return;
+    const shouldReloadServer: boolean = this.usesServerGenreFilter();
+    this.discoverySortMode = mode;
+    this.discoveryFilterOpen = false;
+    if (shouldReloadServer) {
+      this.resetSubBarScroll();
+      this.changeFilter((): void => {
+        void this.loadDiscovery();
+      });
+    } else {
+      this.changeFilter((): void => {});
+    }
+  }
+
+  private selectAnimeRating(minRating: number): void {
+    if (this.animeMinRating === minRating) return;
+    this.animeMinRating = minRating;
+    this.discoveryFilterOpen = false;
+    this.changeFilter((): void => {});
+  }
+
+  private resetDiscoveryFilters(): void {
+    const inAllBoard: boolean = this.activeSearchTerm.length === 0 &&
+      ((this.activeTab === 'tv' && this.tvBoard === 'all') ||
+        (this.activeTab === 'movie' && this.movieBoard === 'all'));
+    const shouldReloadServer: boolean =
+      (this.usesServerGenreFilter() && (this.selectedGenreId > 0 || this.discoverySortMode !== 'default')) ||
+      ((this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') &&
+        inAllBoard &&
+        (this.lastLoadedGenreId !== 0 || this.lastLoadedSortMode !== 'default'));
+    this.discoveryStatusFilter = 'all';
+    this.selectedGenreId = 0;
+    this.discoverySortMode = 'default';
+    this.animeMinRating = 0;
+    this.discoveryFilterOpen = false;
+    if (shouldReloadServer) {
+      this.resetSubBarScroll();
+      this.changeFilter((): void => {
+        void this.loadDiscovery();
+      });
+    } else {
+      this.changeFilter((): void => {});
+    }
+  }
+
+  private displayedDiscoveryItems(): Array<DiscoveryWorkItem> {
+    const watchVersion: number = this.watchMarkVersion;
+    if (watchVersion >= 0 && (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched')) {
+      if (this.activeTab === 'other') return [];
+      const marks: Array<DiscoveryWorkItem> = peekWatchMarksByCategory(this.activeTab, this.discoveryStatusFilter);
+      const lowerTerm: string = this.activeSearchTerm.trim().toLowerCase();
+      const filtered: Array<DiscoveryWorkItem> = marks.filter((work: DiscoveryWorkItem): boolean => {
+        if (!this.matchesDiscoveryTerm(work, lowerTerm)) return false;
+        if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.selectedGenreId > 0) {
+          return work.genreIds !== undefined && work.genreIds.includes(this.selectedGenreId);
+        }
+        if (this.activeTab === 'anime' && this.animeMinRating > 0) {
+          return (work.rating ?? 0) >= this.animeMinRating;
+        }
+        return true;
+      });
+      if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.discoverySortMode === 'rating') {
+        return filtered.slice().sort((a: DiscoveryWorkItem, b: DiscoveryWorkItem): number =>
+          (b.rating ?? -1) - (a.rating ?? -1));
+      }
+      return filtered;
+    }
+    const rawDiscovery: Array<DiscoveryWorkItem> = UIUtils.getTarget(this.discoveryItems);
+    const serverSortedRating: boolean = this.usesServerGenreFilter() && this.discoverySortMode === 'rating' &&
+      this.lastLoadedSortMode === 'rating';
+    const sortByRatingClient: boolean = (this.activeTab === 'tv' || this.activeTab === 'movie') &&
+      this.discoverySortMode === 'rating' && !serverSortedRating;
+    const noFilter: boolean = this.discoveryStatusFilter === 'all' && this.selectedGenreId === 0 &&
+      this.animeMinRating === 0 && !sortByRatingClient;
+    const key: string = `${this.activeTab}|${this.discoveryStatusFilter}|${this.selectedGenreId}|${this.animeMinRating}|${this.discoverySortMode}|${this.lastLoadedSortMode}|${this.snapshotVersion}|${this.lastLoadedGenreId}|${this.usesServerGenreFilter() ? '1' : '0'}`;
+    if (this.cachedDiscoveryRef === rawDiscovery && this.cachedDiscoveryKey === key) {
+      return noFilter ? this.discoveryItems : this.cachedDiscoveryList;
+    }
+    const serverFilteredGenre: boolean = this.usesServerGenreFilter() && this.selectedGenreId > 0 &&
+      this.lastLoadedGenreId === this.selectedGenreId;
+    const base: Array<DiscoveryWorkItem> = noFilter
       ? rawDiscovery
-      : rawDiscovery.filter((work: DiscoveryWorkItem): boolean => this.badgeFor(work) !== 'none');
+      : rawDiscovery.filter((work: DiscoveryWorkItem): boolean => {
+          if (this.discoveryStatusFilter === 'owned' && this.badgeFor(work) === 'none') {
+            return false;
+          }
+          if (this.activeTab === 'anime' && this.animeMinRating > 0) {
+            if ((work.rating ?? 0) < this.animeMinRating) return false;
+          }
+          if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.selectedGenreId > 0) {
+            if (serverFilteredGenre) {
+              if (work.genreIds !== undefined && !work.genreIds.includes(this.selectedGenreId)) return false;
+            } else {
+              if (work.genreIds === undefined || !work.genreIds.includes(this.selectedGenreId)) return false;
+            }
+          }
+          return true;
+        });
+    const result: Array<DiscoveryWorkItem> = sortByRatingClient
+      ? base.slice().sort((a: DiscoveryWorkItem, b: DiscoveryWorkItem): number =>
+          (b.rating ?? -1) - (a.rating ?? -1))
+      : base;
     this.cachedDiscoveryRef = rawDiscovery;
     this.cachedDiscoveryKey = key;
     this.cachedDiscoveryList = result;
-    return this.ownedFilter === 'all' ? this.discoveryItems : result;
+    return noFilter ? this.discoveryItems : result;
   }
 
   private async resolvePoster(path: string): Promise<string | undefined> {
     if (this.tmdbClient === undefined) return undefined;
-    return this.tmdbClient.poster(path);
+    const filePath: string | undefined = await this.tmdbClient.poster(path);
+    if (filePath !== undefined && filePath.length > 0) {
+      this.cachePosterPath(`tmdb:${path}`, filePath);
+    }
+    return filePath;
   }
 
   private async resolveRemotePoster(url: string): Promise<string | undefined> {
-    return fetchBangumiPoster(url, this.context().cacheDir);
+    const filePath: string | undefined = await fetchBangumiPoster(url, this.context().cacheDir);
+    if (filePath !== undefined && filePath.length > 0) {
+      this.cachePosterPath(`remote:${url}`, filePath);
+    }
+    return filePath;
   }
 
   private openWorkDetail(work: DiscoveryWorkItem): void {
@@ -664,6 +1344,7 @@ export struct BtBrowseContent {
     this.loading = true;
     this.items = [];
     this.failures = [];
+    this.failedSiteIds = new Set<BtSiteId>();
     this.ownedFileHits = [];
     const term: string = this.keyword.trim();
     const category: BtSourceCategory = this.currentBtCategory();
@@ -690,10 +1371,13 @@ export struct BtBrowseContent {
       );
       if (!this.alive || this.queryId !== id) return;
       this.showSearchBatch(result);
-      this.selectedSites = this.selectedSites.filter((siteId: BtSiteId): boolean =>
-        this.sources.some((rule: BtSourceRule): boolean => rule.id === siteId));
-      const availableSubgroups: Array<string> = collectSubgroups(this.items);
-      this.selectedSubgroups = this.selectedSubgroups.filter((group: string): boolean => availableSubgroups.includes(group));
+      const validSourceIds: Set<BtSiteId> = new Set<BtSiteId>(
+        this.availableBtSources()
+          .filter((opt: BtSourceFilterOption): boolean => opt.state === 'ready')
+          .map((opt: BtSourceFilterOption): BtSiteId => opt.id)
+      );
+      this.selectedSites = this.selectedSites.filter((siteId: BtSiteId): boolean => validSourceIds.has(siteId));
+      this.pruneIncompatibleBtFilters();
     } catch (_) {
       if (this.alive && this.queryId === id) this.failures = ['数据源'];
     } finally {
@@ -704,6 +1388,7 @@ export struct BtBrowseContent {
   private showSearchBatch(result: BtSearchResult): void {
     this.items = result.items;
     this.sources = result.sources;
+    this.failedSiteIds = new Set<BtSiteId>(result.failedSites);
     this.failures = result.failedSites.map((site: BtSiteId): string =>
       result.sources.find((rule: BtSourceRule): boolean => rule.id === site)?.name ?? '数据源');
   }
@@ -940,21 +1625,140 @@ export struct BtBrowseContent {
     return list.includes(value) ? list.filter((entry: string): boolean => entry !== value) : list.concat([value]);
   }
 
+  private mergedBtItems(): Array<BtMergedResourceItem> {
+    const rawItems: Array<BtResourceItem> = UIUtils.getTarget(this.items);
+    if (this.cachedMergedRef === rawItems) {
+      return this.cachedMergedList;
+    }
+    const sortedRaw: Array<BtResourceItem> = rawItems.slice().sort(
+      (a: BtResourceItem, b: BtResourceItem): number => (b.pubDateMs ?? 0) - (a.pubDateMs ?? 0)
+    );
+    const merged: Array<BtMergedResourceItem> = mergeCrossSiteItems(sortedRaw);
+    this.cachedMergedRef = rawItems;
+    this.cachedMergedList = merged;
+    return merged;
+  }
+
+  private btSourceOptionLabel(opt: BtSourceFilterOption): string {
+    if (opt.state === 'ready') return `${opt.name} (${opt.count})`;
+    if (opt.state === 'failed') return `${opt.name} (失败)`;
+    if (opt.state === 'need_keyword') return `${opt.name} (需搜索)`;
+    return `${opt.name} (0)`;
+  }
+
+  private availableBtSources(): Array<BtSourceFilterOption> {
+    const merged: Array<BtMergedResourceItem> = this.mergedBtItems();
+    const counts: Map<BtSiteId, number> = new Map<BtSiteId, number>();
+    const names: Map<BtSiteId, string> = new Map<BtSiteId, string>();
+    const isEmptyKeyword: boolean = this.keyword.trim().length === 0;
+    for (let i: number = 0; i < this.sources.length; i++) {
+      names.set(this.sources[i].id, this.sources[i].name);
+    }
+    for (let i: number = 0; i < merged.length; i++) {
+      const offers: Array<BtResourceOffer> = merged[i].offers;
+      const seenInItem: Set<BtSiteId> = new Set<BtSiteId>();
+      for (let j: number = 0; j < offers.length; j++) {
+        const offer: BtResourceOffer = offers[j];
+        if (seenInItem.has(offer.sourceId)) continue;
+        seenInItem.add(offer.sourceId);
+        counts.set(offer.sourceId, (counts.get(offer.sourceId) ?? 0) + 1);
+        if (!names.has(offer.sourceId)) {
+          names.set(offer.sourceId, offer.sourceName);
+        }
+      }
+    }
+    const ready: Array<BtSourceFilterOption> = [];
+    const others: Array<BtSourceFilterOption> = [];
+    for (let i: number = 0; i < this.sources.length; i++) {
+      const rule: BtSourceRule = this.sources[i];
+      const count: number = counts.get(rule.id) ?? 0;
+      counts.delete(rule.id);
+      let state: BtSourceFilterState = 'empty';
+      if (count > 0) {
+        state = 'ready';
+      } else if (this.failedSiteIds.has(rule.id)) {
+        state = 'failed';
+      } else if (isEmptyKeyword && isSearchOnlyGenericJsonRule(rule)) {
+        state = 'need_keyword';
+      }
+      const opt: BtSourceFilterOption = { id: rule.id, name: rule.name, count, state };
+      if (state === 'ready') ready.push(opt);
+      else others.push(opt);
+    }
+    counts.forEach((count: number, id: BtSiteId): void => {
+      if (count > 0) {
+        ready.push({ id, name: names.get(id) ?? id, count, state: 'ready' });
+      }
+    });
+    return ready.concat(others);
+  }
+
+  private siteFilteredBtItems(): Array<BtMergedResourceItem> {
+    const merged: Array<BtMergedResourceItem> = this.mergedBtItems();
+    if (this.selectedSites.length === 0) return merged;
+    return merged.filter((item: BtMergedResourceItem): boolean =>
+      item.offers.some((offer: BtResourceOffer): boolean => this.selectedSites.includes(offer.sourceId)));
+  }
+
+  private availableBtResolutions(): Array<BtResolutionFilterOption> {
+    const subset: Array<BtMergedResourceItem> = this.siteFilteredBtItems();
+    const counts: Map<string, number> = new Map<string, number>();
+    for (let i: number = 0; i < subset.length; i++) {
+      const res: string | undefined = subset[i].resolution;
+      if (res === undefined) continue;
+      const trimmed: string = res.trim();
+      if (trimmed.length === 0) continue;
+      counts.set(trimmed, (counts.get(trimmed) ?? 0) + 1);
+    }
+    const out: Array<BtResolutionFilterOption> = [];
+    counts.forEach((count: number, key: string): void => {
+      if (count > 0) {
+        out.push({ key, label: key, count });
+      }
+    });
+    out.sort((a: BtResolutionFilterOption, b: BtResolutionFilterOption): number => {
+      const rankDiff: number = resolutionRank(a.key) - resolutionRank(b.key);
+      if (rankDiff !== 0) return rankDiff;
+      return a.label.localeCompare(b.label);
+    });
+    return out;
+  }
+
+  private hasBtSeededMix(): boolean {
+    const subset: Array<BtMergedResourceItem> = this.siteFilteredBtItems();
+    let hasSeeded: boolean = false;
+    let hasUnseeded: boolean = false;
+    for (let i: number = 0; i < subset.length; i++) {
+      const seeders: number | undefined = subset[i].seeders;
+      if (seeders !== undefined && seeders > 0) hasSeeded = true;
+      else hasUnseeded = true;
+      if (hasSeeded && hasUnseeded) return true;
+    }
+    return false;
+  }
+
+  private pruneIncompatibleBtFilters(): void {
+    const validResolutions: Set<string> = new Set<string>(
+      this.availableBtResolutions().map((opt: BtResolutionFilterOption): string => opt.key)
+    );
+    this.selectedResolutions = this.selectedResolutions.filter((res: string): boolean => validResolutions.has(res));
+    if (!this.hasBtSeededMix()) {
+      this.btOnlySeeded = false;
+    }
+  }
+
   private filteredItems(): Array<BtMergedResourceItem> {
     const rawItems: Array<BtResourceItem> = UIUtils.getTarget(this.items);
-    const key: string = `${this.selectedSites.join('\u0001')}|${this.selectedResolutions.join('\u0001')}|${this.selectedSubgroups.join('\u0001')}|${this.sortMode}`;
+    const key: string = `${this.selectedSites.join('\u0001')}|${this.selectedResolutions.join('\u0001')}|${this.btOnlySeeded ? '1' : '0'}|${this.sortMode}`;
     if (this.cachedFilteredRef === rawItems && this.cachedFilteredKey === key) {
       return this.cachedFilteredList;
     }
-    const raw: Array<BtResourceItem> = rawItems.filter((item: BtResourceItem): boolean =>
-      (this.selectedResolutions.length === 0 ||
-        (item.resolution !== undefined && this.selectedResolutions.includes(item.resolution))) &&
-      (this.selectedSubgroups.length === 0 ||
-        (item.subgroup !== undefined && this.selectedSubgroups.includes(item.subgroup)))
-    ).sort((a: BtResourceItem, b: BtResourceItem): number => (b.pubDateMs ?? 0) - (a.pubDateMs ?? 0));
-    const items: Array<BtMergedResourceItem> = mergeCrossSiteItems(raw)
-      .filter((item: BtMergedResourceItem): boolean => this.selectedSites.length === 0 ||
-        item.offers.some((offer: BtResourceOffer): boolean => this.selectedSites.includes(offer.sourceId)));
+    const items: Array<BtMergedResourceItem> = this.siteFilteredBtItems().filter(
+      (item: BtMergedResourceItem): boolean =>
+        (this.selectedResolutions.length === 0 ||
+          (item.resolution !== undefined && this.selectedResolutions.includes(item.resolution.trim()))) &&
+        (!this.btOnlySeeded || (item.seeders ?? 0) > 0)
+    );
     if (this.sortMode === 'size') {
       items.sort((a: BtMergedResourceItem, b: BtMergedResourceItem): number => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
     } else if (this.sortMode === 'seeders') {
@@ -979,14 +1783,26 @@ export struct BtBrowseContent {
 
   private hasFilters(): boolean {
     return this.selectedSites.length > 0 || this.selectedResolutions.length > 0 ||
-      this.selectedSubgroups.length > 0 || this.sortMode !== 'latest';
+      this.btOnlySeeded || this.sortMode !== 'latest';
   }
 
   private resetFilters(): void {
     this.selectedSites = [];
     this.selectedResolutions = [];
-    this.selectedSubgroups = [];
+    this.btOnlySeeded = false;
     this.sortMode = 'latest';
+  }
+
+  private btFilterCount(): number {
+    let count: number = this.selectedSites.length + this.selectedResolutions.length;
+    if (this.btOnlySeeded) count += 1;
+    if (this.sortMode !== 'latest') count += 1;
+    return count;
+  }
+
+  private btFilterButtonLabel(): string {
+    const count: number = this.btFilterCount();
+    return count > 0 ? `筛选 · ${count}` : '筛选';
   }
 
   private searchPlaceholder(): string {
@@ -998,51 +1814,78 @@ export struct BtBrowseContent {
 
   private changeFilter(change: () => void): void {
     change();
-    this.contentAlpha = 0;
-    this.contentOffset = 12;
+    this.contentAlpha = 0.78;
+    this.contentOffsetX = 0;
+    this.contentOffset = 6;
     this.getUIContext().animateTo({ duration: Motion.fadeFast, curve: Curve.EaseOut }, (): void => { this.contentAlpha = 1; });
     this.getUIContext().animateTo({ curve: Motion.springList }, (): void => { this.contentOffset = 0; });
   }
 
   @Builder private filterLabel(label: string) {
-    Text(label).fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).width('100%')
+    Text(label)
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(Tokens.textSecondary)
+      .width('100%')
+      .margin({ top: 4 })
   }
 
   @Builder private filterPopup() {
-    GlassSurface({ radius: Tokens.radiusL, translucent: true }) {
+    GlassSurface({ radius: Tokens.radiusL, inPopup: true }) {
       Scroll() {
         Column({ space: Tokens.space2 }) {
-          this.filterLabel('数据源')
-          Flex({ wrap: FlexWrap.Wrap }) {
-            BtFilterChip({ label: '全部', active: this.selectedSites.length === 0,
-              onTap: (): void => { if (this.selectedSites.length > 0) this.changeFilter((): void => { this.selectedSites = []; }); } })
-            ForEach(this.sources, (rule: BtSourceRule) => {
-              BtFilterChip({ label: rule.name, active: this.selectedSites.includes(rule.id),
-                onTap: (): void => this.changeFilter((): void => { this.selectedSites = this.toggleFilterValue(this.selectedSites, rule.id); }) })
-            }, (rule: BtSourceRule): string => rule.id + (this.selectedSites.includes(rule.id) ? ':1' : ':0'))
-          }.width('100%')
-          this.filterLabel('画质')
-          Flex({ wrap: FlexWrap.Wrap }) {
-            BtFilterChip({ label: '全部', active: this.selectedResolutions.length === 0,
-              onTap: (): void => { if (this.selectedResolutions.length > 0) this.changeFilter((): void => { this.selectedResolutions = []; }); } })
-            ForEach(['2160p', '1080p', '720p'], (resolution: string) => {
-              BtFilterChip({ label: resolution, active: this.selectedResolutions.includes(resolution),
-                onTap: (): void => this.changeFilter((): void => {
-                  this.selectedResolutions = this.toggleFilterValue(this.selectedResolutions, resolution);
-                }) })
-            }, (resolution: string): string => resolution + (this.selectedResolutions.includes(resolution) ? ':1' : ':0'))
-          }.width('100%')
-          this.filterLabel('字幕组')
-          Flex({ wrap: FlexWrap.Wrap }) {
-            BtFilterChip({ label: '全部', active: this.selectedSubgroups.length === 0,
-              onTap: (): void => { if (this.selectedSubgroups.length > 0) this.changeFilter((): void => { this.selectedSubgroups = []; }); } })
-            ForEach(collectSubgroups(this.items), (group: string) => {
-              BtFilterChip({ label: group, active: this.selectedSubgroups.includes(group),
-                onTap: (): void => this.changeFilter((): void => {
-                  this.selectedSubgroups = this.toggleFilterValue(this.selectedSubgroups, group);
-                }) })
-            }, (group: string): string => group + (this.selectedSubgroups.includes(group) ? ':1' : ':0'))
-          }.width('100%')
+          if (this.availableBtSources().length > 0) {
+            this.filterLabel('数据源')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              BtFilterChip({ label: '全部', active: this.selectedSites.length === 0,
+                onTap: (): void => {
+                  if (this.selectedSites.length > 0) {
+                    this.changeFilter((): void => {
+                      this.selectedSites = [];
+                      this.pruneIncompatibleBtFilters();
+                    });
+                  }
+                } })
+              ForEach(this.availableBtSources(), (opt: BtSourceFilterOption) => {
+                BtFilterChip({ label: this.btSourceOptionLabel(opt), active: this.selectedSites.includes(opt.id),
+                  muted: opt.state !== 'ready',
+                  onTap: (): void => {
+                    if (opt.state === 'ready') {
+                      this.changeFilter((): void => {
+                        this.selectedSites = this.toggleFilterValue(this.selectedSites, opt.id);
+                        this.pruneIncompatibleBtFilters();
+                      });
+                    } else if (opt.state === 'need_keyword') {
+                      this.getUIContext().getPromptAction().showToast({ message: '输入关键词后即可搜索该数据源' });
+                    } else if (opt.state === 'failed') {
+                      this.getUIContext().getPromptAction().showToast({ message: '该数据源本次连接失败，可点击重试' });
+                    } else {
+                      this.getUIContext().getPromptAction().showToast({ message: '该数据源本次无匹配结果' });
+                    }
+                  } })
+              }, (opt: BtSourceFilterOption): string => `${opt.id}:${opt.state}:${opt.count}:${this.selectedSites.includes(opt.id) ? '1' : '0'}`)
+            }.width('100%')
+          }
+          if (this.availableBtResolutions().length > 0) {
+            this.filterLabel('画质')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              BtFilterChip({ label: '全部', active: this.selectedResolutions.length === 0,
+                onTap: (): void => { if (this.selectedResolutions.length > 0) this.changeFilter((): void => { this.selectedResolutions = []; }); } })
+              ForEach(this.availableBtResolutions(), (opt: BtResolutionFilterOption) => {
+                BtFilterChip({ label: `${opt.label} (${opt.count})`, active: this.selectedResolutions.includes(opt.key),
+                  onTap: (): void => this.changeFilter((): void => {
+                    this.selectedResolutions = this.toggleFilterValue(this.selectedResolutions, opt.key);
+                  }) })
+              }, (opt: BtResolutionFilterOption): string => `${opt.key}:${opt.count}:${this.selectedResolutions.includes(opt.key) ? '1' : '0'}`)
+            }.width('100%')
+          }
+          if (this.hasBtSeededMix()) {
+            this.filterLabel('做种')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              BtFilterChip({ label: '仅看有种', active: this.btOnlySeeded,
+                onTap: (): void => this.changeFilter((): void => { this.btOnlySeeded = !this.btOnlySeeded; }) })
+            }.width('100%')
+          }
           this.filterLabel('排序')
           Flex({ wrap: FlexWrap.Wrap }) {
             BtFilterChip({ label: '最新', active: this.sortMode === 'latest',
@@ -1052,13 +1895,171 @@ export struct BtBrowseContent {
             BtFilterChip({ label: '做种数', active: this.sortMode === 'seeders',
               onTap: (): void => { if (this.sortMode !== 'seeders') this.changeFilter((): void => { this.sortMode = 'seeders'; }); } })
           }.width('100%')
-          Row({ space: Tokens.space2 }) {
-            BtFilterChip({ label: '重置筛选', active: false,
-              onTap: (): void => this.changeFilter((): void => this.resetFilters()) })
-          }.width('100%')
-        }.width('100%').padding(Tokens.space3)
+          Divider().color(Tokens.separator).margin({ top: 4, bottom: 2 })
+          Row() {
+            Button('重置筛选', { type: ButtonType.Capsule })
+              .height(34)
+              .padding({ left: 16, right: 16 })
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.hasFilters() ? Tokens.accent : Tokens.textSecondary)
+              .backgroundColor(this.hasFilters() ? Tokens.accentSoft : '#0E808080')
+              .enabled(this.hasFilters())
+              .opacity(this.hasFilters() ? 1 : 0.72)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .onClick((): void => this.changeFilter((): void => this.resetFilters()))
+          }.width('100%').justifyContent(FlexAlign.End)
+        }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: 14, bottom: 14 })
       }.width('100%').align(Alignment.Top).constraintSize({ maxHeight: 460 })
     }
+  }
+
+  @Builder private discoveryFilterPopup() {
+    GlassSurface({ radius: Tokens.radiusL, inPopup: true }) {
+      Scroll() {
+        Column({ space: Tokens.space2 }) {
+          this.filterLabel('状态')
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(DISCOVERY_STATUS_OPTIONS, (opt: DiscoveryStatusOption) => {
+              BtFilterChip({
+                label: opt.label,
+                active: this.discoveryStatusFilter === opt.key,
+                onTap: (): void => this.selectDiscoveryStatus(opt.key)
+              })
+            }, (opt: DiscoveryStatusOption): string => `${opt.key}:${this.discoveryStatusFilter === opt.key ? '1' : '0'}`)
+          }.width('100%')
+          if (this.activeTab === 'movie' || this.activeTab === 'tv') {
+            this.filterLabel('题材')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              BtFilterChip({
+                label: '全部',
+                active: this.selectedGenreId === 0,
+                onTap: (): void => this.selectGenreFilter(0)
+              })
+              ForEach(this.currentGenreOptions(), (genre: DiscoveryGenreOption) => {
+                BtFilterChip({
+                  label: genre.label,
+                  active: this.selectedGenreId === genre.id,
+                  onTap: (): void => this.selectGenreFilter(genre.id)
+                })
+              }, (genre: DiscoveryGenreOption): string => `${genre.id}:${this.selectedGenreId === genre.id ? '1' : '0'}`)
+            }.width('100%')
+            this.filterLabel('排序')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              BtFilterChip({
+                label: '默认',
+                active: this.discoverySortMode === 'default',
+                onTap: (): void => this.selectDiscoverySort('default')
+              })
+              BtFilterChip({
+                label: '评分最高',
+                active: this.discoverySortMode === 'rating',
+                onTap: (): void => this.selectDiscoverySort('rating')
+              })
+            }.width('100%')
+          } else if (this.activeTab === 'anime') {
+            this.filterLabel('评分')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(ANIME_RATING_OPTIONS, (opt: AnimeRatingOption) => {
+                BtFilterChip({
+                  label: opt.label,
+                  active: this.animeMinRating === opt.value,
+                  onTap: (): void => this.selectAnimeRating(opt.value)
+                })
+              }, (opt: AnimeRatingOption): string => `${opt.value}:${this.animeMinRating === opt.value ? '1' : '0'}`)
+            }.width('100%')
+          }
+          Divider().color(Tokens.separator).margin({ top: 4, bottom: 2 })
+          Row() {
+            Button('重置筛选', { type: ButtonType.Capsule })
+              .height(34)
+              .padding({ left: 16, right: 16 })
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.hasDiscoveryFilters() ? Tokens.accent : Tokens.textSecondary)
+              .backgroundColor(this.hasDiscoveryFilters() ? Tokens.accentSoft : '#0E808080')
+              .enabled(this.hasDiscoveryFilters())
+              .opacity(this.hasDiscoveryFilters() ? 1 : 0.72)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .onClick((): void => this.resetDiscoveryFilters())
+          }.width('100%').justifyContent(FlexAlign.End)
+        }.width('100%').padding({ left: Tokens.space4, right: Tokens.space4, top: 14, bottom: 14 })
+      }.width('100%').align(Alignment.Top).constraintSize({ maxHeight: 460 })
+    }
+  }
+
+  @Builder private btFilterButton() {
+    Row() {
+      TouchLightButton({
+        fixedHeight: 40,
+        horizontalPadding: 14,
+        a11yLabel: '高级筛选',
+        onTap: (): void => { this.filterOpen = !this.filterOpen; }
+      }) {
+        Row({ space: Tokens.space1 }) {
+          Text(this.btFilterButtonLabel())
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.hasFilters() ? Tokens.accent : Tokens.text)
+            .maxLines(1)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(12)
+            .fontColor([this.hasFilters() ? Tokens.accent : Tokens.textSecondary])
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+    }
+    .bindPopup(this.filterOpen, {
+      builder: this.filterPopup,
+      placement: Placement.BottomRight,
+      width: this.narrow ? 300 : 360,
+      radius: Tokens.radiusL,
+      enableArrow: false,
+      autoCancel: true,
+      systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
+      popupColor: canUseMaterial(this.materialEnabled, this.materialLevel) ? undefined : Tokens.surface,
+      backgroundBlurStyle: canUseMaterial(this.materialEnabled, this.materialLevel) ? undefined : BlurStyle.NONE,
+      transition: TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+        .combine(TransitionEffect.translate({ y: -8 }).animation({ curve: Motion.springPanel })),
+      onStateChange: (event: PopupStateChangeParam): void => { if (!event.isVisible) this.filterOpen = false; }
+    })
+  }
+
+  @Builder private discoveryFilterButton() {
+    Row() {
+      TouchLightButton({
+        fixedHeight: 40,
+        horizontalPadding: 14,
+        a11yLabel: '筛选',
+        onTap: (): void => { this.discoveryFilterOpen = !this.discoveryFilterOpen; }
+      }) {
+        Row({ space: Tokens.space1 }) {
+          Text(this.discoveryFilterButtonLabel())
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.hasDiscoveryFilters() ? Tokens.accent : Tokens.text)
+            .maxLines(1)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(12)
+            .fontColor([this.hasDiscoveryFilters() ? Tokens.accent : Tokens.textSecondary])
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+    }
+    .bindPopup(this.discoveryFilterOpen, {
+      builder: this.discoveryFilterPopup,
+      placement: Placement.BottomRight,
+      width: this.narrow ? 300 : 340,
+      radius: Tokens.radiusL,
+      enableArrow: false,
+      autoCancel: true,
+      systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel),
+      popupColor: canUseMaterial(this.materialEnabled, this.materialLevel) ? undefined : Tokens.surface,
+      backgroundBlurStyle: canUseMaterial(this.materialEnabled, this.materialLevel) ? undefined : BlurStyle.NONE,
+      transition: TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
+        .combine(TransitionEffect.translate({ y: -8 }).animation({ curve: Motion.springPanel })),
+      onStateChange: (event: PopupStateChangeParam): void => { if (!event.isVisible) this.discoveryFilterOpen = false; }
+    })
   }
 
   @Builder private categorySegment() {
@@ -1084,20 +2085,6 @@ export struct BtBrowseContent {
           .maxLength(120).accessibilityText(this.searchPlaceholder())
           .onChange((value: string): void => this.handleSearchInput(value))
           .onSubmit((): void => this.submitSearch())
-        if (this.isBtMode()) {
-          Button('筛选', { type: ButtonType.Capsule }).height(38).fontSize(Tokens.fontCaption)
-            .padding({ left: this.narrow ? 10 : 14, right: this.narrow ? 10 : 14 }).flexShrink(0)
-            .fontColor(this.hasFilters() ? Tokens.accent : Tokens.text)
-            .backgroundColor(this.hasFilters() ? Tokens.accentSoft : Color.Transparent)
-            .accessibilityText('高级筛选').onClick((): void => { this.filterOpen = !this.filterOpen; })
-            .bindPopup(this.filterOpen, {
-              builder: this.filterPopup, placement: Placement.BottomRight, width: this.narrow ? 300 : 360,
-              enableArrow: false, autoCancel: true, popupColor: Color.Transparent,
-              transition: TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
-                .combine(TransitionEffect.translate({ y: -8 }).animation({ curve: Motion.springPanel })),
-              onStateChange: (event: PopupStateChangeParam): void => { if (!event.isVisible) this.filterOpen = false; }
-            })
-        }
         Button('搜索', { type: ButtonType.Capsule }).height(38).fontSize(Tokens.fontCaption)
           .padding({ left: this.narrow ? 10 : 14, right: this.narrow ? 10 : 14 }).flexShrink(0)
           .fontColor(Color.White).backgroundColor(Tokens.accentFill).onClick((): void => this.submitSearch())
@@ -1325,20 +2312,6 @@ export struct BtBrowseContent {
     }));
   }
 
-  @Builder private ownedToggle() {
-    InteractiveSegmentBar({
-      items: OWNED_FILTER_ITEMS,
-      selectedKey: this.ownedFilter,
-      fitWidth: true,
-      itemHeight: 34,
-      itemPaddingH: 12,
-      fontSize: Tokens.fontCaption,
-      onSelect: (key: string): void => {
-        this.ownedFilter = key === 'owned' ? 'owned' : 'all';
-      }
-    })
-  }
-
   @Builder private weekdaySegment() {
     InteractiveSegmentBar({
       items: this.weekdayItems(),
@@ -1350,8 +2323,16 @@ export struct BtBrowseContent {
       onSelect: (key: string): void => {
         const day: number = Number(key);
         if (Number.isInteger(day) && day >= 1 && day <= 7) {
+          const leavingWatchlist: boolean = this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched';
+          if (day === this.selectedWeekday && !leavingWatchlist) return;
+          const dir: number = day >= this.selectedWeekday ? 1 : -1;
+          const prevItems: Array<DiscoveryWorkItem> = this.displayedDiscoveryItems().slice();
           this.resetSubBarScroll();
+          if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
+            this.discoveryStatusFilter = 'all';
+          }
           this.applyAnimeWeekday(day);
+          this.beginDiscoveryCrossFade(dir, prevItems);
         }
       }
     })
@@ -1367,11 +2348,42 @@ export struct BtBrowseContent {
       fontSize: Tokens.fontCaption,
       onSelect: (key: string): void => {
         const mode: TvBoardMode = parseTvBoardMode(key);
-        if (this.tvBoard !== mode) {
-          this.tvBoard = mode;
-          this.resetSubBarScroll();
-          void this.loadDiscovery();
+        const leavingWatchlist: boolean = this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched';
+        const boardChanged: boolean = this.tvBoard !== mode;
+        const needReload: boolean = boardChanged ||
+          (leavingWatchlist && mode === 'all' &&
+            (this.selectedGenreId !== this.lastLoadedGenreId || this.discoverySortMode !== this.lastLoadedSortMode));
+        if (!boardChanged && !leavingWatchlist) return;
+        const dir: number = boardChanged ? (this.tvBoardOrder(mode) > this.tvBoardOrder(this.tvBoard) ? 1 : -1) : 1;
+        const prevItems: Array<DiscoveryWorkItem> = this.displayedDiscoveryItems().slice();
+        if (boardChanged) {
+          this.saveCurrentDiscoveryCache();
         }
+        if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
+          this.discoveryStatusFilter = 'all';
+        }
+        this.resetSubBarScroll();
+        if (!needReload) {
+          this.beginDiscoveryCrossFade(dir, prevItems);
+          return;
+        }
+        this.tvBoard = mode;
+        const cacheKey: string = this.currentBoardKey('tv');
+        const canUseCache: boolean = this.activeSearchTerm.length === 0 &&
+          this.selectedGenreId === 0 &&
+          this.discoverySortMode === 'default';
+        const cached: DiscoveryTabCacheEntry | undefined = canUseCache
+          ? this.discoveryBoardCache.get(cacheKey)
+          : undefined;
+        if (cached !== undefined) {
+          this.discoveryQueryId += 1;
+          this.clearDeferredLoadingTimer();
+          this.holdOutgoingInActiveSlot = false;
+          this.applyCachedBoard(cached);
+          this.beginDiscoveryCrossFade(dir, prevItems);
+          return;
+        }
+        void this.loadDiscovery(dir, prevItems);
       }
     })
   }
@@ -1386,11 +2398,42 @@ export struct BtBrowseContent {
       fontSize: Tokens.fontCaption,
       onSelect: (key: string): void => {
         const mode: MovieBoardMode = parseMovieBoardMode(key);
-        if (this.movieBoard !== mode) {
-          this.movieBoard = mode;
-          this.resetSubBarScroll();
-          void this.loadDiscovery();
+        const leavingWatchlist: boolean = this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched';
+        const boardChanged: boolean = this.movieBoard !== mode;
+        const needReload: boolean = boardChanged ||
+          (leavingWatchlist && mode === 'all' &&
+            (this.selectedGenreId !== this.lastLoadedGenreId || this.discoverySortMode !== this.lastLoadedSortMode));
+        if (!boardChanged && !leavingWatchlist) return;
+        const dir: number = boardChanged ? (this.movieBoardOrder(mode) > this.movieBoardOrder(this.movieBoard) ? 1 : -1) : 1;
+        const prevItems: Array<DiscoveryWorkItem> = this.displayedDiscoveryItems().slice();
+        if (boardChanged) {
+          this.saveCurrentDiscoveryCache();
         }
+        if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
+          this.discoveryStatusFilter = 'all';
+        }
+        this.resetSubBarScroll();
+        if (!needReload) {
+          this.beginDiscoveryCrossFade(dir, prevItems);
+          return;
+        }
+        this.movieBoard = mode;
+        const cacheKey: string = this.currentBoardKey('movie');
+        const canUseCache: boolean = this.activeSearchTerm.length === 0 &&
+          this.selectedGenreId === 0 &&
+          this.discoverySortMode === 'default';
+        const cached: DiscoveryTabCacheEntry | undefined = canUseCache
+          ? this.discoveryBoardCache.get(cacheKey)
+          : undefined;
+        if (cached !== undefined) {
+          this.discoveryQueryId += 1;
+          this.clearDeferredLoadingTimer();
+          this.holdOutgoingInActiveSlot = false;
+          this.applyCachedBoard(cached);
+          this.beginDiscoveryCrossFade(dir, prevItems);
+          return;
+        }
+        void this.loadDiscovery(dir, prevItems);
       }
     })
   }
@@ -1402,36 +2445,48 @@ export struct BtBrowseContent {
           this.weekdaySegment()
         }.layoutWeight(1).constraintSize({ minWidth: 0 })
         Row() {
-          this.ownedToggle()
+          this.discoveryFilterButton()
         }.flexShrink(0)
       }.width('100%').alignItems(VerticalAlign.Center)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     } else if (this.activeTab === 'tv' && this.hasTmdbKey && this.activeSearchTerm.length === 0) {
       Row({ space: Tokens.space2 }) {
         this.tvBoardSegment()
         Blank()
-        this.ownedToggle()
+        this.discoveryFilterButton()
       }.width('100%').alignItems(VerticalAlign.Center)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     } else if (this.activeTab === 'movie' && this.hasTmdbKey && this.activeSearchTerm.length === 0) {
       Row({ space: Tokens.space2 }) {
         this.movieBoardSegment()
         Blank()
-        this.ownedToggle()
+        this.discoveryFilterButton()
       }.width('100%').alignItems(VerticalAlign.Center)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     } else if (!this.isBtMode() && this.activeSearchTerm.length > 0) {
       Row({ space: Tokens.space2 }) {
-        GlassSurface({ radius: Tokens.radiusXL, fitWidth: true, translucent: true }) {
-          Text(`「${this.activeSearchTerm}」`)
-            .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            .padding({ left: Tokens.space3, right: Tokens.space3, top: 8, bottom: 8 })
-            .constraintSize({ maxWidth: this.narrow ? 220 : 420 })
+        GlassSurface({ radius: 20, fitWidth: true, translucent: true, interactive: true }) {
+          Row() {
+            Text(`「${this.activeSearchTerm}」`)
+              .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .padding({ left: Tokens.space3, right: Tokens.space3 })
+              .constraintSize({ maxWidth: this.narrow ? 220 : 420 })
+          }
+          .height(40)
+          .alignItems(VerticalAlign.Center)
         }
         Blank()
-        this.ownedToggle()
+        this.discoveryFilterButton()
       }.width('100%').alignItems(VerticalAlign.Center)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     } else if (this.activeTab === 'other') {
       Row({ space: Tokens.space2 }) {
-        Blank()
-        GlassSurface({ radius: 20, fitWidth: true, translucent: true }) {
+        TouchLightButton({
+          fixedHeight: 40,
+          horizontalPadding: 14,
+          a11yLabel: '添加磁力或种子',
+          onTap: (): void => this.openAddLink()
+        }) {
           Row({ space: Tokens.space1 }) {
             SymbolGlyph($r('sys.symbol.plus')).fontSize(14).fontColor([Tokens.accent])
             Text('添加磁力 / 种子')
@@ -1440,42 +2495,48 @@ export struct BtBrowseContent {
               .fontColor(Tokens.accent)
               .maxLines(1)
           }
-          .height(40)
-          .padding({ left: 14, right: 14 })
           .alignItems(VerticalAlign.Center)
-          .justifyContent(FlexAlign.Center)
-          .onClick((): void => this.openAddLink())
-          .accessibilityText('添加磁力或种子')
         }
-      }.width('100%')
+        Blank()
+        this.btFilterButton()
+      }.width('100%').alignItems(VerticalAlign.Center)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     } else if ((this.activeTab === 'tv' || this.activeTab === 'movie') && !this.hasTmdbKey) {
-      GlassSurface({ radius: Tokens.radiusL, translucent: true }) {
-        Row({ space: Tokens.space2 }) {
-          SymbolGlyph($r('sys.symbol.video_fill')).fontSize(15).fontColor([Tokens.accent])
-          Text(this.activeTab === 'tv' ? '配置 TMDB API Key 开启剧集海报墙' : '配置 TMDB API Key 开启电影海报墙')
-            .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          Button('去设置', { type: ButtonType.Capsule })
-            .height(34).fontSize(Tokens.fontCaption).fontColor(Tokens.accent).backgroundColor(Tokens.accentSoft)
-            .onClick((): void => this.onOpenSettings())
-        }
-        .width('100%')
-        .padding({ left: Tokens.space3, right: Tokens.space2, top: Tokens.space2, bottom: Tokens.space2 })
-        .alignItems(VerticalAlign.Center)
-      }
+      Row({ space: Tokens.space2 }) {
+        Row() {
+          GlassSurface({ radius: Tokens.radiusL, translucent: true }) {
+            Row({ space: Tokens.space2 }) {
+              SymbolGlyph($r('sys.symbol.video_fill')).fontSize(15).fontColor([Tokens.accent])
+              Text(this.activeTab === 'tv' ? '配置 TMDB API Key 开启剧集海报墙' : '配置 TMDB API Key 开启电影海报墙')
+                .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+              Button('去设置', { type: ButtonType.Capsule })
+                .height(30).fontSize(Tokens.fontCaption).fontColor(Tokens.accent).backgroundColor(Tokens.accentSoft)
+                .onClick((): void => this.onOpenSettings())
+            }
+            .width('100%')
+            .padding({ left: Tokens.space3, right: Tokens.space2, top: 4, bottom: 4 })
+            .alignItems(VerticalAlign.Center)
+          }
+        }.layoutWeight(1).constraintSize({ minWidth: 0 })
+        Row() {
+          this.btFilterButton()
+        }.flexShrink(0)
+      }.width('100%').alignItems(VerticalAlign.Center)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     }
   }
 
-  @Builder private discoveryBody() {
-    Scroll(this.discoveryScroller) {
+  @Builder private discoverySlotBody(slot: number) {
+    Scroll(this.discoveryScrollers[slot]) {
       Column({ space: Tokens.space2 }) {
-        if (this.discoveryLoading) {
+        if (slot === this.activeSlot && this.discoveryLoading) {
           Row({ space: Tokens.space2 }) {
             LoadingProgress().width(24).height(24).color(Tokens.accent)
             Text('正在加载…').fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary)
           }.width('100%').height(Tokens.touchMin).padding({ left: Tokens.space2 })
         }
-        if (this.failures.length > 0 && !this.discoveryLoading) {
+        if (slot === this.activeSlot && this.failures.length > 0 && !this.discoveryLoading) {
           Row({ space: Tokens.space2 }) {
             SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor([Tokens.danger])
             Text(`${this.failures.join('、')}暂时无法连接`)
@@ -1486,30 +2547,36 @@ export struct BtBrowseContent {
           }.width('100%').padding({ left: Tokens.space3, right: Tokens.space2, top: 6, bottom: 6 })
             .backgroundColor(Tokens.card).borderRadius(Tokens.radiusS).alignItems(VerticalAlign.Center)
         }
-        if (this.displayedDiscoveryItems().length > 0) {
+        if (this.slotItems(slot).length > 0) {
           GridRow({
             columns: 60,
             gutter: { x: Tokens.space3, y: Tokens.space4 },
             breakpoints: { value: ['480vp', '720vp', '960vp', '1200vp'], reference: BreakpointsReference.ComponentSize }
           }) {
-            ForEach(this.displayedDiscoveryItems(), (work: DiscoveryWorkItem) => {
+            ForEach(this.slotItems(slot), (work: DiscoveryWorkItem) => {
               GridCol({ span: { xs: 20, sm: 20, md: 15, lg: 12, xl: 10 } }) {
                 DiscoveryPosterCard({
+                  work,
                   title: work.title,
                   posterUrl: work.posterUrl,
                   tmdbPosterPath: work.tmdbPosterPath,
                   badge: this.badgeFor(work),
                   resolveBadge: (): OwnedBadgeKind => this.badgeFor(work),
+                  resolveWatchStatus: (key: string): WatchMarkStatus | undefined => peekWatchMark(key),
+                  onSetWatchStatus: (target: DiscoveryWorkItem, status: WatchMarkStatus | undefined): void => {
+                    void this.updateWorkWatchMark(target, status);
+                  },
                   rating: work.rating,
                   year: work.year,
                   resolvePoster: (path: string): Promise<string | undefined> => this.resolvePoster(path),
                   resolveRemotePoster: (url: string): Promise<string | undefined> => this.resolveRemotePoster(url),
+                  peekPosterPath: (cacheKey: string): string | undefined => this.peekPosterPath(cacheKey),
                   onTap: (): void => this.openWorkDetail(work)
                 })
               }
             }, (work: DiscoveryWorkItem): string => work.key)
           }.width('100%')
-          if (this.isPagedDiscoveryBoard() && this.discoveryHasMore && this.ownedFilter === 'all') {
+          if (slot === this.activeSlot && this.isPagedDiscoveryBoard() && this.discoveryHasMore && this.discoveryStatusFilter === 'all') {
             Row() {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.space2 }) {
@@ -1531,14 +2598,14 @@ export struct BtBrowseContent {
             .justifyContent(FlexAlign.Center)
             .padding({ top: Tokens.space3, bottom: Tokens.space2 })
           }
-        } else if (!this.discoveryLoading) {
+        } else if (slot === this.activeSlot && !this.discoveryLoading) {
           Column() {
             EmptyState({
               symbol: $r('sys.symbol.compass_circle_fill'),
-              title: this.ownedFilter === 'owned' ? '当前列表暂无已有作品' : '暂无内容',
-              actionLabel: this.ownedFilter === 'owned' ? '查看全部' : '重试',
+              title: this.discoveryEmptyTitle(),
+              actionLabel: this.hasDiscoveryFilters() ? '重置筛选' : '重试',
               onAction: (): void => {
-                if (this.ownedFilter === 'owned') this.ownedFilter = 'all';
+                if (this.hasDiscoveryFilters()) this.resetDiscoveryFilters();
                 else void this.loadDiscovery();
               }
             })
@@ -1555,9 +2622,14 @@ export struct BtBrowseContent {
     }
     .width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
     .onDidScroll((_xOffset: number, yOffset: number): void => {
-      this.handleScrollDelta(yOffset, this.discoveryScroller.currentOffset().yOffset);
+      if (slot === this.activeSlot) {
+        this.handleScrollDelta(yOffset, this.discoveryScrollers[slot].currentOffset().yOffset);
+      }
     })
-    .opacity(this.contentAlpha).translate({ y: this.contentOffset })
+    .hitTestBehavior(slot === this.activeSlot ? HitTestMode.Default : HitTestMode.None)
+    .opacity(slot === this.activeSlot ? this.contentAlpha : 1)
+    .translate({ x: slot === this.activeSlot ? this.contentOffsetX : 0, y: slot === this.activeSlot ? this.contentOffset : 0 })
+    .transition(this.discoverySlotTransition())
   }
 
   @Builder private btListBody() {
@@ -1626,20 +2698,31 @@ export struct BtBrowseContent {
     .contentStartOffset(this.barHeight + Tokens.space2)
     .padding({ left: Tokens.space4, right: Tokens.space4, bottom: this.bottomInset + this.tabBarInset + Tokens.space4 })
     .onDidScroll((scrollOffset: number): void => {
-      this.handleScrollDelta(scrollOffset, this.btListScroller.currentOffset().yOffset);
+      const rawY: number = this.btListScroller.currentOffset().yOffset;
+      if (!Number.isFinite(rawY) || !Number.isFinite(scrollOffset)) return;
+      if (this.btListOriginOffset === undefined) {
+        if (rawY === 0 && scrollOffset === 0) return;
+        const startY: number = rawY - scrollOffset;
+        this.btListOriginOffset = startY < -8 ? -startY : (rawY < 0 ? -rawY : 0);
+      }
+      const normalizedY: number = Math.max(0, rawY + this.btListOriginOffset);
+      this.handleScrollDelta(scrollOffset, normalizedY);
     })
-    .opacity(this.contentAlpha).translate({ y: this.contentOffset })
-    .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut })
-      .combine(TransitionEffect.translate({ y: 12 }).animation({ curve: Motion.springList })))
+    .opacity(this.contentAlpha).translate({ x: this.contentOffsetX, y: this.contentOffset })
+    .transition(this.discoverySlotTransition())
   }
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Stack() {
+        if (!this.isBtMode() && this.activeSlot === 0) {
+          this.discoverySlotBody(0)
+        }
+        if (!this.isBtMode() && this.activeSlot === 1) {
+          this.discoverySlotBody(1)
+        }
         if (this.isBtMode()) {
           this.btListBody()
-        } else {
-          this.discoveryBody()
         }
         EdgeFades({ topInset: this.topInset, bottomInset: this.bottomInset + this.tabBarInset })
       }.width('100%').height('100%')

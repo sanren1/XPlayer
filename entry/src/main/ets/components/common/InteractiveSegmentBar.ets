@@ -253,7 +253,7 @@ export struct InteractiveSegmentBar {
         }
         .width('100%')
         .height('100%')
-        .padding({ bottom: 4 })
+        .padding({ bottom: 6 })
         .alignItems(HorizontalAlign.Center)
         .hitTestBehavior(HitTestMode.None)
       }

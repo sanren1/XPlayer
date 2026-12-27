@@ -21,7 +21,7 @@ export interface BtJsonQueryContext {
 }
 
 interface KnabenQueryBody {
-  readonly query: string;
+  readonly query?: string;
   readonly size: number;
   readonly order_by: string;
   readonly order_direction: string;
@@ -67,6 +67,13 @@ async function fetchYtsWithFallback(url: string): Promise<string> {
   throw lastError ?? new Error('BT_JSON_FAILED');
 }
 
+export function isSearchOnlyGenericJsonRule(rule: BtSourceRule): boolean {
+  if (rule.factoryId !== 'json' || rule.jsonAdapter !== 'generic' || !rule.searchUrl.includes('{keyword}')) {
+    return false;
+  }
+  return rule.latestUrl === undefined || rule.latestUrl === buildRssSearchUrl(rule.searchUrl, '');
+}
+
 export class BtJsonSourceClient {
   static async query(rule: BtSourceRule, keyword: string, context?: BtJsonQueryContext): Promise<Array<BtResourceItem>> {
     if (rule.jsonAdapter === undefined) throw new Error('BT_INVALID_SOURCE');
@@ -93,9 +100,16 @@ export class BtJsonSourceClient {
     if (isKnabenPost) {
       const orderBy: string = trimmedKeyword.length > 0 ? 'seeders' : 'date';
       const categories: Array<number> | undefined = knabenCategoriesForBtCategory(context?.category);
-      const payload: KnabenQueryBody = categories !== undefined
-        ? { query: keyword, size: 50, order_by: orderBy, order_direction: 'desc', categories }
-        : { query: keyword, size: 50, order_by: orderBy, order_direction: 'desc' };
+      let payload: KnabenQueryBody;
+      if (trimmedKeyword.length > 0) {
+        payload = categories !== undefined
+          ? { query: trimmedKeyword, size: 50, order_by: orderBy, order_direction: 'desc', categories }
+          : { query: trimmedKeyword, size: 50, order_by: orderBy, order_direction: 'desc' };
+      } else {
+        payload = categories !== undefined
+          ? { size: 50, order_by: orderBy, order_direction: 'desc', categories }
+          : { size: 50, order_by: orderBy, order_direction: 'desc' };
+      }
       const data: string = await fetchBtHttpPost(rule.searchUrl, JSON.stringify(payload), MAX_BT_JSON_BYTES);
       return parseBtJsonResponse(rule.jsonAdapter, data, rule.id, rule.name);
     }
@@ -111,6 +125,12 @@ export class BtJsonSourceClient {
           if (typeof data !== 'string') throw new Error('BT_JSON_FAILED');
           return parseBtGenericJsonResponse(data, rule.jsonMapping, rule.id, rule.name, true);
         }
+      }
+      if (trimmedKeyword.length === 0 && rule.latestUrl === undefined && rule.searchUrl.includes('{keyword}')) {
+        return [];
+      }
+      if (trimmedKeyword.length === 0 && isSearchOnlyGenericJsonRule(rule)) {
+        return [];
       }
       const genericUrl: string | undefined = (trimmedKeyword.length === 0 ? rule.latestUrl : undefined) ??
         buildRssSearchUrl(rule.searchUrl, trimmedKeyword);

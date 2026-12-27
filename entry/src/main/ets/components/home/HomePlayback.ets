@@ -24,7 +24,7 @@ import { NetworkProgressStore, NetworkResumeLocator } from '../../data/NetworkPr
 import { btContinueMagnet, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
 import { DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
 import { networkPlaylist, networkSubtitlePaths } from './HomeEntries';
-import { BtStreamPlayback, BtStreamSession, formatBtErrorMessage, setBtPlayerPlayback, stopBtPlayerPlayback } from '../../media/BtStreamSession';
+import { BtResumePrebufferHint, BtStreamPlayback, BtStreamSession, formatBtErrorMessage, setBtPlayerPlayback, stopBtPlayerPlayback } from '../../media/BtStreamSession';
 
 export interface PlayerRouteParams {
   media: MediaItem;
@@ -188,13 +188,17 @@ export async function openRemoteContinue(ui: UIContext, context: common.UIAbilit
   settings: AppPreferences, networkStore: NetworkProgressStore, isCurrent: () => boolean, onBeforePush: () => void,
   onRemove: () => void, onRetry: () => void): Promise<void> {
   if (item.sourceKind === 'bt') {
-    const magnet: string | undefined = btContinueMagnet(item.btInfoHash ?? '');
+    const magnet: string | undefined = btContinueMagnet(item.btInfoHash ?? '', item.btTrackers);
     if (magnet === undefined || item.btFileIndex === undefined) return;
     const session: BtStreamSession = new BtStreamSession(context, (settings.btStreamCacheLimitMb ?? 2048) * 1024 * 1024);
     try {
       await session.prepare({ magnet }, settings.btTrackerListUrl ?? DEFAULT_TRACKER_LIST_URL);
       if (!isCurrent()) { await session.stop(); return; }
-      const playback: BtStreamPlayback = await session.start(item.btFileIndex, settings.rememberPlaybackPosition, settings.btPrebufferMb ?? 2);
+      const resumeHint: BtResumePrebufferHint | undefined = item.positionMs > 0 && item.durationMs > 0
+        ? { positionMs: item.positionMs, durationMs: item.durationMs }
+        : undefined;
+      const playback: BtStreamPlayback = await session.start(item.btFileIndex,
+        settings.rememberPlaybackPosition, settings.btPrebufferMb ?? 2, resumeHint);
       if (!isCurrent()) { await playback.stop(); return; }
       onBeforePush();
       await pushBtPlayback(ui, playback, settings.defaultEngine, item.positionMs);

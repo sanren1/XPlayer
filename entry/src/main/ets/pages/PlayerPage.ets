@@ -10,7 +10,12 @@ import { Player } from '@mpv-ohos/mpv-arkts';
 import { MediaItem } from '../media/MediaItem';
 import { BtBufferProgressSnapshot, BtStreamPlayback, BtStreamSession, btPlayerPlayback, noteBtPlayerPosition, stopBtPlayerPlayback } from '../media/BtStreamSession';
 import { readActiveAvBufferedMs } from '../player/AvPlayerEngine';
-import { readActiveMpvBufferedMs, readActiveMpvCacheSpeed } from '../player/MpvPlayerEngine';
+import {
+  clearPendingMpvInitialStartPosition,
+  readActiveMpvBufferedMs,
+  readActiveMpvCacheSpeed,
+  setPendingMpvInitialStartPosition
+} from '../player/MpvPlayerEngine';
 import {
   AutoHideBlockers,
   autoNextState,
@@ -264,6 +269,11 @@ struct PlayerPage {
   @State private mpvSurfaceEpoch: number = 0;
   @State private openingBoot: boolean = false;
   @State private btReconnecting: boolean = false;
+  private btStallSinceMs: number = 0;
+  private btLastRefreshPeersMs: number = 0;
+  private btLastAutoReconnectMs: number = 0;
+  private btAutoReconnectCount: number = 0;
+  private btLastObservedPosMs: number = -1;
   @State private seekLoading: boolean = false;
   private seekLoadingDelayTimer: number = -1;
   private seekLoadingSafetyTimer: number = -1;
@@ -754,6 +764,7 @@ struct PlayerPage {
     this.handleLongPressEnd();
     this.stopStatsPolling();
     this.stopOnlineBufferPolling();
+    this.resetBtStallState(true);
     this.clearSeekLoading();
     this.clearOsdTimer();
     this.cancelActiveSeek();
@@ -892,6 +903,7 @@ struct PlayerPage {
     }
     this.stopStatsPolling();
     this.stopOnlineBufferPolling();
+    this.resetBtStallState(true);
     this.clearSeekLoading();
     this.captureContinueFrame();
     void this.persistCurrentPlaybackHistory(true);
@@ -1171,7 +1183,19 @@ struct PlayerPage {
   /** The intro skip rides on the open position: a seek after the first playing event is lost on MPV. Resume wins. */
   private async openWithIntro(media: MediaItem, engineId: PlayerEngineId, resumeMs: number | undefined): Promise<void> {
     const intro: number | undefined = introSkipTarget(0, (resumeMs ?? 0) > 0, this.introOutro);
-    await this.controller.open(media, engineId, intro ?? resumeMs);
+    const targetMs: number | undefined = intro ?? resumeMs;
+    const passInitialStart: boolean = engineId === 'mpv' && targetMs !== undefined && targetMs > 0 &&
+      /^https?:\/\//i.test(media.uri);
+    if (passInitialStart && targetMs !== undefined) {
+      setPendingMpvInitialStartPosition(media.uri, targetMs);
+    }
+    try {
+      await this.controller.open(media, engineId, intro ?? resumeMs);
+    } finally {
+      if (passInitialStart) {
+        clearPendingMpvInitialStartPosition(media.uri);
+      }
+    }
     if (intro !== undefined) this.pendingNoticeGeneration = this.controller.getState().generation;
   }
 
@@ -1522,6 +1546,9 @@ struct PlayerPage {
       if (!this.pageActive) return;
       resumeMs = resumeMs ?? await this.networkResume(media);
       if (!this.pageActive) return;
+      if (this.btStream && resumeMs !== undefined && resumeMs > 0) {
+        this.beginSeekLoading(resumeMs);
+      }
       await this.openWithIntro(media, engineId, resumeMs);
       this.openingBoot = false;
       if (!this.pageActive) return;
@@ -1530,6 +1557,13 @@ struct PlayerPage {
       if (this.controller.getState().phase === 'ready') {
         await this.controller.play().catch((): void => {});
       }
+      if (this.btStream && this.seekLoading && this.pendingSeekTargetMs >= 0) {
+        this.seekCommitFinished = true;
+        const postOpen: PlayerState = this.controller.getState();
+        if (postOpen.phase === 'playing' && postOpen.positionMs >= Math.max(0, this.pendingSeekTargetMs - 5000)) {
+          this.clearSeekLoading();
+        }
+      }
       if (resumeMs !== undefined && resumeMs > 0) {
         this.pendingResumeNoticeMs = resumeMs;
         const resumeTargetMs: number = resumeMs;
@@ -1537,14 +1571,23 @@ struct PlayerPage {
         setTimeout((): void => {
           if (!this.pageActive || this.routeMedia?.id !== media.id || this.controller.getState().generation !== generation) return;
           const st: PlayerState = this.controller.getState();
-          if (this.btStream && st.phase !== 'playing') return;
+          if (this.btStream) {
+            if (st.phase !== 'playing' || this.seekLoading) return;
+            if (st.positionMs < 5000 && resumeTargetMs >= 10000) {
+              void this.controller.seek(resumeTargetMs).catch((): void => {});
+            }
+            return;
+          }
           const pos: number = st.positionMs;
           if (pos < Math.max(0, resumeTargetMs - 3000)) {
             void this.controller.seek(resumeTargetMs).catch((): void => {});
           }
         }, this.btStream ? 2500 : 250);
       }
-    }).catch((): void => { this.openingBoot = false; });
+    }).catch((): void => {
+      this.openingBoot = false;
+      if (this.btStream) this.clearSeekLoading();
+    });
   }
 
   private playlistTarget(delta: number): number | undefined {
@@ -1579,6 +1622,7 @@ struct PlayerPage {
       }
       this.stopMediaServerSync(this.controller.getState());
       this.stopOnlineBufferPolling();
+      this.resetBtStallState(true);
       this.resetOnlineSubtitles();
       this.mediaServerSync.reset();
       this.lastMediaServerPhase = '';
@@ -1937,10 +1981,47 @@ struct PlayerPage {
     }
   }
 
+  private resetBtStallState(resetCount: boolean = true): void {
+    this.btStallSinceMs = 0;
+    this.btLastObservedPosMs = -1;
+    if (resetCount) {
+      this.btAutoReconnectCount = 0;
+    }
+  }
+
+  private async autoReconnectBtPlayback(btPlayback: BtStreamPlayback, positionMs?: number,
+    durationMs?: number): Promise<void> {
+    if (!this.btStream || this.btReconnecting || this.retryInFlight || this.teardownCompleted ||
+      !this.pageActive || this.leavingPlayback || this.routeMedia === undefined || this.routeEngineId === undefined) {
+      return;
+    }
+    if (btPlayback.reconnect === undefined) return;
+    this.btReconnecting = true;
+    this.bufferSpeedText = '正在自动重连节点…';
+    try {
+      await btPlayback.reconnect(positionMs, durationMs);
+      if (this.teardownCompleted || !this.pageActive || this.leavingPlayback ||
+        this.routeMedia === undefined || this.routeEngineId === undefined) {
+        return;
+      }
+      if (btPlayerPlayback(this.routeMedia.uri) !== btPlayback) return;
+      const targetMs: number | undefined = positionMs !== undefined && positionMs > 0 ? positionMs : undefined;
+      await this.openWithIntro(this.routeMedia, this.routeEngineId, targetMs);
+      if (!this.teardownCompleted && this.pageActive && this.controller.getState().phase === 'ready') {
+        await this.controller.play().catch((): void => {});
+      }
+    } catch (_) {
+      // Preserve current state; subsequent stall checks or manual retry can recover.
+    } finally {
+      this.btReconnecting = false;
+    }
+  }
+
   private async retryCurrentPlayback(): Promise<void> {
     if (this.routeMedia === undefined || this.routeEngineId === undefined || this.teardownCompleted || this.leavingPlayback ||
       this.engineSwitchPending || this.playlistBusy || this.retryInFlight) return;
     this.retryInFlight = true;
+    this.resetBtStallState(true);
     this.routeError = '';
     this.ended = false;
     const state: PlayerState = this.controller.getState();
@@ -2600,6 +2681,55 @@ struct PlayerPage {
         }
       } else if (this.bufferSpeedText.length > 0) {
         this.bufferSpeedText = '';
+      }
+      const btPlayback: BtStreamPlayback | undefined = this.routeMedia !== undefined
+        ? btPlayerPlayback(this.routeMedia.uri)
+        : undefined;
+      const inLoadingOrBuffer: boolean = this.openingBoot || this.seekLoading || state.phase === 'buffering';
+      const nowMs: number = Date.now();
+      if (btPlayback !== undefined && !this.btReconnecting && !this.hasPlaybackError() && btProgress !== undefined) {
+        const posAdvanced: boolean = this.btLastObservedPosMs >= 0 && pos > this.btLastObservedPosMs + 250;
+        if (!inLoadingOrBuffer) {
+          if (posAdvanced || btProgress.downloadRate >= 32 * 1024) {
+            this.resetBtStallState(true);
+          } else {
+            this.btStallSinceMs = 0;
+          }
+          this.btLastObservedPosMs = pos;
+        } else {
+          const stalledNow: boolean = (btProgress.numPeers === 0 || btProgress.downloadRate < 8 * 1024) && !posAdvanced;
+          if (!stalledNow) {
+            this.btStallSinceMs = 0;
+            if (posAdvanced) {
+              this.btAutoReconnectCount = 0;
+            }
+          } else {
+            if (this.btStallSinceMs === 0) {
+              this.btStallSinceMs = nowMs;
+            }
+            const stalledMs: number = nowMs - this.btStallSinceMs;
+            if (stalledMs >= 6000 && nowMs - this.btLastRefreshPeersMs >= 8000 &&
+              btPlayback.refreshPeers !== undefined) {
+              this.btLastRefreshPeersMs = nowMs;
+              btPlayback.refreshPeers();
+            }
+            if (stalledMs >= 18000 &&
+              (btProgress.numPeers === 0 || btProgress.downloadRate < 1024) &&
+              this.btAutoReconnectCount < 2 &&
+              nowMs - this.btLastAutoReconnectMs >= 25000 &&
+              btPlayback.reconnect !== undefined) {
+              this.btAutoReconnectCount += 1;
+              this.btLastAutoReconnectMs = nowMs;
+              this.btStallSinceMs = 0;
+              const targetPos: number | undefined = pos > 0 ? pos : this.routeResumePositionMs;
+              void this.autoReconnectBtPlayback(btPlayback, targetPos, dur > 0 ? dur : undefined);
+            }
+          }
+          this.btLastObservedPosMs = pos;
+        }
+      } else if (!inLoadingOrBuffer) {
+        this.btStallSinceMs = 0;
+        this.btLastObservedPosMs = pos;
       }
     } else if (this.isNetworkMedia()) {
       if (loadingNow) {

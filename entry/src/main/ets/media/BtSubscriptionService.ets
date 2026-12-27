@@ -128,6 +128,25 @@ export class BtSubscriptionService {
                 jsonMapping: rule.jsonMapping
               };
             }
+            if (version < 6 && rule.id === 'preset:torrents-csv' &&
+              rule.latestUrl === 'https://torrents-csv.com/service/new') {
+              state.rules[i] = {
+                id: rule.id,
+                subscriptionId: rule.subscriptionId,
+                name: rule.name,
+                description: rule.description,
+                factoryId: rule.factoryId,
+                searchUrl: rule.searchUrl,
+                latestUrl: undefined,
+                tier: rule.tier,
+                nsfw: rule.nsfw,
+                supported: rule.supported,
+                enabled: rule.enabled,
+                categories: rule.categories,
+                jsonAdapter: rule.jsonAdapter,
+                jsonMapping: rule.jsonMapping
+              };
+            }
           }
           if (version < 2) {
             const v2NewIds: Set<string> = new Set<string>(['preset:apibay-movies', 'preset:apibay-tv', 'preset:apibay-other']);

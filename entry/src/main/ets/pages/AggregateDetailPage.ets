@@ -21,6 +21,7 @@ import { DEFAULT_PREFERENCES, AppPreferences } from '../data/PreferencesModel';
 import { SavedLocalFolder } from '../data/LocalFolderModel';
 import { formatSize } from '../data/MediaInfoModel';
 import { loadTmdbKey, peekTmdbKey } from '../data/TmdbKey';
+import { ensureWatchMarksLoaded, peekWatchMark, toggleWatchMark } from '../data/WatchMarkStore';
 import {
   AggregateEpisodeCardModel,
   AggregateMetaEpisode,
@@ -66,6 +67,7 @@ import { TmdbClient, TmdbEndpoints } from '../media/TmdbClient';
 import { TmdbDetailInfo, TmdbEpisodeInfo } from '../media/TmdbDetailModel';
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE } from '../media/TmdbModel';
 import { DEFAULT_DMHY_BASE_URL, DEFAULT_MIKAN_BASE_URL, DEFAULT_TRACKER_LIST_URL } from '../media/TrackerListModel';
+import { WATCH_MARK_STORAGE_VERSION_KEY, WatchMarkStatus } from '../media/WatchMarkModel';
 import { Tokens } from '../theme/Tokens';
 
 const DETAIL_BG: string = '#0B0F17';
@@ -848,9 +850,11 @@ struct EpisodeSourcesSheet {
 struct AggregateDetailPage {
   @StorageLink('homeTopInsetVp') private topInsetVp: number = 0;
   @StorageLink('homeBottomInsetVp') private bottomInsetVp: number = 0;
+  @StorageLink(WATCH_MARK_STORAGE_VERSION_KEY) @Watch('syncWatchStatus') private watchMarkVersion: number = 0;
   @State private hasPayload: boolean = false;
   @State private pageWidthVp: number = 840;
   @State private work: DiscoveryWorkItem = { key: '', category: 'anime', title: '' };
+  @State private watchStatus: WatchMarkStatus | undefined = undefined;
   @State private overviewText: string = '';
   @State private overviewExpanded: boolean = false;
   @State private posterFile: string = '';
@@ -936,7 +940,11 @@ struct AggregateDetailPage {
     this.resolvedYear = loaded.work.year;
     this.resolvedOriginalTitle = loaded.work.originalTitle;
     this.btSortMode = defaultBtSortMode(loaded.work.category);
+    this.watchStatus = peekWatchMark(loaded.work.key);
     this.hasPayload = true;
+    void ensureWatchMarksLoaded(this.context()).then((_v: number): void => {
+      if (this.alive) this.syncWatchStatus();
+    }).catch((): void => {});
 
     const cacheDir: string = this.context().cacheDir;
     this.initSessionTimer = setTimeout((): void => {
@@ -978,6 +986,23 @@ struct AggregateDetailPage {
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
+  }
+
+  private syncWatchStatus(): void {
+    if (this.watchMarkVersion < 0 || this.work.key.length === 0) return;
+    this.watchStatus = peekWatchMark(this.work.key);
+  }
+
+  private async handleToggleWatchMark(target: WatchMarkStatus): Promise<void> {
+    if (this.work.key.length === 0) return;
+    try {
+      const next: WatchMarkStatus | undefined = await toggleWatchMark(this.context(), this.work, target);
+      if (this.alive) this.watchStatus = next;
+    } catch (_) {
+      if (this.alive) {
+        this.getUIContext().getPromptAction().showToast({ message: '保存标记失败' });
+      }
+    }
   }
 
   private isNarrow(): boolean {
@@ -1903,7 +1928,7 @@ struct AggregateDetailPage {
 
   @Builder private heroSection() {
     Column({ space: Tokens.space3 }) {
-      Row() {
+      Row({ space: Tokens.space2 }) {
         TouchLightButton({
           fixedWidth: Tokens.touchMin,
           fixedHeight: Tokens.touchMin,
@@ -1914,8 +1939,46 @@ struct AggregateDetailPage {
           SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(22).fontWeight(FontWeight.Bold).fontColor([HERO_TEXT])
         }
         Blank()
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+          Row({ space: Tokens.space1 }) {
+            SymbolGlyph($r('sys.symbol.star_fill'))
+              .fontSize(14)
+              .fontColor([this.watchStatus === 'want' ? Tokens.accentOnDark : HERO_TEXT])
+            Text('想看')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.watchStatus === 'want' ? Tokens.accentOnDark : HERO_TEXT)
+              .maxLines(1)
+          }
+          .padding({ left: Tokens.space3, right: Tokens.space3 })
+        }
+        .height(ACTION_PILL_HEIGHT)
+        .backgroundColor(this.watchStatus === 'want' ? DETAIL_ACCENT_SOFT : HERO_CHIP_BG)
+        .accessibilitySelected(this.watchStatus === 'want')
+        .accessibilityText(this.watchStatus === 'want' ? '取消想看' : '标记想看')
+        .onClick((): void => { void this.handleToggleWatchMark('want'); })
+
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+          Row({ space: Tokens.space1 }) {
+            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+              .fontSize(14)
+              .fontColor([this.watchStatus === 'watched' ? Tokens.accentOnDark : HERO_TEXT])
+            Text('看过')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.watchStatus === 'watched' ? Tokens.accentOnDark : HERO_TEXT)
+              .maxLines(1)
+          }
+          .padding({ left: Tokens.space3, right: Tokens.space3 })
+        }
+        .height(ACTION_PILL_HEIGHT)
+        .backgroundColor(this.watchStatus === 'watched' ? DETAIL_ACCENT_SOFT : HERO_CHIP_BG)
+        .accessibilitySelected(this.watchStatus === 'watched')
+        .accessibilityText(this.watchStatus === 'watched' ? '取消看过' : '标记看过')
+        .onClick((): void => { void this.handleToggleWatchMark('watched'); })
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       Row({ space: Tokens.space4 }) {
         Stack({ alignContent: Alignment.Center }) {

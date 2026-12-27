@@ -70,7 +70,7 @@ assert.deepEqual(BT_SOURCE_CATEGORIES, ['anime', 'tv', 'movie', 'other']);
 assert.deepEqual(BT_JSON_ADAPTERS, ['generic', 'yts', 'eztv', 'knaben', 'apibay']);
 assert.equal(isBtJsonAdapterKind('generic'), true);
 assert.equal(isBtJsonAdapterKind('apibay'), true);
-assert.equal(MOVIE_TV_JSON_SEED_VERSION, 5);
+assert.equal(MOVIE_TV_JSON_SEED_VERSION, 6);
 assert.deepEqual(normalizeBtSourceCategories(['Movie', 'anime', 'MOVIE', 'invalid', '', 'tv']), ['movie', 'anime', 'tv']);
 assert.deepEqual(normalizeBtSourceCategories(undefined), []);
 assert.deepEqual(normalizeBtSourceCategories(['unknown']), []);
@@ -553,7 +553,7 @@ assert.ok(allRulesAfterSeed.some(r => r.id === 'preset:torrentio' && r.factoryId
 assert.ok(allRulesAfterSeed.some(r => r.id === 'preset:solidtorrents-video' && r.jsonAdapter === 'generic' && r.enabled === true && r.searchUrl === 'https://bitsearch.eu/api/v1/search?q={keyword}&category=Video&sort=seeders'), 'solidtorrents preset must be seeded with bitsearch.eu');
 assert.ok(allRulesAfterSeed.some(r => r.id === 'preset:torrents-csv' && r.jsonAdapter === 'generic' && r.enabled === true), 'torrents-csv preset must be seeded');
 assert.equal(JSON.parse(storeText).movieTvJsonSeeded, true);
-assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 5);
+assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 6);
 
 // Custom Stremio site CRUD + activeStremioRules
 await svc.addCustomSite('My Torrentio', 'https://stremio.example/manifest.json', {
@@ -624,7 +624,7 @@ assert.ok(migratedRules.some(r => r.id === 'preset:torrentio'));
 assert.ok(migratedRules.some(r => r.id === 'preset:solidtorrents-video'));
 assert.ok(migratedRules.some(r => r.id === 'preset:torrents-csv'));
 assert.ok(!migratedRules.some(r => r.id === 'preset:eztv-tv'), 'deleted v1 preset must not resurrect during v5 migration');
-assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 5);
+assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 6);
 
 // 7b. v2 -> v4 migration: yts.lt -> yts.bz, do NOT resurrect deleted apibay presets, add v4 presets.
 storeText = JSON.stringify({
@@ -657,7 +657,7 @@ assert.ok(!v2To4Rules.some(r => r.id === 'preset:apibay-movies'), 'deleted v2 pr
 assert.ok(v2To4Rules.some(r => r.id === 'preset:torrentio'));
 assert.ok(v2To4Rules.some(r => r.id === 'preset:solidtorrents-video' && r.searchUrl === 'https://bitsearch.eu/api/v1/search?q={keyword}&category=Video&sort=seeders'));
 assert.ok(v2To4Rules.some(r => r.id === 'preset:torrents-csv'));
-assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 5);
+assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 6);
 
 // 7c. v3 -> v4 migration: only add new v4 presets, do NOT resurrect deleted old rules or overwrite existing switch state.
 storeText = JSON.stringify({
@@ -689,7 +689,7 @@ assert.ok(!v3To4Rules.some(r => r.id === 'preset:apibay-movies'), 'deleted v3 ru
 assert.ok(v3To4Rules.some(r => r.id === 'preset:torrentio'));
 assert.ok(v3To4Rules.some(r => r.id === 'preset:solidtorrents-video' && r.searchUrl === 'https://bitsearch.eu/api/v1/search?q={keyword}&category=Video&sort=seeders'));
 assert.ok(v3To4Rules.some(r => r.id === 'preset:torrents-csv'));
-assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 5);
+assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 6);
 
 // 7d. v4 -> v5 migration: rewrite solidtorrents.to -> bitsearch.eu, preserve user enabled/categories, do NOT resurrect deleted rules.
 storeText = JSON.stringify({
@@ -729,7 +729,49 @@ assert.equal(migratedSolid.enabled, false, 'v4->v5 migration must preserve user 
 assert.deepEqual(migratedSolid.categories, ['movie'], 'v4->v5 migration must preserve user categories');
 assert.ok(!v4To5Rules.some(r => r.id === 'preset:yts-movies'), 'deleted v4 rule must not resurrect during v4->v5 migration');
 assert.ok(!v4To5Rules.some(r => r.id === 'preset:torrentio'), 'deleted v4 rule must not resurrect during v4->v5 migration');
-assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 5);
+assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 6);
+
+// 7e. v5 -> v6 migration: clear dead latestUrl on preset:torrents-csv, preserve user enabled/categories, do NOT resurrect deleted rules.
+storeText = JSON.stringify({
+  subscriptions: [],
+  rules: [
+    {
+      id: 'preset:torrents-csv',
+      subscriptionId: CUSTOM_SITE_SUBSCRIPTION_ID,
+      name: 'Torrents-CSV',
+      description: 'Torrents-CSV 公开 JSON 源',
+      factoryId: 'json',
+      jsonAdapter: 'generic',
+      categories: ['movie'],
+      searchUrl: 'https://torrents-csv.com/service/search?q={keyword}&size=40',
+      latestUrl: 'https://torrents-csv.com/service/new',
+      jsonMapping: {
+        itemsPath: 'torrents',
+        title: 'name',
+        infoHash: 'infohash',
+        sizeBytes: 'size_bytes',
+        seeders: 'seeders',
+        pubDate: 'created_unix'
+      },
+      tier: 0, nsfw: false, enabled: false, supported: true
+    }
+  ],
+  builtInEnabled: {},
+  defaultSeeded: true,
+  movieTvJsonSeeded: true,
+  movieTvJsonSeedVersion: 5,
+  categoryOverrides: {}
+});
+const v5To6Rules = await svc.listRules();
+const migratedCsv = v5To6Rules.find(r => r.id === 'preset:torrents-csv');
+assert.ok(migratedCsv !== undefined);
+assert.equal(migratedCsv.latestUrl, undefined, 'v5->v6 migration must clear dead torrents-csv latestUrl');
+assert.equal(migratedCsv.searchUrl, 'https://torrents-csv.com/service/search?q={keyword}&size=40');
+assert.equal(migratedCsv.enabled, false, 'v5->v6 migration must preserve user enabled state');
+assert.deepEqual(migratedCsv.categories, ['movie'], 'v5->v6 migration must preserve user categories');
+assert.ok(!v5To6Rules.some(r => r.id === 'preset:yts-movies'), 'deleted v5 rule must not resurrect during v5->v6 migration');
+assert.ok(!v5To6Rules.some(r => r.id === 'preset:torrentio'), 'deleted v5 rule must not resurrect during v5->v6 migration');
+assert.equal(JSON.parse(storeText).movieTvJsonSeedVersion, 6);
 
 // 8. EZTV limit>=100 enforcement and client-side keyword filtering
 assert.equal(
@@ -1139,4 +1181,4 @@ for (const token of ["'4k'", "'hdr_dolby'", "'remux'", "'recommended'", "'seeder
 assert.ok(!detailSrc.includes('EPISODE_GROUP_ITEMS'), 'AggregateDetailPage must not include legacy EPISODE_GROUP_ITEMS');
 assert.ok(!detailSrc.includes('MOVIE_GROUP_ITEMS'), 'AggregateDetailPage must not include legacy MOVIE_GROUP_ITEMS');
 
-console.log('PASS: BT sources v2 (v5 presets migration, Stremio, generic JSON, quality tags/baseline/sort/relevance, keywords, UI contracts).');
+console.log('PASS: BT sources v2 (v6 presets migration, Stremio, generic JSON, quality tags/baseline/sort/relevance, keywords, UI contracts).');

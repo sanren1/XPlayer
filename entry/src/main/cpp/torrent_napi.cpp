@@ -105,7 +105,10 @@ struct Task {
     std::shared_mutex workers;
     mutable std::mutex deadlineMutex;
     mutable std::mutex reannounceMutex;
-    mutable Clock::time_point lastPeriodicReannounce{};
+    mutable Clock::time_point lastReannounce{};
+    mutable int stagnantPieceIndex = -1;
+    mutable int64_t stagnantPieceBytes = 0;
+    mutable Clock::time_point stagnantSince{};
     mutable std::atomic<uint64_t> readGeneration{0};
     mutable lt::file_index_t lastFile{-1};
     mutable int lastFirstPiece = -1;
@@ -329,6 +332,9 @@ public:
         if (enableDht_) {
             task.handle.force_dht_announce();
         }
+        if (enableLsd_) {
+            task.handle.force_lsd_announce();
+        }
     }
 
     void Wake()
@@ -506,8 +512,8 @@ private:
         settings.set_int(lt::settings_pack::unchoke_slots_limit, 16);
         settings.set_int(lt::settings_pack::dht_upload_rate_limit, 32000);
         settings.set_int(lt::settings_pack::peer_turnover, 8);
-        settings.set_int(lt::settings_pack::peer_turnover_cutoff, 90);
-        settings.set_int(lt::settings_pack::peer_turnover_interval, 30);
+        settings.set_int(lt::settings_pack::peer_turnover_cutoff, 75);
+        settings.set_int(lt::settings_pack::peer_turnover_interval, 15);
         settings.set_int(lt::settings_pack::min_reconnect_time, 3);
         settings.set_int(lt::settings_pack::peer_timeout, 25);
         settings.set_int(lt::settings_pack::connections_limit, 500);
@@ -916,10 +922,15 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
     bool isSeek = false;
     bool isBackwardProbe = false;
     bool isCompanionAuxFile = false;
+    bool isSmallHeadProbe = false;
     if (!isSmallTailProbe) {
         std::lock_guard<std::mutex> lock(task.deadlineMutex);
         if (task.lastFile >= lt::file_index_t{0} && task.lastFile != range.file && size <= 8 * 1024 * 1024) {
             isCompanionAuxFile = true;
+        } else if (task.lastFile == range.file && task.lastFirstPiece > 8 &&
+            firstIdx <= 4 && range.length <= 2 * 1024 * 1024) {
+            // Preserve resume/seek prebuffer priorities when MPV probes container headers at offset 0.
+            isSmallHeadProbe = true;
         } else {
             if (task.lastFile >= lt::file_index_t{0}) {
                 isSeek = task.lastFile != range.file ||
@@ -946,7 +957,7 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
             }
         }
     }
-    if (isCompanionAuxFile) {
+    if (isCompanionAuxFile || isSmallHeadProbe) {
         for (auto piece = first; piece <= last; ++piece) {
             task.handle.piece_priority(piece, lt::top_priority);
             task.handle.set_piece_deadline(piece, 0);
@@ -1090,9 +1101,21 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
             }
             const auto now = Clock::now();
             const auto st = task.handle.status(lt::status_flags_t{});
-            if (now >= nextReannounce && (st.num_peers <= 2 || st.download_payload_rate < 8 * 1024)) {
-                engine.ForceReannounce(task);
-                nextReannounce = now + std::chrono::seconds(15);
+            if (now >= nextReannounce) {
+                if (st.num_peers <= 2 || st.download_payload_rate < 8 * 1024) {
+                    bool shouldReannounce = false;
+                    {
+                        std::lock_guard<std::mutex> lock(task.reannounceMutex);
+                        if (task.lastReannounce == Clock::time_point{} || now - task.lastReannounce >= 8s) {
+                            task.lastReannounce = now;
+                            shouldReannounce = true;
+                        }
+                    }
+                    if (shouldReannounce) {
+                        engine.ForceReannounce(task);
+                    }
+                }
+                nextReannounce = now + std::chrono::seconds(8);
             }
             if (now < currentDeadline) {
                 continue;
@@ -1389,17 +1412,45 @@ napi_value PrioritizeAhead(const Args& args)
         ++missingPiece;
     }
     if (missingPiece > endPiece) {
+        std::lock_guard<std::mutex> lock(task->reannounceMutex);
+        task->stagnantPieceIndex = -1;
+        task->stagnantPieceBytes = 0;
+        task->stagnantSince = Clock::time_point{};
         return Value{args.env}.Boolean(true);
     }
-    if (st.state == lt::torrent_status::downloading &&
-        (st.num_peers <= 2 || st.download_payload_rate < 4 * 1024)) {
+    if (st.state == lt::torrent_status::downloading) {
+        int64_t pieceBytes = 0;
+        std::vector<lt::partial_piece_info> queue;
+        task->handle.get_download_queue(queue);
+        for (const auto& entry : queue) {
+            if (entry.piece_index == missingPiece && entry.blocks != nullptr) {
+                for (int i = 0; i < entry.blocks_in_piece; ++i) {
+                    if (entry.blocks[i].state == lt::block_info::finished ||
+                        entry.blocks[i].state == lt::block_info::writing) {
+                        pieceBytes += entry.blocks[i].block_size;
+                    } else {
+                        pieceBytes += entry.blocks[i].bytes_progress;
+                    }
+                }
+                break;
+            }
+        }
         bool shouldReannounce = false;
         const auto now = Clock::now();
+        const int missingIdx = static_cast<int>(missingPiece);
         {
             std::lock_guard<std::mutex> lock(task->reannounceMutex);
-            if (task->lastPeriodicReannounce == Clock::time_point{} ||
-                now - task->lastPeriodicReannounce >= 20s) {
-                task->lastPeriodicReannounce = now;
+            if (missingIdx != task->stagnantPieceIndex || pieceBytes > task->stagnantPieceBytes) {
+                task->stagnantPieceIndex = missingIdx;
+                task->stagnantPieceBytes = pieceBytes;
+                task->stagnantSince = now;
+            }
+            const bool pieceStagnant = task->stagnantSince != Clock::time_point{} &&
+                now - task->stagnantSince >= 6s;
+            const bool lowPeersOrRate = st.num_peers <= 2 || st.download_payload_rate < 8 * 1024;
+            if ((lowPeersOrRate || pieceStagnant) &&
+                (task->lastReannounce == Clock::time_point{} || now - task->lastReannounce >= 8s)) {
+                task->lastReannounce = now;
                 shouldReannounce = true;
             }
         }
@@ -1559,6 +1610,20 @@ napi_value ResumeTask(const Args& args)
     return nullptr;
 }
 
+napi_value RefreshPeers(const Args& args)
+{
+    const auto task = engine.Find(args.String(args.values[0]));
+    if (!task) {
+        return Value{args.env}.Boolean(false);
+    }
+    {
+        std::lock_guard<std::mutex> lock(task->reannounceMutex);
+        task->lastReannounce = Clock::now();
+    }
+    engine.ForceReannounce(*task);
+    return Value{args.env}.Boolean(true);
+}
+
 napi_value ReconnectTask(const Args& args)
 {
     const auto task = engine.Find(args.String(args.values[0]));
@@ -1696,6 +1761,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"getStatus", nullptr, Call<GetStatus>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pauseTask", nullptr, Call<PauseTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resumeTask", nullptr, Call<ResumeTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"refreshPeers", nullptr, Call<RefreshPeers>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reconnectTask", nullptr, Call<ReconnectTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"removeTask", nullptr, Call<RemoveTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"shutdownSession", nullptr, Call<ShutdownSession>, nullptr, nullptr, nullptr, napi_default, nullptr},

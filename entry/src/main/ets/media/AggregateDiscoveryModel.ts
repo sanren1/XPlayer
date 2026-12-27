@@ -24,6 +24,7 @@ export interface DiscoveryWorkItem {
   readonly imdbId?: string;
   readonly bangumiId?: number;
   readonly weekday?: number;
+  readonly genreIds?: ReadonlyArray<number>;
 }
 
 export interface OwnedMediaMatch {
@@ -230,7 +231,8 @@ export function tmdbItemToWorkItem(item: TmdbDiscoveryItem): DiscoveryWorkItem {
     tmdbPosterPath: item.posterPath,
     rating: item.rating,
     overview: item.overview,
-    tmdbId: item.id
+    tmdbId: item.id,
+    genreIds: item.genreIds
   };
 }
 

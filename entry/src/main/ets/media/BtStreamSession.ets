@@ -17,7 +17,7 @@ import {
 
 const MIB: number = 1024 * 1024;
 const BUFFER_TIMEOUT_MS: number = 60_000;
-const TRACKER_FETCH_TIMEOUT_MS: number = 3_500;
+const TRACKER_FETCH_TIMEOUT_MS: number = 5_000;
 const TAIL_TIMEOUT_MS: number = 12_000;
 const SUBTITLE_TIMEOUT_MS: number = 8_000;
 
@@ -82,6 +82,7 @@ export interface BtStreamPlayback {
   readonly title: string;
   readonly subtitleFiles: Array<string>;
   readonly resumePositionMs: number;
+  readonly refreshPeers?: () => void;
   readonly reconnect?: (positionMs?: number, durationMs?: number) => Promise<void>;
   readonly stop: (positionMs?: number, durationMs?: number) => Promise<void>;
 }
@@ -189,6 +190,7 @@ export class BtStreamSession {
   private sourceTrackers: Array<string> = [];
   private activeFileIndex: number = -1;
   private activeFileSize: number = 0;
+  private resumeOffset: number = 0;
   private lastPrioritizeAheadMs: number = 0;
   private lastContiguousEnd: number = -1;
   private closed: boolean = false;
@@ -211,7 +213,9 @@ export class BtStreamSession {
       const safePositionMs: number = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
       const safeDurationMs: number = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
       let fromOffset: number = session.proxy.getLastReadOffset();
-      if (fromOffset <= 0 && safeDurationMs > 0 && safePositionMs > 0) {
+      if (fromOffset <= 0 && session.resumeOffset > 0) {
+        fromOffset = session.resumeOffset;
+      } else if (fromOffset <= 0 && safeDurationMs > 0 && safePositionMs > 0) {
         fromOffset = Math.floor((safePositionMs / safeDurationMs) * fileSize);
       }
       fromOffset = Math.min(fileSize - 1, Math.max(0, Math.floor(fromOffset)));
@@ -273,6 +277,15 @@ export class BtStreamSession {
 
   status(): TorrentStatus | undefined {
     return this.taskId.length === 0 ? undefined : torrentNapi.getStatus(this.taskId);
+  }
+
+  refreshPeers(): void {
+    if (this.closed || this.taskId.length === 0) return;
+    try {
+      torrentNapi.refreshPeers(this.taskId);
+    } catch (_) {
+      // Best-effort lightweight peer refresh without clearing existing peers.
+    }
   }
 
   async prepare(source: BtSourceInput, trackerUrl: string): Promise<TorrentMetadata> {
@@ -368,10 +381,12 @@ export class BtStreamSession {
       }
       let hasResumePrebuffer: boolean = false;
       let resumeOffset: number = 0;
+      this.resumeOffset = 0;
       if (effectivePosMs > 5000 && effectiveDurMs > 0) {
         const ratio: number = Math.max(0.01, Math.min(0.98, effectivePosMs / effectiveDurMs));
         resumeOffset = Math.floor(ratio * file.size);
         if (resumeOffset >= headBytes && resumeOffset < file.size - tailBytes) {
+          this.resumeOffset = resumeOffset;
           hasResumePrebuffer = true;
           const resumeLen: number = Math.min(4 * MIB, file.size - resumeOffset);
           torrentNapi.prioritizeRange(this.taskId, fileIndex, resumeOffset, resumeLen);
@@ -397,12 +412,18 @@ export class BtStreamSession {
       const initialSt: TorrentStatus | undefined = this.status();
       if (contiguousEnd < file.size &&
         ((initialSt?.numPeers ?? 0) === 0 || ((initialSt?.numPeers ?? 0) <= 1 && (initialSt?.downloadRate ?? 0) < 4096))) {
-        const waitDeadline: number = Date.now() + 8_000;
+        const waitStart: number = Date.now();
+        const waitDeadline: number = waitStart + 8_000;
+        let refreshedInWindow: boolean = false;
         while (Date.now() < waitDeadline) {
           await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 500); });
           this.checkOpen();
           const cur: TorrentStatus | undefined = this.status();
           if ((cur?.numPeers ?? 0) >= 2 || (cur?.downloadRate ?? 0) >= 4096) break;
+          if (!refreshedInWindow && (cur?.numPeers ?? 0) === 0 && Date.now() - waitStart >= 2_500) {
+            refreshedInWindow = true;
+            this.refreshPeers();
+          }
         }
       }
       const streamUrl: string = await this.proxy.start(this.taskId, fileIndex, file.size);
@@ -413,6 +434,7 @@ export class BtStreamSession {
         : (savedEntry?.trackers !== undefined && savedEntry.trackers.length > 0 ? savedEntry.trackers : undefined);
       const playback: BtStreamPlayback = {
         streamUrl, title, subtitleFiles, resumePositionMs,
+        refreshPeers: (): void => this.refreshPeers(),
         reconnect: (positionMs?: number, durationMs?: number): Promise<void> => this.reconnect(positionMs, durationMs),
         stop: async (positionMs?: number, durationMs?: number): Promise<void> => {
           if (!this.closed && remember && positionMs !== undefined) {
@@ -471,6 +493,7 @@ export class BtStreamSession {
       Number.isFinite(durationMs) && durationMs > 0) {
       targetOffset = Math.floor(Math.max(0.01, Math.min(0.98, positionMs / durationMs)) * this.activeFileSize);
     }
+    this.resumeOffset = targetOffset;
     const prebufLen: number = Math.min(2 * MIB, Math.max(1, this.activeFileSize - targetOffset));
     torrentNapi.prioritizeRange(this.taskId, this.activeFileIndex, targetOffset, prebufLen);
     torrentNapi.prioritizeAhead(this.taskId, this.activeFileIndex, targetOffset);

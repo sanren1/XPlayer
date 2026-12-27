@@ -173,6 +173,12 @@ export struct TouchLightButton {
     return hdsFloatingStyle(this.materialLevel);
   }
 
+  private resolvedWidth(): number | undefined {
+    return this.fixedWidth !== undefined
+      ? this.fixedWidth
+      : (this.measuredWidth > 0 ? Math.ceil(this.measuredWidth) : undefined);
+  }
+
   @Builder private tabLabel() {
     Stack({ alignContent: Alignment.Center }) {
       this.content()
@@ -192,7 +198,6 @@ export struct TouchLightButton {
     .barFloatingStyle(this.floatingStyle())
     .scrollable(false)
     .width(widthVp + 2 * BAR_INSET).height(this.fixedHeight + 2 * BAR_INSET)
-    .position({ x: -BAR_INSET, y: -BAR_INSET })
     .responseRegion({ x: BAR_INSET, y: BAR_INSET, width: widthVp, height: this.fixedHeight })
     .clip(false)
     .enabled(this.isEnabled)
@@ -212,15 +217,29 @@ export struct TouchLightButton {
           .constraintSize({ minWidth: this.fixedHeight })
           .visibility(Visibility.Hidden)
           .accessibilityLevel('no-hide-descendants')
-          .onAreaChange((_old: Area, area: Area): void => { this.measuredWidth = Number(area.width); })
+          .onAreaChange((_old: Area, area: Area): void => {
+            const nextW: number = Math.ceil(Number(area.width));
+            if (nextW > 0 && nextW !== Math.ceil(this.measuredWidth)) {
+              this.measuredWidth = nextW;
+            }
+          })
         }
         if (this.fixedWidth !== undefined || this.measuredWidth > 0) {
-          WithTheme({ colorMode: this.darkGlass ? ThemeColorMode.DARK : ThemeColorMode.SYSTEM }) {
-            this.nativeBar(this.fixedWidth ?? this.measuredWidth)
-          }
+          ForEach([`${Math.ceil(this.fixedWidth ?? this.measuredWidth)}x${this.fixedHeight}:${this.materialLevel}:${this.darkGlass ? 1 : 0}`],
+            (_key: string): void => {
+              Column() {
+                WithTheme({ colorMode: this.darkGlass ? ThemeColorMode.DARK : ThemeColorMode.SYSTEM }) {
+                  this.nativeBar(Math.ceil(this.fixedWidth ?? this.measuredWidth))
+                }
+              }
+              .width(Math.ceil(this.fixedWidth ?? this.measuredWidth) + 2 * BAR_INSET)
+              .height(this.fixedHeight + 2 * BAR_INSET)
+              .position({ x: -BAR_INSET, y: -BAR_INSET })
+              .clip(false)
+            }, (key: string): string => key)
         }
       }
-      .width(this.fixedWidth).height(this.fixedHeight)
+      .width(this.resolvedWidth()).height(this.fixedHeight)
       .clip(false)
     } else {
       Button({ type: ButtonType.Capsule }) {

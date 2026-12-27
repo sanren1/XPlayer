@@ -11,7 +11,7 @@ import {
 } from './TmdbDetailModel';
 import {
   AsyncLimiter, DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, FALLBACK_TMDB_API_BASE, ParsedTitle, PosterMatch,
-  PickContext, SearchStep, TmdbAuth, TmdbDiscoveryItem, TmdbErrorCategory, TmdbImageSize, TmdbKind, TmdbResult, TmdbTestResult,
+  PickContext, SearchStep, TmdbAuth, TmdbDiscoverSortBy, TmdbDiscoveryItem, TmdbErrorCategory, TmdbImageSize, TmdbKind, TmdbResult, TmdbTestResult,
   authOf, classifyTmdbFailure, discoveryDiscoverUrl, discoveryNowPlayingUrl, discoveryOnTheAirUrl, discoveryTopRatedUrl, discoveryTrendingUrl,
   externalPosterFileName, findByImdbUrl, matchSource, parseTmdbDiscoveryList, rankCandidates, TmdbCandidate,
   configurationUrl, imageUrl, normalizeHttpsBase, pickResult, posterFileName, requiresExactPosterTitle,
@@ -317,14 +317,28 @@ export class TmdbClient {
     return parseTmdbDiscoveryList('movie', reply.body);
   }
 
-  /** Fetches TMDB popular discovery list (`/3/discover/{kind}`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
-  async discoverPopular(kind: TmdbKind, cacheDir: string, page: number = 1): Promise<Array<TmdbDiscoveryItem>> {
+  /** Fetches TMDB discovery list (`/3/discover/{kind}`). Page 1 uses a 6-hour disk cache; later pages fetch live. */
+  async discoverPopular(
+    kind: TmdbKind,
+    cacheDir: string,
+    page: number = 1,
+    genreId?: number,
+    sortBy: TmdbDiscoverSortBy = 'popularity.desc'
+  ): Promise<Array<TmdbDiscoveryItem>> {
     const auth: TmdbAuth | undefined = this.auth;
     if (auth === undefined) return [];
     const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
-    const url: string = discoveryDiscoverUrl(kind, this.language, auth.apiKey, this.apiBase, safePage);
+    const safeGenreId: number | undefined = genreId !== undefined && Number.isInteger(genreId) && genreId > 0
+      ? genreId
+      : undefined;
+    const safeSortBy: TmdbDiscoverSortBy = sortBy === 'vote_average.desc' ? 'vote_average.desc' : 'popularity.desc';
+    const url: string = discoveryDiscoverUrl(kind, this.language, auth.apiKey, this.apiBase, safePage, safeGenreId, safeSortBy);
     if (safePage === 1) {
-      return this.fetchDiscoveryList(kind, url, cacheDir, `aggregate-tmdb-discover-${kind}.json`);
+      const sortSuffix: string = safeSortBy === 'vote_average.desc' ? '-sr' : '';
+      const cacheName: string = safeGenreId !== undefined
+        ? `aggregate-tmdb-discover-${kind}-g${safeGenreId}${sortSuffix}.json`
+        : `aggregate-tmdb-discover-${kind}${sortSuffix}.json`;
+      return this.fetchDiscoveryList(kind, url, cacheDir, cacheName);
     }
     const reply: RawHttpResponse = await this.limiter.run((): Promise<RawHttpResponse> =>
       this.requestRaw(url, auth.bearer, http.HttpDataType.STRING));

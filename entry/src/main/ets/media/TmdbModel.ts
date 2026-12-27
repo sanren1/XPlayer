@@ -9,6 +9,7 @@ import type { AnitomyElements } from './AnitomyParser.ts';
 import { extractEpisodeKey, locateEpisode, tokenizeTitle } from './LocalSubtitleDiscovery.ts';
 
 export type TmdbKind = 'movie' | 'tv';
+export type TmdbDiscoverSortBy = 'popularity.desc' | 'vote_average.desc';
 export type PosterSource = 'tmdb' | 'bangumi' | 'anilist';
 export type TmdbImageSize = 'w154' | 'w300' | 'w342' | 'w500' | 'w780' | 'w1280';
 export type TmdbErrorCategory = 'timeout' | 'dns' | 'tls' | 'http';
@@ -722,6 +723,41 @@ export function formatCacheSize(bytes: number): string {
   return bytes < 1024 * 1024 ? '<1 MB' : `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
+export interface DiscoveryGenreOption {
+  readonly id: number;
+  readonly label: string;
+}
+
+export const TMDB_MOVIE_GENRE_OPTIONS: ReadonlyArray<DiscoveryGenreOption> = [
+  { id: 28, label: '动作' },
+  { id: 878, label: '科幻' },
+  { id: 18, label: '剧情' },
+  { id: 35, label: '喜剧' },
+  { id: 9648, label: '悬疑' },
+  { id: 53, label: '惊悚' },
+  { id: 80, label: '犯罪' },
+  { id: 16, label: '动画' },
+  { id: 12, label: '冒险' },
+  { id: 14, label: '奇幻' },
+  { id: 10749, label: '爱情' },
+  { id: 99, label: '纪录' },
+  { id: 10752, label: '战争' },
+  { id: 27, label: '恐怖' }
+];
+
+export const TMDB_TV_GENRE_OPTIONS: ReadonlyArray<DiscoveryGenreOption> = [
+  { id: 18, label: '剧情' },
+  { id: 35, label: '喜剧' },
+  { id: 10765, label: '科幻奇幻' },
+  { id: 80, label: '犯罪' },
+  { id: 9648, label: '悬疑' },
+  { id: 10759, label: '动作冒险' },
+  { id: 16, label: '动画' },
+  { id: 99, label: '纪录' },
+  { id: 10751, label: '家庭' },
+  { id: 10764, label: '真人秀' }
+];
+
 export interface TmdbDiscoveryItem {
   readonly kind: TmdbKind;
   readonly id: number;
@@ -732,6 +768,7 @@ export interface TmdbDiscoveryItem {
   readonly rating?: number;
   readonly overview?: string;
   readonly releaseDate?: string;
+  readonly genreIds?: ReadonlyArray<number>;
 }
 
 interface RawTmdbDiscoveryEntry {
@@ -745,6 +782,7 @@ interface RawTmdbDiscoveryEntry {
   readonly first_air_date?: string;
   readonly vote_average?: number;
   readonly overview?: string;
+  readonly genre_ids?: ReadonlyArray<number>;
 }
 
 /** Parses TMDB discovery / search list responses (`{ results: [...] }`) into normalized items. */
@@ -797,6 +835,21 @@ export function parseTmdbDiscoveryList(kind: TmdbKind, rawJson: string): Array<T
     const overview: string | undefined = typeof entry.overview === 'string' && entry.overview.trim().length > 0
       ? entry.overview.trim()
       : undefined;
+    let genreIds: Array<number> | undefined = undefined;
+    if (Array.isArray(entry.genre_ids)) {
+      const collected: Array<number> = [];
+      const seenGenres: Set<number> = new Set<number>();
+      for (let g: number = 0; g < entry.genre_ids.length; g++) {
+        const gid: number = entry.genre_ids[g];
+        if (typeof gid === 'number' && Number.isInteger(gid) && gid > 0 && !seenGenres.has(gid)) {
+          seenGenres.add(gid);
+          collected.push(gid);
+        }
+      }
+      if (collected.length > 0) {
+        genreIds = collected;
+      }
+    }
     seen.add(id);
     out.push({
       kind,
@@ -807,7 +860,8 @@ export function parseTmdbDiscoveryList(kind: TmdbKind, rawJson: string): Array<T
       posterPath,
       rating,
       overview,
-      releaseDate
+      releaseDate,
+      genreIds
     });
   }
   return out;
@@ -843,17 +897,24 @@ export function discoveryNowPlayingUrl(language: string, apiKey: string | undefi
   return url;
 }
 
-/** Builds TMDB v3 `/3/discover/{kind}?sort_by=popularity.desc&vote_count.gte=50&page={page}` URL. */
+/** Builds TMDB v3 `/3/discover/{kind}` URL sorted by popularity (vote_count.gte=50) or rating (vote_count.gte=200). */
 export function discoveryDiscoverUrl(
   kind: TmdbKind,
   language: string,
   apiKey: string | undefined,
   apiBase?: string,
-  page: number = 1
+  page: number = 1,
+  genreId?: number,
+  sortBy: TmdbDiscoverSortBy = 'popularity.desc'
 ): string {
   const base: string = resolveBase(apiBase, DEFAULT_TMDB_API_BASE);
   const safePage: number = Number.isInteger(page) && page >= 1 ? page : 1;
-  let url: string = `${base}/3/discover/${kind}?sort_by=popularity.desc&vote_count.gte=50&page=${safePage}&language=${encodeURIComponent(language)}`;
+  const resolvedSort: TmdbDiscoverSortBy = sortBy === 'vote_average.desc' ? 'vote_average.desc' : 'popularity.desc';
+  const minVotes: number = resolvedSort === 'vote_average.desc' ? 200 : 50;
+  let url: string = `${base}/3/discover/${kind}?sort_by=${resolvedSort}&vote_count.gte=${minVotes}&page=${safePage}&language=${encodeURIComponent(language)}`;
+  if (genreId !== undefined && Number.isInteger(genreId) && genreId > 0) {
+    url += `&with_genres=${genreId}`;
+  }
   if (apiKey !== undefined) url += `&api_key=${encodeURIComponent(apiKey)}`;
   return url;
 }

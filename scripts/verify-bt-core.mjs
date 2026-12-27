@@ -786,8 +786,8 @@ console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wi
   }
   assert.ok(proxy.includes('BT_RANGE_TIMEOUT_MS: number = 30_000'),
     'LoopbackBtRangeProxy.ets must contain BT_RANGE_TIMEOUT_MS: number = 30_000');
-  assert.ok(cpp.includes('download_payload_rate < 4 * 1024'),
-    'torrent_napi.cpp must reannounce when download_payload_rate < 4 * 1024');
+  assert.ok(cpp.includes('download_payload_rate < 8 * 1024'),
+    'torrent_napi.cpp must reannounce when download_payload_rate < 8 * 1024');
   const mpvEngineSrc = read('ets/player/MpvPlayerEngine.ets');
   for (const tokenStr of ['cache-pause-initial', 'cache-pause-wait']) {
     assert.ok(mpvEngineSrc.includes(tokenStr), `MpvPlayerEngine.ets must contain ${tokenStr}`);
