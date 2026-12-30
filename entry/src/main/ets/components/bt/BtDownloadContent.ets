@@ -16,15 +16,16 @@ import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { EdgeFades } from '../EdgeFades';
 import { EmptyState } from '../EmptyState';
-import { GlassSurface, immersiveMenuMaterial, TouchLightButton } from '../GlassSurface';
-import { GroupCard, RowDivider } from '../GroupCard';
+import { GlassSurface, ImmersivePressSurface, immersiveMenuMaterial, TouchLightButton } from '../GlassSurface';
+import { GroupCard } from '../GroupCard';
 import { ListRow } from '../ListRow';
 import { SheetDialog } from '../SheetDialog';
-import { SymbolButton } from '../SymbolButton';
 import { LocalTargetSheet } from '../home/LocalTargetSheet';
 import { btSavedPlaylist } from '../home/HomePlayback';
 import { CopyTransferStatus } from '../home/CopyTransferStatus';
 import { CopyTransferView, EMPTY_COPY_TRANSFER } from '../../media/TransferCenterModel';
+import { NetworkCopyQueue } from '../../media/NetworkCopyQueue';
+import type { ResumableCopyTaskView } from '../../media/ResumableCopyModel';
 import { BtSourceInput, BtStreamPlayback, BtStreamSession, formatBtErrorMessage } from '../../media/BtStreamSession';
 import { BtAddLinkDialog, BtManualAction, BtManualSource } from './BtAddLinkDialog';
 import { BtBufferDialog } from './BtBufferDialog';
@@ -46,6 +47,56 @@ interface BtLocalFile {
   readonly sourcePath: string;
   readonly isVideo: boolean;
 }
+
+interface ActiveStreamVideoItem {
+  readonly index: number;
+  readonly name: string;
+  readonly playable: boolean;
+  readonly progressText: string;
+}
+
+@Component
+struct ActiveStreamVideoRow {
+  @Prop item: ActiveStreamVideoItem = { index: 0, name: '', playable: false, progressText: '' };
+  @Prop showDivider: boolean = false;
+  @Prop disabled: boolean = false;
+  onPlay: () => void = () => {};
+
+  build() {
+    Column() {
+      if (this.showDivider) {
+        Divider().strokeWidth(0.5).color(Tokens.separator).margin({ left: Tokens.space3, right: Tokens.space3 })
+      }
+      Row({ space: Tokens.space2 }) {
+        SymbolGlyph($r('sys.symbol.play_fill'))
+          .fontSize(14)
+          .fontColor([this.item.playable ? Tokens.accent : Tokens.textSecondary])
+        Text(this.item.name)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(this.item.playable ? Tokens.text : Tokens.textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Text(this.item.progressText)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(this.item.playable ? Tokens.accent : Tokens.textSecondary)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 40 })
+      .padding({ left: Tokens.space3, right: Tokens.space3 })
+      .opacity(this.item.playable ? 1 : 0.45)
+      .enabled(this.item.playable && !this.disabled)
+      .accessibilityText(this.item.playable ? ('播放 ' + this.item.name) : (this.item.name + '，' + this.item.progressText))
+      .onClick((): void => {
+        if (this.item.playable) {
+          this.onPlay();
+        }
+      })
+    }.width('100%')
+  }
+}
+
+type BtDownloadSection = 'active' | 'completed';
 
 @CustomDialog
 struct BtDownloadConfirmDialog {
@@ -98,9 +149,10 @@ export struct BtDownloadContent {
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @Prop showBack: boolean = false;
   @Prop showSidebarButton: boolean = false;
+  @Prop narrow: boolean = false;
   @Prop tabBarInset: number = 0;
   @Prop folders: Array<SavedLocalFolder> = [];
-  @StorageProp('networkCopyTransfer') private copyTransfer: CopyTransferView = EMPTY_COPY_TRANSFER;
+  @StorageProp('networkCopyQueue') private copyQueue: Array<ResumableCopyTaskView> = [];
   @Prop defaultDownloadDirUri: string = '';
   @Prop trackerUrl: string = DEFAULT_TRACKER_LIST_URL;
   @Prop cacheLimitMb: number = 2048;
@@ -112,6 +164,10 @@ export struct BtDownloadContent {
   onPlayLocalFile: (uri: string, title: string, playlist: ReadonlyArray<MediaItem>) => void = () => {};
   @State private rows: Array<BtDownloadTaskView> = [];
   @State private fileVisibility: Map<string, boolean> = new Map<string, boolean>();
+  @State private activeVideoVisibility: Map<string, boolean> = new Map<string, boolean>();
+  @State private activeSectionExpanded: boolean = true;
+  @State private completedSectionExpanded: boolean = true;
+  @State private openingStreamTaskId: string = '';
   @State private deletingTask: string = '';
   @State private deletionProgress: string = '';
   @State private query: string = '';
@@ -133,17 +189,55 @@ export struct BtDownloadContent {
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
   private unsubscribe: (() => void) | undefined;
   private alive: boolean = false;
+  private touchFeedback?: TouchFeedback;
+  private rowById: Map<string, BtDownloadTaskView> = new Map<string, BtDownloadTaskView>();
+  private cachedActiveRows: Array<BtDownloadTaskView> = [];
+  private cachedCompletedRows: Array<BtDownloadTaskView> = [];
+  private cachedMoveRows: Array<BtDownloadTaskView> = [];
+  private cachedCompletedQuery: string = '';
+  private cachedRowsRef: Array<BtDownloadTaskView> | undefined = undefined;
+  private localFilesCache: Map<string, CachedLocalFiles> = new Map<string, CachedLocalFiles>();
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
+  private updateRows(next: Array<BtDownloadTaskView>): void {
+    this.rows = next;
+    this.rebuildRowCaches();
+  }
+
+  private rebuildRowCaches(): void {
+    const byId: Map<string, BtDownloadTaskView> = new Map<string, BtDownloadTaskView>();
+    const active: Array<BtDownloadTaskView> = [];
+    const completed: Array<BtDownloadTaskView> = [];
+    const moves: Array<BtDownloadTaskView> = [];
+    const q: string = this.query.trim().toLowerCase();
+    for (const row of this.rows) {
+      byId.set(row.taskId, row);
+      if (row.move !== undefined) moves.push(row);
+      if (row.state !== 'completed') {
+        active.push(row);
+      } else if (!row.move && (q.length === 0 || row.title.toLowerCase().includes(q))) {
+        completed.push(row);
+      }
+    }
+    this.rowById = byId;
+    this.cachedActiveRows = active;
+    this.cachedCompletedRows = completed;
+    this.cachedMoveRows = moves;
+    this.cachedCompletedQuery = q;
+    this.cachedRowsRef = this.rows;
+  }
+
   aboutToAppear(): void {
     this.alive = true;
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
     this.fileVisibility = new Map<string, boolean>(rememberedFileVisibility);
     this.barHeight = this.topInset + Tokens.space3 + HEADER_VP;
     const context: common.UIAbilityContext = this.context();
     this.manager = BtDownloadManager.get(context);
+    void NetworkCopyQueue.get(context).ensureLoaded();
     this.observeRows(true);
   }
 
@@ -156,7 +250,13 @@ export struct BtDownloadContent {
     const manager: BtDownloadManager | undefined = this.manager;
     if (!this.alive || manager === undefined || this.unsubscribe !== undefined) return;
     this.rows = manager.list();
-    this.unsubscribe = manager.subscribe((): void => { if (this.alive) this.rows = manager.list(); });
+    this.rebuildRowCaches?.();
+    this.unsubscribe = manager.subscribe((): void => {
+      if (this.alive) {
+        this.rows = manager.list();
+        this.rebuildRowCaches?.();
+      }
+    });
   }
 
   private persistFileVisibility(): void {
@@ -453,6 +553,12 @@ export struct BtDownloadContent {
   }
 
   private async retryDownload(taskId: string): Promise<void> {
+    if (this.manager?.hasActiveStream(taskId) === true) {
+      if (this.alive) {
+        this.getUIContext().getPromptAction().showToast({ message: '正在边下边播，请先退出播放再重试' });
+      }
+      return;
+    }
     if (await this.manager?.retry(taskId) === false && this.alive) {
       this.getUIContext().getPromptAction().showToast({ message: '暂时无法重试，请重新添加资源' });
     }
@@ -543,14 +649,26 @@ export struct BtDownloadContent {
     this.detailDialog.open();
   }
 
-  private activeRows(waiting: boolean = false): Array<BtDownloadTaskView> {
-    return this.rows.filter((row: BtDownloadTaskView): boolean => row.state !== 'completed' &&
-      (row.state === 'paused' || row.state === 'error' || row.state === 'queued') === waiting);
+  private ensureRowCaches(): void {
+    const q: string = this.query.trim().toLowerCase();
+    if (this.cachedRowsRef !== this.rows || this.cachedCompletedQuery !== q) {
+      this.rebuildRowCaches();
+    }
+  }
+
+  private activeRows(): Array<BtDownloadTaskView> {
+    this.ensureRowCaches();
+    return this.cachedActiveRows;
   }
 
   private completedRows(): Array<BtDownloadTaskView> {
-    return this.rows.filter((row: BtDownloadTaskView): boolean => row.state === 'completed' && !row.move &&
-      row.title.toLowerCase().includes(this.query.trim().toLowerCase()));
+    this.ensureRowCaches();
+    return this.cachedCompletedRows;
+  }
+
+  private moveRows(): Array<BtDownloadTaskView> {
+    this.ensureRowCaches();
+    return this.cachedMoveRows;
   }
 
   private hasRunningTasks(): boolean {
@@ -571,17 +689,24 @@ export struct BtDownloadContent {
 
   private status(row: BtDownloadTaskView): string {
     const pct: number = Math.floor(row.progress * 100);
-    if (row.state === 'paused') return `已暂停 · ${pct}%`;
-    if (row.state === 'queued') return '等待下载';
-    if (row.state === 'copying') return '正在保存到本地目录…';
+    const size: string = this.sizeProgress(row);
+    if (row.state === 'paused') return `已暂停 · ${pct}% · ${size}`;
+    if (row.state === 'queued') return `等待下载 · ${size}`;
+    if (row.state === 'copying') return `正在保存到本地目录… · ${size}`;
     if (row.state === 'error') return row.errorMessage ?? '下载未完成';
     const eta: string = row.state === 'downloading' && row.totalBytes !== undefined &&
       row.downloadedBytes !== undefined && row.totalBytes > row.downloadedBytes && row.downloadRate > 0
       ? formatEta(row.totalBytes - row.downloadedBytes, row.downloadRate)
       : '';
     return eta.length > 0
-      ? `${pct}% · ${formatSize(row.downloadRate)}/s · ${eta} · ${row.numPeers} 节点`
-      : `${pct}% · ${formatSize(row.downloadRate)}/s · ${row.numPeers} 节点`;
+      ? `${pct}% · ${size} · ${formatSize(row.downloadRate)}/s · ${eta} · ${row.numPeers} 节点`
+      : `${pct}% · ${size} · ${formatSize(row.downloadRate)}/s · ${row.numPeers} 节点`;
+  }
+
+  private sizeProgress(row: BtDownloadTaskView): string {
+    const downloaded: number = Math.max(0, row.downloadedBytes ?? 0);
+    const total: number = Math.max(0, row.totalBytes ?? 0);
+    return `${formatSize(downloaded)} / ${total > 0 ? formatSize(total) : '未知'}`;
   }
 
   private fileName(uri: string): string {
@@ -594,12 +719,19 @@ export struct BtDownloadContent {
 
   private localFiles(taskId: string): Array<BtLocalFile> {
     const detail: BtDownloadTaskDetail | undefined = this.manager?.detail(taskId);
-    return (detail?.savedFiles ?? []).map((saved: BtSavedDownloadFile): BtLocalFile => {
+    const savedList: Array<BtSavedDownloadFile> = detail?.savedFiles ?? [];
+    const cached: CachedLocalFiles | undefined = this.localFilesCache.get(taskId);
+    if (cached !== undefined && cached.count === savedList.length) {
+      return cached.files;
+    }
+    const files: Array<BtLocalFile> = savedList.map((saved: BtSavedDownloadFile): BtLocalFile => {
       const file: TorrentFileInfo | undefined = detail?.files.find((entry: TorrentFileInfo): boolean => entry.index === saved.fileIndex);
       const name: string = file === undefined ? this.fileName(saved.uri) : (file.path.split(/[\\/]/).pop() ?? '');
       return { uri: saved.uri, name, sourcePath: file?.path ?? saved.relativePath,
         isVideo: file?.isVideo ?? hasSupportedVideoSuffix(name) };
     }).sort((a: BtLocalFile, b: BtLocalFile): number => compareBtFilePaths(a.sourcePath, b.sourcePath));
+    this.localFilesCache.set(taskId, { count: savedList.length, files });
+    return files;
   }
 
   private playLocalFile(taskId: string, uri: string): void {
@@ -660,7 +792,7 @@ export struct BtDownloadContent {
         .fontSize(18).fontWeight(FontWeight.Medium).fontColor([Tokens.text])
         .rotate({ angle: this.filesVisible(task.item) ? 180 : 0 })
     }
-    .attributeModifier(new TouchFeedback(this.getUIContext()))
+    .attributeModifier(this.touchFeedback)
     .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
     .accessibilityText((this.filesVisible(task.item) ? '收起文件 ' : '展开文件 ') + task.item.title)
     .onClick((): void => {
@@ -671,96 +803,278 @@ export struct BtDownloadContent {
     })
   }
 
-  @Builder private taskList(waiting: boolean) {
-    Repeat<BtDownloadTaskView>(this.activeRows(waiting))
-      .each((task: RepeatItem<BtDownloadTaskView>) => {
-        Column() {
-          if (task.index > 0) RowDivider()
+  private sectionTitle(section: BtDownloadSection): string {
+    return section === 'active' ? '进行中' : '已完成';
+  }
+
+  private sectionCount(section: BtDownloadSection): number {
+    return section === 'active' ? this.activeRows().length : this.completedRows().length;
+  }
+
+  private sectionExpanded(section: BtDownloadSection): boolean {
+    return section === 'active' ? this.activeSectionExpanded : this.completedSectionExpanded;
+  }
+
+  private toggleSection(section: BtDownloadSection): void {
+    if (section === 'active') {
+      this.activeSectionExpanded = !this.activeSectionExpanded;
+    } else {
+      this.completedSectionExpanded = !this.completedSectionExpanded;
+    }
+  }
+
+  @Builder private sectionHeader(section: BtDownloadSection) {
+    Row({ space: Tokens.space2 }) {
+      Text(`${this.sectionTitle(section)} · ${this.sectionCount(section)}`)
+        .fontSize(Tokens.fontCaption)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Tokens.textSecondary)
+      Blank()
+      SymbolGlyph($r('sys.symbol.chevron_down'))
+        .fontSize(14)
+        .fontColor([Tokens.textSecondary])
+        .rotate({ angle: this.sectionExpanded(section) ? 0 : -90 })
+    }
+    .width('100%')
+    .height(36)
+    .padding({ left: Tokens.space2, right: Tokens.space2 })
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText(`${this.sectionExpanded(section) ? '收起' : '展开'}${this.sectionTitle(section)}，共 ${this.sectionCount(section)} 项`)
+    .onClick((): void => {
+      this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+        this.toggleSection(section);
+      });
+    })
+  }
+
+  @Builder private taskList() {
+    Column({ space: Tokens.space3 }) {
+      Repeat<BtDownloadTaskView>(this.activeRows())
+        .each((task: RepeatItem<BtDownloadTaskView>) => {
           this.taskRow(task)
-        }.width('100%')
-      })
-      .key((row: BtDownloadTaskView): string => row.taskId)
+        })
+        .key((row: BtDownloadTaskView): string => row.taskId)
+    }
+    .width('100%')
   }
 
   private latestRow(fallback: BtDownloadTaskView): BtDownloadTaskView {
-    return this.rows.find((row: BtDownloadTaskView): boolean => row.taskId === fallback.taskId) ?? fallback;
+    return this.rowById.get(fallback.taskId) ?? fallback;
   }
 
   @Builder private taskRow(task: RepeatItem<BtDownloadTaskView>) {
-    Column({ space: Tokens.space1 }) {
-      Row({ space: Tokens.space2 }) {
-        Column() {
-          ListRow({ inset: false, onTap: (): void => this.showDetail(this.latestRow(task.item)) }) {
-            Text(this.latestRow(task.item).title)
-              .fontSize(Tokens.fontBody)
-              .fontColor(Tokens.text)
-              .fontWeight(FontWeight.Medium)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Row({ space: Tokens.space2 }) {
-              Text(this.status(this.latestRow(task.item)))
-                .fontSize(Tokens.fontCaption)
-                .fontColor(this.latestRow(task.item).state === 'error' ? Tokens.danger : Tokens.textSecondary)
-                .maxLines(1)
+    this.taskRowBody(task, this.latestRow(task.item))
+  }
+
+  @Builder private taskRowBody(task: RepeatItem<BtDownloadTaskView>, row: BtDownloadTaskView) {
+    Column() {
+      Column({ space: Tokens.space2 }) {
+        Row({ space: Tokens.space2 }) {
+          Column() {
+            ListRow({ inset: false, onTap: (): void => this.showDetail(row) }) {
+              Text(row.title)
+                .fontSize(Tokens.fontBody)
+                .fontColor(Tokens.text)
+                .fontWeight(FontWeight.Medium)
+                .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-              Row({ space: Tokens.space1 }) {
-                SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(12).fontColor([Tokens.textSecondary])
-                Text(this.latestRow(task.item).targetFolderName)
+              Row({ space: Tokens.space2 }) {
+                Text(this.status(row))
                   .fontSize(Tokens.fontCaption)
-                  .fontColor(Tokens.textSecondary)
+                  .fontColor(row.state === 'error' ? Tokens.danger : Tokens.textSecondary)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .flexShrink(1)
-              }.constraintSize({ maxWidth: '40%' })
-            }.width('100%')
+                  .layoutWeight(1)
+                Row({ space: Tokens.space1 }) {
+                  SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(12).fontColor([Tokens.textSecondary])
+                  Text(row.targetFolderName)
+                    .fontSize(Tokens.fontCaption)
+                    .fontColor(Tokens.textSecondary)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .flexShrink(1)
+                }.constraintSize({ maxWidth: '40%' })
+              }.width('100%')
+            }
           }
+          .layoutWeight(1)
+          .accessibilityText('详情：' + row.title + '，' + this.status(row) + '，' + row.targetFolderName)
+          Row({ space: 0 }) {
+            if (row.videoCount > 0 && row.state !== 'error') {
+              ImmersivePressSurface({
+                radius: Tokens.touchMin / 2,
+                fixedWidth: Tokens.touchMin,
+                fixedHeight: Tokens.touchMin,
+                minWidth: Tokens.touchMin,
+                minHeight: Tokens.touchMin,
+                bgColor: Color.Transparent,
+                isEnabled: this.isTaskPlayable(row),
+                a11yLabel: '边下边播',
+                onTap: (): void => { void this.playDownloadingTask(row.taskId); }
+              }) {
+                SymbolGlyph($r('sys.symbol.play_round_rectangle_fill'))
+                  .fontSize(20)
+                  .fontColor([this.isTaskPlayable(row) ? Tokens.accent : Tokens.textSecondary])
+                  .opacity(this.isTaskPlayable(row) ? 1 : 0.32)
+              }
+            }
+            if (row.state === 'paused') {
+              ImmersivePressSurface({
+                radius: Tokens.touchMin / 2,
+                fixedWidth: Tokens.touchMin,
+                fixedHeight: Tokens.touchMin,
+                minWidth: Tokens.touchMin,
+                minHeight: Tokens.touchMin,
+                bgColor: Color.Transparent,
+                a11yLabel: '继续下载',
+                onTap: (): void => this.manager?.resume(row.taskId)
+              }) {
+                SymbolGlyph($r('sys.symbol.play_fill')).fontSize(19).fontColor([Tokens.text])
+              }
+            } else if (row.state === 'downloading' || row.state === 'queued') {
+              ImmersivePressSurface({
+                radius: Tokens.touchMin / 2,
+                fixedWidth: Tokens.touchMin,
+                fixedHeight: Tokens.touchMin,
+                minWidth: Tokens.touchMin,
+                minHeight: Tokens.touchMin,
+                bgColor: Color.Transparent,
+                a11yLabel: '暂停下载',
+                onTap: (): void => this.manager?.pause(row.taskId)
+              }) {
+                SymbolGlyph($r('sys.symbol.pause_fill')).fontSize(19).fontColor([Tokens.text])
+              }
+            } else if (row.state === 'error') {
+              ImmersivePressSurface({
+                radius: Tokens.touchMin / 2,
+                fixedWidth: Tokens.touchMin,
+                fixedHeight: Tokens.touchMin,
+                minWidth: Tokens.touchMin,
+                minHeight: Tokens.touchMin,
+                bgColor: Color.Transparent,
+                a11yLabel: '重试下载',
+                onTap: (): void => { void this.retryDownload(row.taskId); }
+              }) {
+                SymbolGlyph($r('sys.symbol.arrow_clockwise_circle_fill'))
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Bolder)
+                  .fontColor([Tokens.text])
+              }
+            }
+            ImmersivePressSurface({
+              radius: Tokens.touchMin / 2,
+              fixedWidth: Tokens.touchMin,
+              fixedHeight: Tokens.touchMin,
+              minWidth: Tokens.touchMin,
+              minHeight: Tokens.touchMin,
+              bgColor: Color.Transparent,
+              a11yLabel: row.state === 'error' ? '移除任务' : '取消下载',
+              onTap: (): void => this.confirmCancel(task.item)
+            }) {
+              SymbolGlyph($r('sys.symbol.trash_fill')).fontSize(19).fontColor([Tokens.text])
+            }
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
+        if (row.state !== 'error') {
+          Progress({ value: this.latestRow(task.item).progress * 100, total: 100, type: ProgressType.Linear })
+            .width('100%').height(4)
+            .color(row.state === 'paused' ? Tokens.textSecondary : Tokens.accent)
+            .backgroundColor(Tokens.separator)
         }
-        .layoutWeight(1)
-        .accessibilityText('详情：' + this.latestRow(task.item).title + '，' + this.status(this.latestRow(task.item)) + '，' + this.latestRow(task.item).targetFolderName)
-        Row({ space: Tokens.space1 }) {
-          if (this.latestRow(task.item).state === 'paused') {
-            SymbolButton({ symbol: $r('sys.symbol.play_fill'), a11yLabel: '继续下载', onTap: (): void => this.manager?.resume(task.item.taskId) })
-          } else if (this.latestRow(task.item).state === 'downloading' || this.latestRow(task.item).state === 'queued') {
-            SymbolButton({ symbol: $r('sys.symbol.pause_fill'), a11yLabel: '暂停下载', onTap: (): void => this.manager?.pause(task.item.taskId) })
-          } else if (this.latestRow(task.item).state === 'error') {
-            SymbolButton({ symbol: $r('sys.symbol.arrow_clockwise_circle_fill'), a11yLabel: '重试下载',
-              onTap: (): void => { void this.retryDownload(task.item.taskId); } })
+        if ((row.state === 'downloading' || row.state === 'copying') &&
+          row.videoCount > 1 && row.savedLocalPaths.length === 0) {
+          Row({ space: Tokens.space1 }) {
+            Text(`视频列表（${row.videoCount} 集）`)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.textSecondary)
+              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_down'))
+              .fontSize(14)
+              .fontColor([Tokens.textSecondary])
+              .rotate({ angle: this.activeVideosExpanded(row) ? 180 : 0 })
           }
-          SymbolButton({
-            symbol: $r('sys.symbol.xmark_circle_fill'),
-            a11yLabel: this.latestRow(task.item).state === 'error' ? '移除任务' : '取消下载',
-            onTap: (): void => this.confirmCancel(task.item)
+          .width('100%')
+          .height(34)
+          .padding({ left: Tokens.space1, right: Tokens.space1 })
+          .alignItems(VerticalAlign.Center)
+          .accessibilityText((this.activeVideosExpanded(row) ? '收起视频列表 ' : '展开视频列表 ') + row.title)
+          .onClick((): void => {
+            this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
+              this.toggleActiveVideos(row);
+            });
           })
         }
-      }.width('100%').alignItems(VerticalAlign.Center)
-      if (this.latestRow(task.item).state !== 'error') {
-        Progress({ value: this.latestRow(task.item).progress * 100, total: 100, type: ProgressType.Linear })
-          .width('100%').height(4)
-          .color(this.latestRow(task.item).state === 'paused' ? Tokens.textSecondary : Tokens.accent)
-          .backgroundColor(Tokens.separator)
+        if (row.savedLocalPaths.length > 0) {
+          Row() {
+            Text(`已保存文件（${row.savedLocalPaths.length} 个）`)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.textSecondary)
+              .layoutWeight(1)
+            this.fileToggle(task, false)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .padding({ left: Tokens.space1 })
+        }
       }
-      if (this.latestRow(task.item).savedLocalPaths.length > 0) {
-        this.fileToggle(task, false)
-      }
-      if (this.filesVisible(this.latestRow(task.item))) {
-        Column({ space: 2 }) {
-          ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile) => {
-            ListRow({
-              title: file.name,
-              symbol: file.isVideo ? $r('sys.symbol.play_fill') : undefined,
-              detail: file.isVideo ? undefined : '附件',
-              onTap: (): void => { if (file.isVideo) this.playLocalFile(task.item.taskId, file.uri); }
-            })
-          }, (file: BtLocalFile): string => file.uri)
+      .width('100%')
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+      if ((row.state === 'downloading' || row.state === 'copying') &&
+        row.videoCount > 1 && row.savedLocalPaths.length === 0 &&
+        this.activeVideosExpanded(row)) {
+        Column() {
+          Column() {
+            ForEach(this.activeStreamVideos(row), (item: ActiveStreamVideoItem, index: number) => {
+              ActiveStreamVideoRow({
+                item,
+                showDivider: index > 0,
+                disabled: this.openingStreamTaskId === row.taskId,
+                onPlay: (): void => {
+                  void this.playDownloadingTask(row.taskId, item.index);
+                }
+              })
+            }, (item: ActiveStreamVideoItem): string => String(item.index))
+          }
+          .width('100%')
+          .backgroundColor(Tokens.card)
+          .borderRadius(Tokens.radiusM)
+          .clip(true)
         }
         .width('100%')
-        .padding({ top: 4 })
+        .padding({ left: Tokens.space3, right: Tokens.space3, bottom: Tokens.space3 })
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -6 })))
+      }
+      if (this.filesVisible(row) && row.savedLocalPaths.length > 0) {
+        Column() {
+          Column() {
+            ForEach(this.localFiles(row.taskId), (file: BtLocalFile, index: number) => {
+              Column() {
+                if (index > 0) {
+                  Divider().strokeWidth(0.5).color(Tokens.separator).margin({ left: Tokens.space3, right: Tokens.space3 })
+                }
+                ListRow({
+                  title: file.name,
+                  symbol: file.isVideo ? $r('sys.symbol.play_fill') : undefined,
+                  detail: file.isVideo ? undefined : '附件',
+                  onTap: (): void => { if (file.isVideo) this.playLocalFile(task.item.taskId, file.uri); }
+                })
+              }.width('100%')
+            }, (file: BtLocalFile): string => file.uri)
+          }
+          .width('100%')
+          .backgroundColor(Tokens.card)
+          .borderRadius(Tokens.radiusM)
+          .clip(true)
+        }
+        .width('100%')
+        .padding({ left: Tokens.space3, right: Tokens.space3, bottom: Tokens.space3 })
         .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 })))
       }
     }
     .width('100%')
-    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1, bottom: Tokens.space2 })
+    .backgroundColor(Tokens.surface)
+    .borderRadius(Tokens.radiusL)
+    .clip(true)
   }
 
   private filesVisible(row: BtDownloadTaskView): boolean {
@@ -803,6 +1117,71 @@ export struct BtDownloadContent {
     if (!this.alive) return;
     if (pendingMove && linked === files.length) this.openTaskTarget(taskId, pendingMove);
     else this.getUIContext().getPromptAction().showToast({ message: `已关联 ${linked}/${files.length} 个文件。 ` + reason });
+  }
+
+  private isTaskPlayable(row: BtDownloadTaskView): boolean {
+    return (row.state === 'downloading' || row.state === 'copying') &&
+      row.playableFileIndices.length > 0 &&
+      this.openingStreamTaskId !== row.taskId;
+  }
+
+  private async playDownloadingTask(taskId: string, preferredFileIndex?: number): Promise<void> {
+    const manager: BtDownloadManager | undefined = this.manager;
+    if (manager === undefined || this.openingStreamTaskId.length > 0) return;
+    this.openingStreamTaskId = taskId;
+    try {
+      const playback: BtStreamPlayback = await manager.openStreamPlayback(taskId, preferredFileIndex, this.rememberPosition);
+      if (!this.alive) {
+        void playback.stop();
+        return;
+      }
+      this.onPlay(playback);
+    } catch (error) {
+      if (this.alive) {
+        const code: string = (error as Error).message;
+        const msg: string = code === 'BT_DOWNLOAD_NOT_PLAYABLE'
+          ? '首尾文件块尚未就绪，暂无法播放'
+          : formatBtErrorMessage(error as Error);
+        this.getUIContext().getPromptAction().showToast({ message: msg });
+      }
+    } finally {
+      if (this.alive && this.openingStreamTaskId === taskId) {
+        this.openingStreamTaskId = '';
+      }
+    }
+  }
+
+  private activeStreamVideos(row: BtDownloadTaskView): Array<ActiveStreamVideoItem> {
+    const detail: BtDownloadTaskDetail | undefined = this.manager?.detail(row.taskId);
+    if (detail === undefined) return [];
+    const playableSet: Set<number> = new Set<number>(row.playableFileIndices);
+    const fileBytes: Array<number> | undefined = detail.fileBytes;
+    const videos: Array<TorrentFileInfo> = detail.files
+      .filter((file: TorrentFileInfo): boolean => file.isVideo && file.size > 0)
+      .sort((a: TorrentFileInfo, b: TorrentFileInfo): number => compareBtFilePaths(a.path, b.path));
+    const items: Array<ActiveStreamVideoItem> = [];
+    for (const file of videos) {
+      const name: string = sanitizeTorrentFileName(file.path) || (file.path.split(/[\\/]/).pop() ?? file.path);
+      const playable: boolean = playableSet.has(file.index);
+      let progressText: string = '缓冲中';
+      if (playable) {
+        progressText = '可播放';
+      } else if (fileBytes !== undefined && file.index >= 0 && file.index < fileBytes.length) {
+        const bytes: number = Math.max(0, fileBytes[file.index]);
+        const pct: number = Math.min(99, Math.floor((bytes / file.size) * 100));
+        progressText = `${pct}% · 缓冲中`;
+      }
+      items.push({ index: file.index, name, playable, progressText });
+    }
+    return items;
+  }
+
+  private activeVideosExpanded(row: BtDownloadTaskView): boolean {
+    return this.activeVideoVisibility.get(row.taskId) === true;
+  }
+
+  private toggleActiveVideos(row: BtDownloadTaskView): void {
+    this.activeVideoVisibility.set(row.taskId, !this.activeVideosExpanded(row));
   }
 
   @Builder private completedMenu(row: BtDownloadTaskView) {
@@ -849,7 +1228,7 @@ export struct BtDownloadContent {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.textSecondary])
         }
-        .attributeModifier(new TouchFeedback(this.getUIContext()))
+        .attributeModifier(this.touchFeedback)
         .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
         .margin({ right: Tokens.space2 }).accessibilityText('文件操作').enabled(this.pendingTarget === undefined)
         .bindMenu(this.completedFileMenu(taskId, file), {
@@ -892,21 +1271,56 @@ export struct BtDownloadContent {
     }
   }
 
+  private confirmCancelCopy(item: ResumableCopyTaskView): void {
+    if (item.cancelling === true) return;
+    const label: string = item.state === 'error' ? '移除任务' : '取消复制';
+    this.openConfirmation(
+      label + '？',
+      `将取消「${item.title}」并删除未完成的临时文件。`,
+      label,
+      (): void => { void NetworkCopyQueue.get(this.context()).cancel(item.taskId); }
+    );
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Stack({ alignContent: Alignment.Top }) {
         Scroll() {
             Column({ space: Tokens.space4 }) {
-              if (this.copyTransfer.active) {
-                GroupCard({ header: '局域网复制' }) {
-                  CopyTransferStatus()
-                }
+              if (this.copyQueue.length > 0) {
+                Column({ space: Tokens.space2 }) {
+                  Row() {
+                    Text(`服务器复制 · ${this.copyQueue.length}`)
+                      .fontSize(Tokens.fontCaption)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Tokens.textSecondary)
+                  }
+                  .width('100%')
+                  .height(36)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .alignItems(VerticalAlign.Center)
+                  Column({ space: Tokens.space3 }) {
+                    Repeat<ResumableCopyTaskView>(this.copyQueue)
+                      .each((entry: RepeatItem<ResumableCopyTaskView>) => {
+                        CopyQueueTaskCard({
+                          item: entry.item,
+                          onResume: (): void => { const view: ResumableCopyTaskView = entry.item; NetworkCopyQueue.get(this.context()).resume(view.taskId); },
+                          onPause: (): void => { const view: ResumableCopyTaskView = entry.item; NetworkCopyQueue.get(this.context()).pause(view.taskId); },
+                          onRetry: (): void => { const view: ResumableCopyTaskView = entry.item; NetworkCopyQueue.get(this.context()).retry(view.taskId); },
+                          onCancel: (view: ResumableCopyTaskView): void => this.confirmCancelCopy(view)
+                        })
+                      })
+                      .key((item: ResumableCopyTaskView): string => item.taskId)
+                  }.width('100%')
+                }.width('100%')
+              } else {
+                FallbackCopyOrEmptySection({
+                  rows: this.rows,
+                  copyQueue: this.copyQueue,
+                  onSearch: (): void => this.onBack()
+                })
               }
-              if (this.rows.length === 0 && !this.copyTransfer.active) {
-                EmptyState({ symbol: $r('sys.symbol.arrow_down_to_line_circle_fill'), title: '暂无传输任务',
-                  actionLabel: '去搜索资源', onAction: (): void => this.onBack() })
-              }
-              Repeat<BtDownloadTaskView>(this.rows.filter((row: BtDownloadTaskView): boolean => row.move !== undefined))
+              Repeat<BtDownloadTaskView>(this.moveRows())
                 .each((task: RepeatItem<BtDownloadTaskView>) => {
                   GroupCard({ header: '文件移动' }) {
                     if (this.latestRow(task.item).move !== undefined) {
@@ -916,58 +1330,83 @@ export struct BtDownloadContent {
                 })
                 .key((row: BtDownloadTaskView): string => row.taskId)
               if (this.activeRows().length > 0) {
-                GroupCard({ header: '进行中' }) {
-                  this.taskList(false)
-                }
+                Column({ space: Tokens.space1 }) {
+                  this.sectionHeader('active')
+                  if (this.activeSectionExpanded) {
+                    Column() {
+                      this.taskList()
+                    }
+                    .width('100%')
+                    .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -6 })))
+                  }
+                }.width('100%')
               }
-              if (this.activeRows(true).length > 0) {
-                GroupCard({ header: '等待与异常' }) {
-                  this.taskList(true)
-                }
-              }
-              if (this.query.length > 0 || this.completedRows().length >= 8) {
-                Search({ value: this.query, placeholder: '搜索已完成任务' })
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
-                  .onChange((value: string): void => { this.query = value; })
-                if (this.completedRows().length === 0) {
-                  Text('没有匹配的已完成任务').fontColor(Tokens.textSecondary)
-                }
-              }
-              if (this.completedRows().length > 0) {
-                GroupCard({ header: '已完成' }) {
-                  Repeat<BtDownloadTaskView>(this.completedRows())
-                    .each((task: RepeatItem<BtDownloadTaskView>) => {
-                      Column() {
-                        if (task.index > 0) RowDivider()
-                        Row() {
-                          Column() {
-                            ListRow({ title: task.item.title, detail: this.deletingTask === task.item.taskId ?
-                              this.deletionProgress : this.completedSummary(task.item),
-                              onTap: (): void => this.showDetail(task.item) })
-                          }.layoutWeight(1)
-                          if (task.item.savedLocalPaths.length > 0) {
-                            this.fileToggle(task, true)
-                          }
-                          Button({ type: ButtonType.Circle }) {
-                            SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.text])
-                          }.width(Tokens.touchMin).height(Tokens.touchMin).padding(0).margin({ right: Tokens.space2 })
-                            .attributeModifier(new TouchFeedback(this.getUIContext()))
-                            .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + task.item.title)
-                            .bindMenu(this.completedMenu(task.item), { placement: Placement.BottomRight,
-                              systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                        }.width('100%').enabled(!this.deletingTask)
-                        if (this.deletingTask !== task.item.taskId && this.filesVisible(task.item)) {
-                          Column() {
-                            ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile) => {
-                              RowDivider()
-                              this.completedFileRow(task.item.taskId, file)
-                            }, (file: BtLocalFile): string => file.uri)
-                          }.width('100%').transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 })))
-                        }
+              if (this.completedRows().length > 0 || this.query.length > 0) {
+                Column({ space: Tokens.space2 }) {
+                  this.sectionHeader('completed')
+                  if (this.completedSectionExpanded) {
+                    if (this.query.length > 0 || this.completedRows().length >= 8) {
+                      Search({ value: this.query, placeholder: '搜索已完成任务' })
+                        .attributeModifier(this.touchFeedback)
+                        .onChange((value: string): void => { this.query = value; })
+                      if (this.completedRows().length === 0) {
+                        Text('没有匹配的已完成任务').fontColor(Tokens.textSecondary)
+                      }
+                    }
+                    if (this.completedRows().length > 0) {
+                      Column({ space: Tokens.space3 }) {
+                        Repeat<BtDownloadTaskView>(this.completedRows())
+                          .each((task: RepeatItem<BtDownloadTaskView>) => {
+                            Column() {
+                              Row() {
+                                Column() {
+                                  ListRow({ title: task.item.title, detail: this.deletingTask === task.item.taskId ?
+                                    this.deletionProgress : this.completedSummary(task.item),
+                                    onTap: (): void => this.showDetail(task.item) })
+                                }.layoutWeight(1)
+                                if (task.item.savedLocalPaths.length > 0) {
+                                  this.fileToggle(task, true)
+                                }
+                                Button({ type: ButtonType.Circle }) {
+                                  SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.text])
+                                }.width(Tokens.touchMin).height(Tokens.touchMin).padding(0).margin({ right: Tokens.space2 })
+                                  .attributeModifier(this.touchFeedback)
+                                  .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + task.item.title)
+                                  .bindMenu(this.completedMenu(task.item), { placement: Placement.BottomRight,
+                                    systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+                              }.width('100%').enabled(!this.deletingTask)
+                              if (this.deletingTask !== task.item.taskId && this.filesVisible(task.item) && task.item.savedLocalPaths.length > 0) {
+                                Column() {
+                                  Column() {
+                                    ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile, index: number) => {
+                                      Column() {
+                                        if (index > 0) {
+                                          Divider().strokeWidth(0.5).color(Tokens.separator).margin({ left: Tokens.space3, right: Tokens.space3 })
+                                        }
+                                        this.completedFileRow(task.item.taskId, file)
+                                      }.width('100%')
+                                    }, (file: BtLocalFile): string => file.uri)
+                                  }
+                                  .width('100%')
+                                  .backgroundColor(Tokens.card)
+                                  .borderRadius(Tokens.radiusM)
+                                  .clip(true)
+                                }
+                                .width('100%')
+                                .padding({ left: Tokens.space3, right: Tokens.space3, bottom: Tokens.space3 })
+                                .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 })))
+                              }
+                            }
+                            .width('100%')
+                            .backgroundColor(Tokens.surface)
+                            .borderRadius(Tokens.radiusL)
+                            .clip(true)
+                          })
+                          .key((row: BtDownloadTaskView): string => row.taskId)
                       }.width('100%')
-                    })
-                    .key((row: BtDownloadTaskView): string => row.taskId)
-                }
+                    }
+                  }
+                }.width('100%')
               }
             }
             .width('100%')
@@ -982,5 +1421,288 @@ export struct BtDownloadContent {
       this.floatingToggleAction()
     }.width('100%').height('100%').backgroundColor(Tokens.bg)
     .onVisibleAreaChange([0.0, 0.01], (visible: boolean, ratio: number): void => this.observeRows(visible || ratio > 0))
+  }
+}
+
+interface CachedLocalFiles {
+  readonly count: number;
+  readonly files: Array<BtLocalFile>;
+}
+
+function formatCopyQueueStatusText(item: ResumableCopyTaskView): string {
+  const pct: number = Math.floor(item.progress * 100);
+  const size: string = item.total > 0
+    ? `${formatSize(Math.max(0, item.bytes))} / ${formatSize(item.total)}`
+    : (item.bytes > 0 ? formatSize(item.bytes) : '未知');
+  const files: string = item.fileCount > 1 ? ` · ${item.fileIndex}/${item.fileCount}` : '';
+  if (item.state === 'paused') return `已暂停 · ${pct}% · ${size}${files}`;
+  if (item.state === 'queued') return `等待复制 · ${size}${files}`;
+  if (item.state === 'error') return item.errorMessage ?? '复制未完成';
+  const parts: Array<string> = [`${pct}%`, size];
+  if (item.fileCount > 1) parts.push(`${item.fileIndex}/${item.fileCount}`);
+  if (item.rateText.length > 0) parts.push(item.rateText);
+  if (item.etaText.length > 0) parts.push(item.etaText);
+  return parts.join(' · ');
+}
+
+@Component
+struct FallbackCopyOrEmptySection {
+  @Prop rows: Array<BtDownloadTaskView> = [];
+  @Prop copyQueue: Array<ResumableCopyTaskView> = [];
+  @StorageProp('networkCopyTransfer') private copyTransfer: CopyTransferView = EMPTY_COPY_TRANSFER;
+  onSearch: () => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space4 }) {
+      if (this.copyTransfer.active) {
+        Column({ space: Tokens.space2 }) {
+          Row() {
+            Text('服务器复制')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.textSecondary)
+          }
+          .width('100%')
+          .height(36)
+          .padding({ left: Tokens.space2, right: Tokens.space2 })
+          .alignItems(VerticalAlign.Center)
+          CopyTransferStatus({ cardStyle: true })
+        }.width('100%')
+      } else if (this.rows.length === 0 && !this.copyTransfer.active && this.copyQueue.length === 0) {
+        EmptyState({ symbol: $r('sys.symbol.arrow_down_to_line_circle_fill'), title: '暂无传输任务',
+          actionLabel: '去搜索资源', onAction: (): void => this.onSearch() })
+      }
+    }.width('100%')
+  }
+}
+
+@Component
+struct CopyQueueTaskCard {
+  @Prop item: ResumableCopyTaskView = {
+    taskId: '',
+    kind: 'webdav',
+    title: '',
+    targetFolderName: '',
+    state: 'queued',
+    progress: 0,
+    bytes: 0,
+    total: 0,
+    fileIndex: 0,
+    fileCount: 0,
+    rateText: '',
+    etaText: ''
+  };
+  onResume: (taskId: string) => void = () => {};
+  onPause: (taskId: string) => void = () => {};
+  onRetry: (taskId: string) => void = () => {};
+  onCancel: (view: ResumableCopyTaskView) => void = () => {};
+
+  build() {
+    if (this.item.state === 'copying') {
+      ActiveCopyQueueTaskCard({
+        item: this.item,
+        onResume: this.onResume,
+        onPause: this.onPause,
+        onRetry: this.onRetry,
+        onCancel: this.onCancel
+      })
+    } else {
+      CopyQueueTaskCardBody({
+        view: this.item,
+        onResume: this.onResume,
+        onPause: this.onPause,
+        onRetry: this.onRetry,
+        onCancel: this.onCancel
+      })
+    }
+  }
+}
+
+@Component
+struct ActiveCopyQueueTaskCard {
+  @Prop item: ResumableCopyTaskView = {
+    taskId: '',
+    kind: 'webdav',
+    title: '',
+    targetFolderName: '',
+    state: 'copying',
+    progress: 0,
+    bytes: 0,
+    total: 0,
+    fileIndex: 0,
+    fileCount: 0,
+    rateText: '',
+    etaText: ''
+  };
+  @StorageProp('networkCopyTransfer') private copyTransfer: CopyTransferView = EMPTY_COPY_TRANSFER;
+  onResume: (taskId: string) => void = () => {};
+  onPause: (taskId: string) => void = () => {};
+  onRetry: (taskId: string) => void = () => {};
+  onCancel: (view: ResumableCopyTaskView) => void = () => {};
+
+  private mergedView(): ResumableCopyTaskView {
+    const base: ResumableCopyTaskView = this.item;
+    if (this.copyTransfer.active && this.copyTransfer.taskId === base.taskId) {
+      const total: number = this.copyTransfer.total > 0 ? this.copyTransfer.total : base.total;
+      const bytes: number = this.copyTransfer.bytes > base.bytes ? this.copyTransfer.bytes : base.bytes;
+      const progress: number = total > 0 ? Math.min(1, Math.max(0, bytes / total)) : base.progress;
+      const fileIndex: number = this.copyTransfer.index > 0 ? this.copyTransfer.index : base.fileIndex;
+      return {
+        taskId: base.taskId,
+        kind: base.kind,
+        title: base.title,
+        targetFolderName: base.targetFolderName,
+        state: base.state,
+        progress,
+        bytes,
+        total,
+        fileIndex,
+        fileCount: base.fileCount,
+        rateText: this.copyTransfer.rateText,
+        etaText: this.copyTransfer.etaText ?? '',
+        errorMessage: base.errorMessage,
+        ownerKey: base.ownerKey,
+        cancelling: base.cancelling === true || this.copyTransfer.cancelling === true
+      };
+    }
+    return base;
+  }
+
+  build() {
+    CopyQueueTaskCardBody({
+      view: this.mergedView(),
+      onResume: this.onResume,
+      onPause: this.onPause,
+      onRetry: this.onRetry,
+      onCancel: this.onCancel
+    })
+  }
+}
+
+@Component
+struct CopyQueueTaskCardBody {
+  @Prop view: ResumableCopyTaskView = {
+    taskId: '',
+    kind: 'webdav',
+    title: '',
+    targetFolderName: '',
+    state: 'queued',
+    progress: 0,
+    bytes: 0,
+    total: 0,
+    fileIndex: 0,
+    fileCount: 0,
+    rateText: '',
+    etaText: ''
+  };
+  onResume: (taskId: string) => void = () => {};
+  onPause: (taskId: string) => void = () => {};
+  onRetry: (taskId: string) => void = () => {};
+  onCancel: (view: ResumableCopyTaskView) => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space2 }) {
+      Row({ space: Tokens.space2 }) {
+        Column({ space: Tokens.space1 }) {
+          Text(this.view.title)
+            .fontSize(Tokens.fontBody)
+            .fontColor(Tokens.text)
+            .fontWeight(FontWeight.Medium)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          Row({ space: Tokens.space2 }) {
+            Text(formatCopyQueueStatusText(this.view))
+              .fontSize(Tokens.fontCaption)
+              .fontColor(this.view.state === 'error' ? Tokens.danger : Tokens.textSecondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Row({ space: Tokens.space1 }) {
+              SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(12).fontColor([Tokens.textSecondary])
+              Text(this.view.targetFolderName)
+                .fontSize(Tokens.fontCaption)
+                .fontColor(Tokens.textSecondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .flexShrink(1)
+            }.constraintSize({ maxWidth: '40%' })
+          }.width('100%')
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Row({ space: 0 }) {
+          if (this.view.state === 'paused') {
+            ImmersivePressSurface({
+              radius: Tokens.touchMin / 2,
+              fixedWidth: Tokens.touchMin,
+              fixedHeight: Tokens.touchMin,
+              minWidth: Tokens.touchMin,
+              minHeight: Tokens.touchMin,
+              bgColor: Color.Transparent,
+              isEnabled: this.view.cancelling !== true,
+              a11yLabel: '继续复制',
+              onTap: (): void => this.onResume(this.view.taskId)
+            }) {
+              SymbolGlyph($r('sys.symbol.play_fill')).fontSize(19).fontColor([Tokens.text])
+                .opacity(this.view.cancelling === true ? 0.35 : 1)
+            }
+          } else if (this.view.state === 'copying' || this.view.state === 'queued') {
+            ImmersivePressSurface({
+              radius: Tokens.touchMin / 2,
+              fixedWidth: Tokens.touchMin,
+              fixedHeight: Tokens.touchMin,
+              minWidth: Tokens.touchMin,
+              minHeight: Tokens.touchMin,
+              bgColor: Color.Transparent,
+              isEnabled: this.view.cancelling !== true,
+              a11yLabel: '暂停复制',
+              onTap: (): void => this.onPause(this.view.taskId)
+            }) {
+              SymbolGlyph($r('sys.symbol.pause_fill')).fontSize(19).fontColor([Tokens.text])
+                .opacity(this.view.cancelling === true ? 0.35 : 1)
+            }
+          } else if (this.view.state === 'error') {
+            ImmersivePressSurface({
+              radius: Tokens.touchMin / 2,
+              fixedWidth: Tokens.touchMin,
+              fixedHeight: Tokens.touchMin,
+              minWidth: Tokens.touchMin,
+              minHeight: Tokens.touchMin,
+              bgColor: Color.Transparent,
+              isEnabled: this.view.cancelling !== true,
+              a11yLabel: '重试复制',
+              onTap: (): void => this.onRetry(this.view.taskId)
+            }) {
+              SymbolGlyph($r('sys.symbol.arrow_clockwise_circle_fill')).fontSize(20).fontColor([Tokens.text])
+                .opacity(this.view.cancelling === true ? 0.35 : 1)
+            }
+          }
+          ImmersivePressSurface({
+            radius: Tokens.touchMin / 2,
+            fixedWidth: Tokens.touchMin,
+            fixedHeight: Tokens.touchMin,
+            minWidth: Tokens.touchMin,
+            minHeight: Tokens.touchMin,
+            bgColor: Color.Transparent,
+            isEnabled: this.view.cancelling !== true,
+            a11yLabel: this.view.state === 'error' ? '移除复制任务' : '取消复制',
+            onTap: (): void => this.onCancel(this.view)
+          }) {
+            SymbolGlyph($r('sys.symbol.trash_fill')).fontSize(19).fontColor([Tokens.text])
+              .opacity(this.view.cancelling === true ? 0.35 : 1)
+          }
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+      if (this.view.state !== 'error') {
+        Progress({ value: this.view.progress * 100, total: 100, type: ProgressType.Linear })
+          .width('100%').height(4)
+          .color(this.view.state === 'paused' ? Tokens.textSecondary : Tokens.accent)
+          .backgroundColor(Tokens.separator)
+      }
+    }
+    .width('100%')
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .backgroundColor(Tokens.surface)
+    .borderRadius(Tokens.radiusL)
+    .clip(true)
   }
 }

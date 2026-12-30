@@ -386,8 +386,12 @@ export class MpvPlayerEngine implements PlayerEngine {
 
   private applyNetworkBuffer(mb: number): void {
     if (this.released || !this.mpvReady) return;
-    if (this.source !== undefined && this.source.fd === undefined && /^http:\/\/127\.0\.0\.1:/i.test(this.source.media.uri)) {
-      this.applyLoopbackBuffer(mb);
+    if (this.source !== undefined && this.source.fd === undefined && /^https?:\/\//i.test(this.source.media.uri)) {
+      if (/^http:\/\/127\.0\.0\.1:/i.test(this.source.media.uri)) {
+        this.applyLoopbackBuffer(mb);
+      } else {
+        this.applyRemoteHttpBuffer(mb);
+      }
       return;
     }
     const safeMb: number = Number.isFinite(mb) ? Math.floor(mb) : 0;
@@ -406,6 +410,22 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.setMpvProperty('demuxer-readahead-secs', `${readaheadSecs}`);
   }
 
+  private applyRemoteHttpBuffer(mb?: number): void {
+    if (this.released || !this.mpvReady) return;
+    const userMb: number = mb !== undefined && Number.isFinite(mb) ? Math.floor(mb) : 0;
+    const maxMb: number = Math.max(32, userMb);
+    const backMb: number = Math.max(8, Math.floor(maxMb / 4));
+    const readaheadSecs: number = Math.max(30, maxMb);
+    this.setMpvProperty('cache', 'yes');
+    this.setMpvProperty('demuxer-max-bytes', `${maxMb}MiB`);
+    this.setMpvProperty('demuxer-max-back-bytes', `${backMb}MiB`);
+    this.setMpvProperty('demuxer-readahead-secs', `${readaheadSecs}`);
+    this.setMpvProperty('cache-secs', '30');
+    this.setMpvProperty('cache-pause-initial', 'yes');
+    this.setMpvProperty('cache-pause-wait', '3');
+    this.setMpvProperty('network-timeout', '15');
+  }
+
   private applyLoopbackBuffer(mb?: number): void {
     if (this.released || !this.mpvReady) return;
     const userMb: number = mb !== undefined && Number.isFinite(mb) ? Math.floor(mb) : 0;
@@ -419,11 +439,16 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.setMpvProperty('cache-secs', '45');
     this.setMpvProperty('cache-pause-initial', 'no');
     this.setMpvProperty('cache-pause-wait', '1');
+    this.setMpvProperty('network-timeout', '0');
   }
 
+  private lastMpvProps: Map<string, string> = new Map<string, string>();
+
   private setMpvProperty(name: string, value: string): void {
+    if (this.lastMpvProps.get(name) === value) return;
     try {
       this.player.native.setProperty(name, value);
+      this.lastMpvProps.set(name, value);
     } catch (_) {
       // Unsupported or not-yet-writable property must never interrupt playback.
     }
@@ -454,7 +479,8 @@ export class MpvPlayerEngine implements PlayerEngine {
     let initialStartMs: number = this.pendingInitialStartMs;
     this.pendingInitialStartMs = 0;
     if (source.fd === undefined && /^https?:\/\//i.test(source.media.uri)) {
-      if (initialStartMs <= 0 && pendingInitialStartUri === source.media.uri && pendingInitialStartMs > 0) {
+      const pendingIsLease: boolean = /^(vod|webdav|mediaserver)-lease:\/\//i.test(pendingInitialStartUri);
+      if (initialStartMs <= 0 && (pendingInitialStartUri === source.media.uri || pendingIsLease) && pendingInitialStartMs > 0) {
         initialStartMs = pendingInitialStartMs;
       }
     } else {
@@ -490,7 +516,9 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.pendingOpenReject = reject;
       this.tryOpen();
     });
-    void this.refreshInputFacts(source.media.uri, this.sessionGeneration);
+    if (!/^https?:\/\//i.test(source.media.uri)) {
+      void this.refreshInputFacts(source.media.uri, this.sessionGeneration);
+    }
   }
 
   async play(): Promise<void> {
@@ -627,13 +655,19 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.rejectPendingOpen(new Error('MPV_RELEASED'));
     this.player.setSurfaceAttachedListener(undefined);
     this.notifySurfaceController(undefined);
+    this.lastMpvProps.clear();
+    try {
+      this.player.stop();
+    } catch (_) {
+      // Continue through observer and surface cleanup.
+    }
     try {
       this.player.native.removeEventObserver(this.eventObserver);
     } catch (_) {
       // Continue through surface and native cleanup.
     }
     try {
-      await this.player.waitForNativeSurfaceDetach(2000);
+      await this.player.waitForNativeSurfaceDetach(400);
     } catch (_) {
       // A missing Surface is not allowed to skip destroy or source cleanup.
     }
@@ -664,20 +698,72 @@ export class MpvPlayerEngine implements PlayerEngine {
       this.setMpvProperty('hr-seek', isLocalSource ? 'yes' : 'no');
       if (!isLocalSource) {
         this.setMpvProperty('stream-lavf-o',
-          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=502,503,reconnect_delay_max=3');
-      }
-      if (this.source.fd === undefined && /^http:\/\/127\.0\.0\.1:/i.test(uri)) {
-        this.applyLoopbackBuffer(this.networkBufferMb);
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=429,502,503,504,reconnect_delay_max=3,http_persistent=1,multiple_requests=1');
+        this.setMpvProperty('demuxer-lavf-o', 'allowed_extensions=ALL,extension_picky=0,http_persistent=1,multiple_requests=1');
+        if (/^http:\/\/127\.0\.0\.1:/i.test(uri)) {
+          this.applyLoopbackBuffer(this.networkBufferMb);
+        } else {
+          this.applyRemoteHttpBuffer(this.networkBufferMb);
+        }
+      } else {
+        this.setMpvProperty('demuxer-lavf-o', '');
+        this.setMpvProperty('stream-lavf-o', '');
+        this.setMpvProperty('cache', 'auto');
+        this.setMpvProperty('cache-pause-initial', 'no');
+        this.setMpvProperty('network-timeout', '0');
       }
       const startSec: number = this.pendingReopenStartSec;
       const fromOpen: boolean = this.pendingStartFromOpen;
       this.pendingReopenStartSec = 0;
       this.pendingStartFromOpen = false;
+      let userAgent: string = '';
+      let referrer: string = '';
+      let httpHeaders: Map<string, string> | undefined = undefined;
+      if (this.source.httpHeaders !== undefined) {
+        const headerKeys: Array<string> = Object.keys(this.source.httpHeaders);
+        for (let i: number = 0; i < headerKeys.length; i++) {
+          const key: string = headerKeys[i];
+          const value: string = this.source.httpHeaders[key];
+          const lowerKey: string = key.toLowerCase();
+          if (lowerKey === 'user-agent') {
+            userAgent = value;
+          } else if (lowerKey === 'referer') {
+            referrer = value;
+          } else if (!value.includes(',')) {
+            if (httpHeaders === undefined) {
+              httpHeaders = new Map<string, string>();
+            }
+            httpHeaders.set(key, value);
+          } else {
+            recordDiagnostic({
+              level: 'warn',
+              category: 'engine',
+              eventCode: 'ENGINE_EVENT',
+              engine: 'mpv',
+              state: 'opening',
+              controllerGeneration: this.sessionGeneration,
+              reasonCode: 'http'
+            });
+          }
+        }
+      }
+      this.setMpvProperty('user-agent', userAgent);
+      this.setMpvProperty('referrer', referrer);
+      if (httpHeaders === undefined) {
+        this.setMpvProperty('http-header-fields', '');
+      }
       if (startSec > 0) {
         this.lastSteadyPosMs = Math.round(startSec * 1000);
         this.hasSteadyPos = true;
         this.initialStartAppliedMs = fromOpen ? Math.round(startSec * 1000) : -1;
-        this.player.open(new Media(uri, { start: startSec }), false);
+        if (httpHeaders !== undefined) {
+          this.player.open(new Media(uri, { start: startSec, httpHeaders }), false);
+        } else {
+          this.player.open(new Media(uri, { start: startSec }), false);
+        }
+      } else if (httpHeaders !== undefined) {
+        this.initialStartAppliedMs = -1;
+        this.player.open(new Media(uri, { httpHeaders }), false);
       } else {
         this.initialStartAppliedMs = -1;
         this.player.open(new Media(uri), false);

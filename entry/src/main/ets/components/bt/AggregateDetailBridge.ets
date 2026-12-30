@@ -24,12 +24,20 @@ import { localRoute, networkRoute, pushNetworkPlaylist, pushPlayer, PlayerRouteP
 import { buildPosterDetailPayload, openMediaServerDetail, openPosterDetail } from '../home/PosterDetailBridge';
 import { MediaFacts } from '../../data/MediaInfoModel';
 import { BtStreamPlayback } from '../../media/BtStreamSession';
+import { BtSourceCategory } from '../../media/BtSubscriptionModel';
+import type { UnifiedContinueItem } from '../../data/UnifiedContinueModel';
 
 export interface AggregateDetailPayload {
   readonly work: DiscoveryWorkItem;
   readonly snapshot?: OwnedLibrarySnapshot;
   readonly settings: AppPreferences;
   readonly onPlayBt?: (playback: BtStreamPlayback) => void;
+  readonly vodCategory?: BtSourceCategory;
+  readonly initialDetailMode?: 'online' | 'bt';
+  readonly initialWebSourceId?: string;
+  readonly initialWebDetailUrl?: string;
+  readonly initialSeason?: number;
+  readonly initialPosterFile?: string;
 }
 
 export interface AggregateDetailRouteParams {
@@ -55,6 +63,37 @@ export function getAggregateDetailPayload(token: string): AggregateDetailPayload
 
 export function releaseAggregateDetailPayload(token: string): void {
   payloads.delete(token);
+}
+
+export function openVodContinueAggregateDetail(ui: UIContext, item: UnifiedContinueItem, settings: AppPreferences): void {
+  const workKey: string = item.vodWorkKey ?? item.id;
+  const rawTitle: string = (item.vodRawTitle ?? item.title).trim();
+  const vodCategory: BtSourceCategory = item.vodMediaCategory === 'movie' || item.vodMediaCategory === 'anime' ||
+    item.vodMediaCategory === 'tv' || item.vodMediaCategory === 'other' ? item.vodMediaCategory : 'tv';
+  const tmdbMatch: RegExpMatchArray | null = workKey.match(/^tmdb:(tv|movie):(\d+)$/);
+  const bangumiMatch: RegExpMatchArray | null = workKey.match(/^(?:bgm|bangumi):(\d+)$/);
+  const workCategory: 'anime' | 'tv' | 'movie' = tmdbMatch !== null && tmdbMatch[1] === 'movie'
+    ? 'movie'
+    : (vodCategory === 'movie' ? 'movie' : (vodCategory === 'anime' ? 'anime' : 'tv'));
+  const work: DiscoveryWorkItem = {
+    key: workKey,
+    category: workCategory,
+    title: rawTitle,
+    aliases: rawTitle.length > 0 ? [rawTitle] : undefined,
+    posterUrl: item.vodPosterUrl,
+    tmdbPosterPath: item.vodTmdbPosterPath,
+    imdbId: item.vodImdbId,
+    tmdbId: tmdbMatch !== null ? Number(tmdbMatch[2]) : undefined,
+    bangumiId: bangumiMatch !== null ? Number(bangumiMatch[1]) : undefined
+  };
+  openAggregateDetail(ui, {
+    work,
+    settings,
+    vodCategory,
+    initialDetailMode: 'online',
+    initialSeason: item.vodSeasonNumber !== undefined && item.vodSeasonNumber > 0 ? item.vodSeasonNumber : undefined,
+    initialPosterFile: item.thumbPath
+  });
 }
 
 async function loadLatestSettings(context: common.UIAbilityContext, fallback?: AppPreferences): Promise<AppPreferences> {

@@ -3,8 +3,9 @@ import { worthRemembering } from './HomePageModel.ts';
 import type { PlaybackHistoryRecord } from './PlaybackHistoryModel.ts';
 import type { NetworkProgressRecord } from './NetworkProgressModel.ts';
 import type { ServerProtocol } from './ServerModel.ts';
+import type { VodSourceKind } from '../media/VodModel.ts';
 
-export type ContinueSourceKind = 'local' | ServerProtocol | 'bt';
+export type ContinueSourceKind = 'local' | ServerProtocol | 'bt' | 'vod';
 
 export interface NetworkProgressEntry extends NetworkProgressRecord {
   readonly sourceKind: ServerProtocol;
@@ -20,6 +21,25 @@ export interface BtProgressEntry {
   readonly durationMs: number;
   readonly updatedAtMs: number;
   readonly trackers?: ReadonlyArray<string>;
+}
+
+export interface VodProgressRecord {
+  readonly workKey: string;
+  readonly sourceId: string;
+  readonly sourceName: string;
+  readonly sourceKind: VodSourceKind;
+  readonly title: string;
+  readonly episodeLabel: string;
+  readonly seasonNumber?: number;
+  readonly episodeNumber?: number;
+  readonly imdbId?: string;
+  readonly mediaCategory: 'anime' | 'tv' | 'movie' | 'other';
+  readonly thumbPath?: string;
+  readonly posterUrl?: string;
+  readonly tmdbPosterPath?: string;
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly updatedAtMs: number;
 }
 
 export interface MediaServerContinueEntry {
@@ -52,6 +72,18 @@ export interface UnifiedContinueItem {
   readonly mediaServerItemId?: string;
   readonly mediaServerSubtitle?: string;
   readonly thumbPath?: string;
+  readonly vodWorkKey?: string;
+  readonly vodRawTitle?: string;
+  readonly vodSourceId?: string;
+  readonly vodSourceName?: string;
+  readonly vodSourceKind?: VodSourceKind;
+  readonly vodEpisodeLabel?: string;
+  readonly vodSeasonNumber?: number;
+  readonly vodEpisodeNumber?: number;
+  readonly vodImdbId?: string;
+  readonly vodMediaCategory?: 'anime' | 'tv' | 'movie' | 'other';
+  readonly vodPosterUrl?: string;
+  readonly vodTmdbPosterPath?: string;
 }
 
 interface Candidate {
@@ -83,7 +115,8 @@ function fraction(positionMs: number, durationMs: number): number {
 }
 
 export function mergeContinueWatching(local: ReadonlyArray<PlaybackHistoryRecord>, network: ReadonlyArray<NetworkProgressEntry>,
-  bt: ReadonlyArray<BtProgressEntry>, limit?: number, mediaServer?: ReadonlyArray<MediaServerContinueEntry>): Array<UnifiedContinueItem> {
+  bt: ReadonlyArray<BtProgressEntry>, limit?: number, mediaServer?: ReadonlyArray<MediaServerContinueEntry>,
+  vod?: ReadonlyArray<VodProgressRecord>): Array<UnifiedContinueItem> {
   const latest: Map<string, Candidate> = new Map<string, Candidate>();
   const add = (item: UnifiedContinueItem, completed: boolean): void => {
     const key: string = `${item.sourceKind === 'local' ? 'local:' : ''}${item.id}`;
@@ -124,6 +157,38 @@ export function mergeContinueWatching(local: ReadonlyArray<PlaybackHistoryRecord
         positionMs: row.positionMs, durationMs: row.durationMs, progress: fraction(row.positionMs, row.durationMs),
         updatedAtMs: row.updatedAtMs, serverId: row.serverId, mediaServerItemId: itemId,
         mediaServerSubtitle: row.subtitle, thumbPath: row.thumbPath }, row.completed);
+    }
+  }
+  if (vod !== undefined) {
+    for (const row of vod) {
+      const workKey: string = row.workKey.trim();
+      const episodeLabel: string = row.episodeLabel.trim();
+      if (workKey.length === 0 || (row.sourceKind !== 'stremio-http' && row.sourceKind !== 'web-selector')) continue;
+      const displayTitle: string = episodeLabel.length > 0 && !row.title.includes(episodeLabel)
+        ? `${row.title} · ${episodeLabel}`
+        : row.title;
+      add({
+        id: `vod:${workKey}:s${row.seasonNumber ?? 0}:${episodeLabel}`,
+        sourceKind: 'vod',
+        title: displayTitle,
+        positionMs: row.positionMs,
+        durationMs: row.durationMs,
+        progress: fraction(row.positionMs, row.durationMs),
+        updatedAtMs: row.updatedAtMs,
+        vodWorkKey: workKey,
+        vodRawTitle: row.title,
+        vodSourceId: row.sourceId,
+        vodSourceName: row.sourceName,
+        vodSourceKind: row.sourceKind,
+        vodEpisodeLabel: episodeLabel,
+        vodSeasonNumber: row.seasonNumber,
+        vodEpisodeNumber: row.episodeNumber,
+        vodImdbId: row.imdbId,
+        vodMediaCategory: row.mediaCategory,
+        thumbPath: row.thumbPath,
+        vodPosterUrl: row.posterUrl,
+        vodTmdbPosterPath: row.tmdbPosterPath
+      }, false);
     }
   }
   const active: Array<UnifiedContinueItem> = Array.from(latest.values()).filter((candidate: Candidate): boolean =>

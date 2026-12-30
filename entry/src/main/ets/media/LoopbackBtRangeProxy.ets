@@ -18,7 +18,7 @@ export class LoopbackBtRangeProxy {
         try {
           return await torrentNapi.readFileRange(taskId, fileIndex, range.offset, range.length, BT_RANGE_TIMEOUT_MS);
         } catch (err) {
-          const st: TorrentStatus | undefined = torrentNapi.getStatus(taskId);
+          const st: TorrentStatus | undefined = await torrentNapi.getStatusAsync(taskId).catch((): undefined => undefined);
           const msg: string = err instanceof Error ? err.message : '';
           const reasonCode: DiagnosticReason | undefined =
             (msg.includes('BT_NO_PEERS') || msg.includes('BT_BUFFER_STALLED') || msg.includes('BT_TIMEOUT'))

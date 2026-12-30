@@ -176,7 +176,7 @@ export struct TouchLightButton {
   private resolvedWidth(): number | undefined {
     return this.fixedWidth !== undefined
       ? this.fixedWidth
-      : (this.measuredWidth > 0 ? Math.ceil(this.measuredWidth) : undefined);
+      : (this.measuredWidth > 0 ? Math.ceil(this.measuredWidth) : this.fixedHeight);
   }
 
   @Builder private tabLabel() {
@@ -210,19 +210,28 @@ export struct TouchLightButton {
       // Only the bar owns layout and input. The inset lets the native press animation extend beyond it.
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.fixedWidth === undefined) {
-          Row() {
-            this.content()
-          }
-          .padding({ left: this.horizontalPadding, right: this.horizontalPadding })
-          .constraintSize({ minWidth: this.fixedHeight })
-          .visibility(Visibility.Hidden)
-          .accessibilityLevel('no-hide-descendants')
-          .onAreaChange((_old: Area, area: Area): void => {
-            const nextW: number = Math.ceil(Number(area.width));
-            if (nextW > 0 && nextW !== Math.ceil(this.measuredWidth)) {
-              this.measuredWidth = nextW;
+          Scroll() {
+            Row() {
+              this.content()
             }
-          })
+            .padding({ left: this.horizontalPadding, right: this.horizontalPadding })
+            .constraintSize({ minWidth: this.fixedHeight })
+            .onAreaChange((_old: Area, area: Area): void => {
+              const nextW: number = Math.ceil(Number(area.width));
+              if (nextW > 0 && nextW !== Math.ceil(this.measuredWidth)) {
+                this.measuredWidth = nextW;
+              }
+            })
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width(1)
+          .height(this.fixedHeight)
+          .position({ x: 0, y: 0 })
+          .visibility(Visibility.Hidden)
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no-hide-descendants')
         }
         if (this.fixedWidth !== undefined || this.measuredWidth > 0) {
           ForEach([`${Math.ceil(this.fixedWidth ?? this.measuredWidth)}x${this.fixedHeight}:${this.materialLevel}:${this.darkGlass ? 1 : 0}`],
@@ -308,15 +317,8 @@ export struct GlassSurface {
     const h: number = Math.ceil(Number(area.height));
     if (!(w > 0 && h > 0)) return;
     if (Math.abs(w - this.capsuleWidth) <= 1 && Math.abs(h - this.capsuleHeight) <= 1) return;
-    if (this.capsuleWidth > 0 && this.capsuleHeight > 0) {
-      this.getUIContext().animateTo({ duration: Motion.fadeFast, curve: Curve.EaseOut }, (): void => {
-        this.capsuleWidth = w;
-        this.capsuleHeight = h;
-      });
-    } else {
-      this.capsuleWidth = w;
-      this.capsuleHeight = h;
-    }
+    this.capsuleWidth = w;
+    this.capsuleHeight = h;
   }
 
   @Builder private capsuleLabel(widthVp: number) {
@@ -408,7 +410,6 @@ export struct GlassSurface {
               .height(this.capsuleHeight + 2 * BAR_INSET)
               .position({ x: -BAR_INSET, y: -BAR_INSET })
               .clip(false)
-              .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
             }, (key: string): string => key)
         }
       }
@@ -426,7 +427,6 @@ export struct GlassSurface {
       .width(this.fitWidth ? undefined : '100%')
       .height(this.fillHeight ? '100%' : undefined)
       .backgroundColor(this.darkGlass ? DARK_GLASS_TINT : Color.Transparent)
-      .backgroundBlurStyle(mapGlassBlurStyle(this.materialLevel), this.darkGlass ? { colorMode: ThemeColorMode.DARK } : undefined)
       .border(this.darkGlass
         ? { width: 0.8, color: '#38FFFFFF' }
         : { width: 0.8, color: $r('app.color.xp_glass_edge') })

@@ -54,6 +54,7 @@ export class AvPlayerEngine implements PlayerEngine {
   private surfaceId: string = '';
   private volumeRatio: number = 1;
   private cachedDurationMs: number = 0;
+  private lastTimePublishMs: number = 0;
 
   constructor(surfaceId?: string) {
     if (surfaceId !== undefined) this.surfaceId = surfaceId;
@@ -79,6 +80,7 @@ export class AvPlayerEngine implements PlayerEngine {
     if (this.player !== undefined) throw new Error('AVPlayer engine already has an open session');
     this.source = source;
     this.cachedDurationMs = 0;
+    this.lastTimePublishMs = 0;
     const generation: number = ++this.openGeneration;
     recordDiagnostic({ level: 'info', category: 'engine', eventCode: 'ENGINE_OPEN',
       engine: 'avplayer', state: 'opening', controllerGeneration: generation });
@@ -92,9 +94,21 @@ export class AvPlayerEngine implements PlayerEngine {
       this.player = player;
       activeAvEngine = this;
       const listeners: AvPlayerListeners = {
-        stateChange: (state: string): void => this.onStateChange(player, generation, state),
+        stateChange: (state: string): void => {
+          if (state === 'paused' || state === 'completed' || state === 'prepared' || state === 'stopped') {
+            this.lastTimePublishMs = 0;
+          }
+          this.onStateChange(player, generation, state);
+        },
         timeUpdate: (positionMs: number): void => {
-          if (this.isCurrent(player, generation)) this.publish({ phase: this.phaseFor(player.state), positionMs });
+          if (!this.isCurrent(player, generation)) return;
+          const phase = this.phaseFor(player.state);
+          const now: number = Date.now();
+          if (this.lastTimePublishMs !== 0 && phase === 'playing' && now - this.lastTimePublishMs < 250) {
+            return;
+          }
+          this.lastTimePublishMs = now;
+          this.publish({ phase, positionMs });
         },
         durationUpdate: (durationMs: number): void => {
           if (this.isCurrent(player, generation)) this.publish({ phase: this.phaseFor(player.state), durationMs });
@@ -124,11 +138,17 @@ export class AvPlayerEngine implements PlayerEngine {
           offset: source.offset ?? 0,
           length: source.length ?? 0
         };
+      } else if (source.httpHeaders !== undefined && Object.keys(source.httpHeaders).length > 0) {
+        const mediaSource: media.MediaSource = media.createMediaSourceWithUrl(source.media.uri, source.httpHeaders);
+        openPromise.catch((): void => {});
+        await player.setMediaSource(mediaSource);
       } else {
         player.url = source.media.uri;
       }
       await openPromise;
-      void this.refreshInputFacts(source.media.uri, generation);
+      if (!/^https?:\/\//i.test(source.media.uri)) {
+        void this.refreshInputFacts(source.media.uri, generation);
+      }
     } catch (error) {
       this.cachedDurationMs = 0;
       if (activeAvEngine === this) activeAvEngine = undefined;
@@ -159,6 +179,7 @@ export class AvPlayerEngine implements PlayerEngine {
 
   async seek(positionMs: number): Promise<void> {
     const player: media.AVPlayer = this.requirePlayer();
+    this.lastTimePublishMs = 0;
     try {
       await player.seek(positionMs);
     } catch (_) {

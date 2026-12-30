@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "XPlayer MacCMS 本地联调示例",
+  "description": "仅用于本地 Mock HTTP 服务联调测试（默认禁用，不包含任何第三方站点域名；配合 scripts/mock-vod-server.mjs 使用）。",
+  "sources": [
+    {
+      "id": "local-mock-maccms",
+      "name": "本地 Mock 苹果CMS 源",
+      "description": "配合本地 Mock HTTP 服务进行苹果CMS 直链与分享页嗅探联调（默认禁用）",
+      "type": "maccms",
+      "searchUrl": "http://127.0.0.1:8788/maccms/api.php/provide/vod",
+      "categories": ["anime", "tv", "movie"],
+      "enabledByDefault": false
+    }
+  ]
+}

@@ -10,7 +10,7 @@ assert.match(panel, /Navigation\(/);
 assert.match(panel, /NavigationMode.Split[\s\S]*NavigationMode.Stack/);
 
 const titles = [...panel.matchAll(/this\.categoryItem\(\d+, '([^']+)', \$r\('sys\.symbol\.([^']+)'/g)];
-assert.deepEqual(titles.map((match) => match[1]), ['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', 'BT 与下载', '存储与数据', '关于']);
+assert.deepEqual(titles.map((match) => match[1]), ['外观与通用', '播放与控制', '画质与声音', '字幕', '海报墙', '资源与下载', '存储与数据', '关于']);
 assert.match(panel, /import \{ GeneralSettingsPage \}[\s\S]*?GeneralSettingsPage\(\{/);
 assert.ok(titles.every((match) => match[2].endsWith('_fill')));
 assert.match(panel, /NavDestination\(\)[\s\S]*?title\(\{ builder: this\.panelTitle\.bind\(this, route\.title\)/);

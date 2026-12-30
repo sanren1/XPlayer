@@ -361,7 +361,12 @@ export function openMediaServerDetail(opts: MediaServerDetailOpenOptions): void 
     onCopyItems: async (items: ReadonlyArray<MediaServerItem>, destinationDirPath: string): Promise<void> => {
       const host: common.Context | undefined = opts.ui.getHostContext();
       if (host === undefined) return;
-      await opts.browser.copyItemsToLocal(host as common.UIAbilityContext, items, destinationDirPath);
+      await opts.browser.copyItemsToLocal(
+        host as common.UIAbilityContext,
+        items,
+        destinationDirPath,
+        `ms:${opts.server.id}:${opts.item.id}`
+      );
     },
     onTogglePlayed: (itemId: string, played: boolean): Promise<void> => opts.browser.setPlayed(itemId, played),
     onNeedsReauth: opts.onNeedsReauth

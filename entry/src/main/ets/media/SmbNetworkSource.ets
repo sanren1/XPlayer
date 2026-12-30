@@ -17,6 +17,18 @@ interface SmbDownloadHandle {
   readonly fileId: number;
 }
 
+interface PausableNetworkDownloadOptions extends NetworkDownloadOptions {
+  readonly isPaused?: () => boolean;
+}
+
+function isPausedOnly(options?: NetworkDownloadOptions): boolean {
+  return (options as PausableNetworkDownloadOptions | undefined)?.isPaused?.() === true;
+}
+
+function isCancelledOnly(options?: NetworkDownloadOptions): boolean {
+  return !isPausedOnly(options) && options?.isCancelled?.() === true;
+}
+
 interface SmbLocation {
   readonly encodedPath: string;
   readonly share?: string;
@@ -268,8 +280,15 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
     if (share === undefined || location.nativePath.length === 0) {
       throw new ReadOnlyNetworkError('NOT_FOUND', 'downloadToFd');
     }
-    if (options?.isCancelled?.() === true) {
+    if (isCancelledOnly(options)) {
       throw new Error('NETWORK_COPY_CANCELLED');
+    }
+    if (isPausedOnly(options)) {
+      throw new Error('NETWORK_COPY_PAUSED');
+    }
+    if (options?.resumeOffset !== undefined && options.resumeOffset > 0) {
+      // Native SMB fast-copy starts at offset 0; return undefined so NetworkCopyManager resumes via readAt.
+      return undefined;
     }
     const state: SmbSessionState = this.requireSession(session);
     const work: Promise<number> = this.executeDownloadToFd(session, share, location.nativePath, fd, options);
@@ -280,9 +299,14 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
       this.requireSession(session);
       return bytes;
     } catch (error) {
-      if (options?.isCancelled?.() === true || (error instanceof Error &&
-        (error.message === 'CANCELLED' || error.message === 'NETWORK_COPY_CANCELLED'))) {
+      if (isCancelledOnly(options) || (error instanceof Error && error.message === 'NETWORK_COPY_CANCELLED')) {
         throw new Error('NETWORK_COPY_CANCELLED');
+      }
+      if (isPausedOnly(options) || (error instanceof Error && error.message === 'NETWORK_COPY_PAUSED')) {
+        throw new Error('NETWORK_COPY_PAUSED');
+      }
+      if (error instanceof Error && error.message === 'CANCELLED') {
+        throw new Error(isPausedOnly(options) ? 'NETWORK_COPY_PAUSED' : 'NETWORK_COPY_CANCELLED');
       }
       throw sanitizeSmbError(error as Object, 'downloadToFd');
     } finally {
@@ -320,13 +344,15 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
     let timer: number | undefined;
     try {
       this.requireSession(session);
-      if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
+      if (isCancelledOnly(options)) throw new Error('NETWORK_COPY_CANCELLED');
+      if (isPausedOnly(options)) throw new Error('NETWORK_COPY_PAUSED');
       const primaryFile: SmbFile = await smb.openFile(primaryConnectionId, nativePath);
       fileIds.push(primaryFile.fileId);
       this.requireSession(session);
-      if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
+      if (isCancelledOnly(options)) throw new Error('NETWORK_COPY_CANCELLED');
+      if (isPausedOnly(options)) throw new Error('NETWORK_COPY_PAUSED');
 
-      if (primaryFile.size >= SMB_PARALLEL_MIN_BYTES) {
+      if (options?.sequentialOnly !== true && primaryFile.size >= SMB_PARALLEL_MIN_BYTES) {
         const extraCount: number = SMB_PARALLEL_CONNECTIONS - 1;
         const extraTasks: Promise<SmbDownloadHandle>[] = [];
         for (let i: number = 0; i < extraCount; i++) {
@@ -342,12 +368,12 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
       }
 
       this.requireSession(session);
-      if (options?.isCancelled?.() === true) throw new Error('NETWORK_COPY_CANCELLED');
-      if (options?.isCancelled !== undefined) {
-        const checkCancelled: () => boolean = options.isCancelled;
+      if (isCancelledOnly(options)) throw new Error('NETWORK_COPY_CANCELLED');
+      if (isPausedOnly(options)) throw new Error('NETWORK_COPY_PAUSED');
+      if (options?.isCancelled !== undefined || (options as PausableNetworkDownloadOptions | undefined)?.isPaused !== undefined) {
         let cancelSent: boolean = false;
         timer = setInterval((): void => {
-          if (!cancelSent && (checkCancelled() || !session.isOpen())) {
+          if (!cancelSent && (isCancelledOnly(options) || isPausedOnly(options) || !session.isOpen())) {
             cancelSent = true;
             for (const id of connectionIds) {
               void smb.cancelDownload(id).catch((): void => {});
@@ -355,7 +381,7 @@ export class SmbNetworkSource implements ReadOnlyNetworkSource {
           }
         }, 120);
       }
-      if (connectionIds.length > 1) {
+      if (options?.sequentialOnly !== true && connectionIds.length > 1) {
         return await smb.downloadToFdMulti(connectionIds, fileIds, fd, primaryFile.size, options?.onProgress);
       }
       return await smb.downloadToFd(primaryConnectionId, primaryFile.fileId, fd, primaryFile.size, options?.onProgress);

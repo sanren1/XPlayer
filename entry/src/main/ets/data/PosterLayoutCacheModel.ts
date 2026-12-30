@@ -4,7 +4,7 @@ import type { DeletableTarget, PosterEpisode, PosterGroup, PosterGroupKind, Post
 import type { FolderEntry, VideoEntry } from '../media/FolderBrowseModel.ts';
 import type { ParsedTitle } from '../media/TmdbModel.ts';
 
-export const POSTER_LAYOUT_CACHE_VERSION: number = 1;
+export const POSTER_LAYOUT_CACHE_VERSION: number = 2;
 
 export interface PosterLayoutSnapshot {
   version: number;

@@ -8,6 +8,12 @@ import { MediaServerClient } from '../../media/MediaServerClient';
 import { MediaServerError, MediaServerItem } from '../../media/MediaServerCore';
 import { formatMediaServerContinueTitle } from '../../media/MediaServerBrowser';
 import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from '../../media/MediaServerPlaybackLease';
+import { VodLeaseHandle, VodPlaybackLeaseRegistry } from '../../media/VodPlaybackLease';
+import { VodEpisodeEntry, VodPlayRoute, VodStreamCandidate, sanitizeVodStreamUrl } from '../../media/VodModel';
+import { BtSourceService, StremioVodQueryResult } from '../../media/BtSourceService';
+import { BtSourceCategory, BtSourceRule } from '../../media/BtSubscriptionModel';
+import { BtSubscriptionService } from '../../media/BtSubscriptionService';
+import { VodSourceService, VodWebSearchResult, isOnlineRuleHttpPlaintext, withDefaultReferer } from '../../media/VodSourceService';
 import { LocalFolderRepository, resolvePickerPath, hasSupportedVideoSuffix } from '../../media/LocalFolderRepository';
 import { BtDownloadManager, BtDownloadTaskDetail, BtDownloadTaskView } from '../../media/BtDownloadManager';
 import { btExtra, btPlaybackTitle, compareBtFilePaths } from '../bt/BtFileOrder';
@@ -42,6 +48,8 @@ export function pushPlayer(ui: UIContext, route: PlayerRouteParams, leaseId?: st
     if (leaseId !== undefined) {
       if (MediaServerPlaybackLeaseRegistry.isLeaseUri(route.media.uri)) {
         await MediaServerPlaybackLeaseRegistry.close(leaseId);
+      } else if (VodPlaybackLeaseRegistry.isLeaseUri(route.media.uri)) {
+        await VodPlaybackLeaseRegistry.close(leaseId);
       } else {
         await WebDavPlaybackLeaseRegistry.close(leaseId);
       }
@@ -186,7 +194,7 @@ export async function pushNetworkPlaylist(ui: UIContext, browser: ServerBrowser,
 
 export async function openRemoteContinue(ui: UIContext, context: common.UIAbilityContext, item: UnifiedContinueItem,
   settings: AppPreferences, networkStore: NetworkProgressStore, isCurrent: () => boolean, onBeforePush: () => void,
-  onRemove: () => void, onRetry: () => void): Promise<void> {
+  onRemove: () => void, onRetry: () => void, onOpenVodDetail?: (item: UnifiedContinueItem) => void): Promise<void> {
   if (item.sourceKind === 'bt') {
     const magnet: string | undefined = btContinueMagnet(item.btInfoHash ?? '', item.btTrackers);
     if (magnet === undefined || item.btFileIndex === undefined) return;
@@ -211,6 +219,11 @@ export async function openRemoteContinue(ui: UIContext, context: common.UIAbilit
 
   if (item.sourceKind === 'jellyfin' || item.sourceKind === 'emby') {
     await openMediaServerContinue(ui, item, settings, isCurrent, onBeforePush, onRetry);
+    return;
+  }
+
+  if (item.sourceKind === 'vod') {
+    await openVodContinue(ui, context, item, settings, isCurrent, onBeforePush, onRemove, onRetry, onOpenVodDetail);
     return;
   }
 
@@ -259,6 +272,228 @@ export async function openRemoteContinue(ui: UIContext, context: common.UIAbilit
   } finally {
     await browser.close();
     if (failure !== '' && isCurrent()) showContinueFailure(ui, failure, onRetry, onRemove);
+  }
+}
+
+async function openVodContinue(
+  ui: UIContext,
+  context: common.UIAbilityContext,
+  item: UnifiedContinueItem,
+  settings: AppPreferences,
+  isCurrent: () => boolean,
+  onBeforePush: () => void,
+  onRemove: () => void,
+  onRetry: () => void,
+  onOpenVodDetail?: (item: UnifiedContinueItem) => void
+): Promise<void> {
+  if (item.vodSourceKind === 'web-selector') {
+    if (isCurrent()) {
+      if (onOpenVodDetail !== undefined) {
+        onOpenVodDetail(item);
+        return;
+      }
+      try {
+        ui.getPromptAction().showToast({ message: '请从聚合详情页重新选线播放' });
+      } catch (_) {}
+    }
+    return;
+  }
+  if (item.vodSourceKind === 'maccms') {
+    await openMacCmsContinue(ui, context, item, settings, isCurrent, onBeforePush, onRemove, onRetry, onOpenVodDetail);
+    return;
+  }
+  if (item.vodSourceKind !== 'stremio-http' || item.vodImdbId === undefined || item.vodImdbId.trim().length === 0) {
+    if (isCurrent()) {
+      showContinueFailure(ui, '该在线片源需在作品详情页重新选择线路起播。', onRetry, onRemove);
+    }
+    return;
+  }
+  try {
+    const isEpisode: boolean = item.vodSeasonNumber !== undefined && item.vodEpisodeNumber !== undefined &&
+      item.vodSeasonNumber > 0 && item.vodEpisodeNumber > 0;
+    const result: StremioVodQueryResult = isEpisode
+      ? await BtSourceService.queryStremioEpisodeStreams(
+          item.vodImdbId, item.vodSeasonNumber ?? 1, item.vodEpisodeNumber ?? 1, context.cacheDir, true)
+      : await BtSourceService.queryStremioMovieStreams(item.vodImdbId, context.cacheDir, true);
+    if (!isCurrent()) return;
+    if (result.streams.length === 0) {
+      showContinueFailure(ui, '当前暂无可用的在线直链，请前往详情页重新选线。', onRetry, onRemove);
+      return;
+    }
+    const preferred: VodStreamCandidate | undefined = result.streams.find(
+      (candidate: VodStreamCandidate): boolean => candidate.sourceId === item.vodSourceId
+    );
+    const activeCandidate: VodStreamCandidate = preferred ?? result.streams[0];
+    const rawTitle: string = item.vodRawTitle ?? item.title;
+    const lease: VodLeaseHandle = VodPlaybackLeaseRegistry.create(
+      [{
+        title: item.title,
+        episodeLabel: item.vodEpisodeLabel ?? '',
+        seasonNumber: item.vodSeasonNumber,
+        episodeNumber: item.vodEpisodeNumber,
+        alternatives: result.streams,
+        initialCandidateId: activeCandidate.id
+      }],
+      0,
+      {
+        workKey: item.vodWorkKey ?? item.id,
+        sourceId: activeCandidate.sourceId,
+        sourceName: activeCandidate.sourceName,
+        sourceKind: activeCandidate.sourceKind,
+        title: rawTitle,
+        episodeLabel: item.vodEpisodeLabel ?? '',
+        seasonNumber: item.vodSeasonNumber,
+        episodeNumber: item.vodEpisodeNumber,
+        imdbId: item.vodImdbId,
+        mediaCategory: item.vodMediaCategory ?? (isEpisode ? 'tv' : 'movie')
+      }
+    );
+    const route: PlayerRouteParams = {
+      media: lease.playlist[0],
+      engineId: settings.defaultEngine,
+      rememberPlaybackPosition: false,
+      historyEntry: false,
+      resumePositionMs: item.positionMs > 0 ? item.positionMs : undefined
+    };
+    onBeforePush();
+    await pushPlayer(ui, route, lease.leaseId);
+  } catch (_) {
+    if (isCurrent()) {
+      showContinueFailure(ui, '在线流解析失败，请检查网络或前往详情页重新选线。', onRetry, onRemove);
+    }
+  }
+}
+
+async function openMacCmsContinue(
+  ui: UIContext,
+  context: common.UIAbilityContext,
+  item: UnifiedContinueItem,
+  settings: AppPreferences,
+  isCurrent: () => boolean,
+  onBeforePush: () => void,
+  onRemove: () => void,
+  onRetry: () => void,
+  onOpenVodDetail?: (item: UnifiedContinueItem) => void
+): Promise<void> {
+  const openDetailFallback = (toastMsg: string): void => {
+    if (!isCurrent()) return;
+    if (onOpenVodDetail !== undefined) {
+      onOpenVodDetail(item);
+      return;
+    }
+    try {
+      ui.getPromptAction().showToast({ message: toastMsg });
+    } catch (_) {}
+  };
+  const rawTitle: string = (item.vodRawTitle ?? item.title).trim();
+  const targetSourceId: string = (item.vodSourceId ?? '').trim();
+  if (rawTitle.length === 0 || targetSourceId.length === 0) {
+    openDetailFallback('请从聚合详情页重新选线播放');
+    return;
+  }
+  try {
+    const subService: BtSubscriptionService = BtSubscriptionService.forCache(context.cacheDir);
+    const macRules: Array<BtSourceRule> = await subService.activeMacCmsRules();
+    const rule: BtSourceRule | undefined = macRules.find((r: BtSourceRule): boolean => r.id === targetSourceId);
+    if (!isCurrent()) return;
+    if (rule === undefined || isOnlineRuleHttpPlaintext(rule)) {
+      openDetailFallback('该资源站需在详情页确认或重新选线');
+      return;
+    }
+    const category: BtSourceCategory = item.vodMediaCategory ?? 'other';
+    const searchRes: VodWebSearchResult = await VodSourceService.searchWebWorks(
+      rawTitle,
+      category,
+      context.cacheDir,
+      [rawTitle],
+      item.vodSeasonNumber
+    );
+    if (!isCurrent()) return;
+    const group = searchRes.groups.find((g): boolean => g.rule.id === rule.id);
+    if (group === undefined || group.candidates.length === 0) {
+      openDetailFallback('暂未匹配到直链，请在详情页重新选线');
+      return;
+    }
+    const routes: Array<VodPlayRoute> = await VodSourceService.loadWebWorkRoutes(rule, group.candidates[0], false, false);
+    if (!isCurrent()) return;
+    const targetEpNum: number | undefined = item.vodEpisodeNumber;
+    const targetLabel: string = (item.vodEpisodeLabel ?? '').trim().toLowerCase();
+    const directCandidates: Array<VodStreamCandidate> = [];
+    const originMatch: RegExpExecArray | null = /^(https?:\/\/[^/?#]+)/i.exec(rule.searchUrl.trim());
+    const ruleOrigin: string = originMatch !== null ? originMatch[1] : '';
+    for (let i: number = 0; i < routes.length; i++) {
+      const route: VodPlayRoute = routes[i];
+      let matchedEp: VodEpisodeEntry | undefined = route.episodes.find((ep: VodEpisodeEntry): boolean => {
+        if (targetEpNum !== undefined && targetEpNum > 0 && ep.episodeNumber === targetEpNum) return true;
+        return targetLabel.length > 0 && ep.label.trim().toLowerCase() === targetLabel;
+      });
+      if (matchedEp === undefined && targetEpNum === undefined && targetLabel.length === 0 && route.episodes.length > 0) {
+        matchedEp = route.episodes[0];
+      }
+      if (matchedEp === undefined) continue;
+      for (let j: number = 0; j < matchedEp.streams.length; j++) {
+        const st: VodStreamCandidate = matchedEp.streams[j];
+        const rawStream: string = (st.streamUrl ?? '').trim();
+        if (rawStream.length === 0) continue;
+        const safeUrl: string | undefined = sanitizeVodStreamUrl(rawStream, false, false);
+        if (safeUrl === undefined) continue;
+        directCandidates.push({
+          id: st.id,
+          sourceId: st.sourceId,
+          sourceName: st.sourceName,
+          sourceKind: 'maccms',
+          routeLabel: st.routeLabel,
+          title: st.title,
+          streamUrl: safeUrl,
+          pageUrl: st.pageUrl,
+          headers: ruleOrigin.length > 0 ? withDefaultReferer(st.headers, ruleOrigin) : st.headers,
+          episodeNumber: st.episodeNumber,
+          seasonNumber: st.seasonNumber,
+          format: st.format
+        });
+      }
+    }
+    if (directCandidates.length === 0) {
+      openDetailFallback('当前线路需在详情页嗅探解析');
+      return;
+    }
+    const activeCandidate: VodStreamCandidate = directCandidates[0];
+    const lease: VodLeaseHandle = VodPlaybackLeaseRegistry.create(
+      [{
+        title: item.title,
+        episodeLabel: item.vodEpisodeLabel ?? '',
+        seasonNumber: item.vodSeasonNumber,
+        episodeNumber: item.vodEpisodeNumber,
+        alternatives: directCandidates,
+        initialCandidateId: activeCandidate.id
+      }],
+      0,
+      {
+        workKey: item.vodWorkKey ?? item.id,
+        sourceId: rule.id,
+        sourceName: rule.name,
+        sourceKind: 'maccms',
+        title: rawTitle,
+        episodeLabel: item.vodEpisodeLabel ?? '',
+        seasonNumber: item.vodSeasonNumber,
+        episodeNumber: item.vodEpisodeNumber,
+        imdbId: item.vodImdbId,
+        mediaCategory: category
+      }
+    );
+    const route: PlayerRouteParams = {
+      media: lease.playlist[0],
+      engineId: settings.defaultEngine,
+      rememberPlaybackPosition: false,
+      historyEntry: false,
+      resumePositionMs: item.positionMs > 0 ? item.positionMs : undefined
+    };
+    onBeforePush();
+    await pushPlayer(ui, route, lease.leaseId);
+  } catch (_) {
+    if (isCurrent()) {
+      showContinueFailure(ui, '苹果CMS 线路解析失败，请检查网络或前往详情页重新选线。', onRetry, onRemove);
+    }
   }
 }
 

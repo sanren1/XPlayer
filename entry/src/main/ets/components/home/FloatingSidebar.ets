@@ -290,7 +290,5 @@ export struct FloatingSidebar {
     .height('100%')
     .borderRadius(Tokens.radiusXL)
     .shadow({ radius: 34, color: Tokens.sidebarShadow, offsetX: 0, offsetY: 12 })
-    .transition(TransitionEffect.move(TransitionEdge.START).animation({ duration: 220, curve: Curve.EaseOut })
-      .combine(TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut })))
   }
 }

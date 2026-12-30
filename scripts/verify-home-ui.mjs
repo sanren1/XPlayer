@@ -150,7 +150,7 @@ console.log('verify-home-ui OK');
   const page = rd('pages/HomePage.ets');
   assert.ok(page.includes('NarrowHome('), 'HomePage must render NarrowHome');
   assert.equal((narrow.match(/immersiveMenuMaterial\(this\.materialEnabled, this\.materialLevel\)/g) ?? []).length, 7, 'all narrow menus follow the shared material preference');
-  assert.match(page, /await this\.loadHistory\(\);\s*if \(token !== this\.token\) return;\s*this\.narrowTab = tabForLocation\(start, this\.continueList\(\)\.length > 0\); this\.started = true;/, 'wait for history before selecting the initial tab');
+  assert.match(page, /this\.narrowTab = tabForLocation\(start, this\.continueList\(\)\.length > 0\); this\.started = true;[\s\S]*?void this\.loadHistory\(\)/, 'light up home before parallel history load and sync narrowTab when start is empty');
   assert.match(page, /else if \(this\.started\) \{ this\.narrow\(\) \}/, 'the narrow tab does not render an intermediate selection');
   assert.match(page, /private async refreshCurrentLocation\(\)[\s\S]*?await this\.open\(loc, true\)[\s\S]*?finally \{\s*this\.refreshing = false/);
   assert.match(rd('components/home/FolderContent.ets'), /Refresh\(\{ refreshing: \$\$this\.pullRefreshing \}\)[\s\S]*?\.onRefreshing\(\(\): void => \{[\s\S]*?this\.onRefresh\(\)/);

@@ -562,7 +562,10 @@ export class MediaServerClient {
     fd: number,
     onProgress?: (deltaBytes: number) => void,
     isCancelled?: () => boolean,
-    expectedSize?: number
+    expectedSize?: number,
+    completedChunks?: ReadonlySet<number>,
+    onChunkCompleted?: (chunkIndex: number, chunkBytes: number) => void,
+    onRangeFallbackReset?: () => void
   ): Promise<number> {
     if (isCancelled !== undefined && isCancelled()) {
       throw new Error('NETWORK_CANCELLED');
@@ -603,6 +606,9 @@ export class MediaServerClient {
           createOptions: buildDownloadOptions,
           onProgress: onProgress,
           isCancelled: isCancelled,
+          completedChunks: completedChunks,
+          onChunkCompleted: onChunkCompleted,
+          onRangeFallbackReset: onRangeFallbackReset,
           onStatusError: (status: number): Error => {
             if (status === 401 || status === 403) {
               return new MediaServerError('INVALID_CREDENTIALS', 'downloadToFd', status);

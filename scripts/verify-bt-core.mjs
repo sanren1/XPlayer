@@ -124,7 +124,7 @@ assert.match(proxy, /getLastReadOffset\(\): number/);
 const session = read('ets/media/BtStreamSession.ets');
 assert.match(session, /BUFFER_TIMEOUT_MS: number = 60_000/);
 assert.match(session, /prebufferMb \* MIB[\s\S]*1024 \* 1024/);
-assert.match(session, /removeTask\(taskId, true\)[\s\S]*await this\.proxy\.close\(\)/);
+assert.match(session, /removeTaskAsync\(taskId, true\)[\s\S]*await this\.proxy\.close\(\)/);
 assert.match(session, /export interface BtBufferProgressSnapshot/);
 assert.match(session, /static activeBufferProgress\(/);
 const torrentDts = read('cpp/types/libxplayer_torrent/index.d.ts');
@@ -138,7 +138,7 @@ for (const file of ['BtHttp', 'TrackerListService']) {
 }
 assert.match(cpp, /if \(fd < 0 \|\| allowSystemProxy\.load\(\).*return fd;/);
 assert.match(cpp, /if \(allow\) \{[\s\S]*?OH_NetConn_GetDefaultHttpProxy/);
-assert.match(cpp, /RefreshRoute\(\*session_\)[\s\S]*?RefreshRoute\(\*task.isolatedSession\)[\s\S]*?clear_peers\(\)/);
+assert.match(cpp, /RefreshRoute\(\*baseSession\)[\s\S]*?for \(const auto& iso : isolatedSnapshot\)[\s\S]*?RefreshRoute\(\*iso\)[\s\S]*?clear_peers\(\)/);
 assert.match(read('cpp/CMakeLists.txt'), /--wrap=socket/);
 assert.match(cpp, /!has\(NETCONN_NET_CAPABILITY_NOT_VPN\)[\s\S]*?bearer\(NETCONN_BEARER_VPN\)/);
 assert.match(cpp, /OH_NetConn_BindSocket\(fd, &net\) == 0\) return fd;\s*close\(fd\);\s*errno = ENETUNREACH;\s*return -1;/);
@@ -156,7 +156,7 @@ assert.match(cpp, /UpdateUploadBudget\(true\);\s*task->handle\.resume\(\);/);
 assert.match(cpp, /uploadLimitBytes_.*\/ \(1 \+ isolated\)/);
 assert.match(cpp, /stream \? infoHash : root\.substr\(downloadPrefix\.size\(\)\)/);
 assert.match(cpp, /MetadataValue\(value, task->infoHash,/);
-assert.match(cpp, /void Shutdown\(\)[\s\S]*item\.second->cancelled = true;[\s\S]*Wake\(\);\s*for[\s\S]*std::unique_lock lock\(item\.second->workers\)[\s\S]*session_\.reset\(\)/);
+assert.match(cpp, /void Shutdown\(\)[\s\S]*item\.second->cancelled = true;[\s\S]*Wake\(\);[\s\S]*engineOpsCv_\.wait\(lock,[\s\S]*std::unique_lock lock\(item\.second->workers\)[\s\S]*session_\.reset\(\)/);
 assert.match(cpp, /napi_create_async_work[\s\S]*std::shared_lock lock\(work\.task->workers\);\s*Engine::CheckActive\(\*work\.task\);\s*work\.execute\(\)/);
 assert.match(cpp, /napi_delete_async_work\(env, work->work\);[\s\S]*work->result\(value\)[\s\S]*catch \(\.\.\.\)/);
 assert.match(cpp, /isCompanionAuxFile/);
@@ -166,7 +166,7 @@ assert.match(cpp, /BT_BUFFER_STALLED/);
 assert.match(cpp, /AdaptiveAheadBytes/);
 assert.match(cpp, /napi_value GetContiguousEndOffset\(/);
 assert.match(cpp, /napi_value PrioritizeAhead\(/);
-assert.match(cpp, /napi_value PrioritizeAhead\([\s\S]*?task->lastTopFirst[\s\S]*?task->lastTopLast[\s\S]*?activeFile == file && topFirst >= 0/);
+assert.match(cpp, /RunPrioritizeAhead\([\s\S]*?task\.lastTopFirst[\s\S]*?task\.lastTopLast[\s\S]*?activeFile == file && topFirst >= 0/);
 assert.match(cpp, /\{"getContiguousEndOffset", nullptr, Call<GetContiguousEndOffset>/);
 assert.match(cpp, /\{"prioritizeAhead", nullptr, Call<PrioritizeAhead>/);
 const mib = 1024 * 1024;
@@ -198,19 +198,19 @@ assert.match(decode(await tailProxy.handleRequest(req(`${10 * mib - 1024}-${10 *
 assert.equal(tailProxy.getLastReadOffset(), 3 * mib, 'tail probe must not modify getLastReadOffset');
 assert.match(read('ets/components/bt/BtBrowseContent.ets'), /new BtStreamSession\([^\n]+mode === 'download'\)/);
 assert.match(session, /downloadPickerRoot = downloadPicker \? context\.cacheDir \+ '\/bt-download\/'/);
-assert.match(session, /if \(this\.downloadPickerRoot\.length > 0\) \{\s*if \(taskId\.length > 0\) \{\s*torrentNapi\.removeTask\(taskId, true\);/);
+assert.match(session, /if \(this\.downloadPickerRoot\.length > 0\) \{\s*if \(taskId\.length > 0\) \{\s*await torrentNapi\.removeTaskAsync\(taskId, true\);/);
 console.log('PASS: Torrent paths, subtitles, stream cache eviction and concurrent authenticated Range responses.');
 
 const downloads = read('ets/media/BtDownloadManager.ets');
 assert.match(downloads, /PARALLEL_DOWNLOADS: number = 2/);
 assert.match(downloads, /splitBtRelativePath\(file\.path\)/);
-assert.match(downloads, /\.xplayer\.part[\s\S]+createDownloadPart\(part\)[\s\S]+finishDownloadPart\(part, target\)/);
-assert.match(downloads, /removeTask\(taskId, true\)/);
+assert.match(downloads, /\.xplayer\.part[\s\S]+createDownloadPartAsync\(part\)[\s\S]+finishDownloadPartAsync\(part, target\)/);
+assert.match(downloads, /removeTaskAsync\(taskId, true\)/);
 assert.match(cpp, /renameat2\(AT_FDCWD, source\.c_str\(\), AT_FDCWD, target\.c_str\(\), RENAME_NOREPLACE\)/);
-const publication = cpp.slice(cpp.indexOf('napi_value FinishDownloadPart'), cpp.indexOf('template<napi_value (*method)'));
+const publication = cpp.slice(cpp.indexOf('bool RenameDownloadPart('), cpp.indexOf('template<napi_value (*method)'));
 assert.match(publication, /EINVAL.*ENOSYS.*EOPNOTSUPP[\s\S]*lstat\(target\.c_str\(\), &st\)[\s\S]*errno == ENOENT/);
-assert.match(publication, /open\(target\.c_str\(\), O_WRONLY \| O_CREAT \| O_EXCL[^\n]*\);[\s\S]*errno == EEXIST[\s\S]*Boolean\(false\)/);
-assert.match(publication, /rename\(source\.c_str\(\), target\.c_str\(\)\) == 0[\s\S]*Boolean\(true\)[\s\S]*unlink\(target\.c_str\(\)\)/);
+assert.match(publication, /open\(target\.c_str\(\), O_WRONLY \| O_CREAT \| O_EXCL[^\n]*\);[\s\S]*errno == EEXIST[\s\S]*return false;/);
+assert.match(publication, /rename\(source\.c_str\(\), target\.c_str\(\)\) == 0[\s\S]*return true;[\s\S]*unlink\(target\.c_str\(\)\)/);
 assert.match(publication, /st\.st_dev == reservation\.st_dev && st\.st_ino == reservation\.st_ino/);
 assert.match(publication, /if \(ownsTarget\(\)\) \{\s*unlink\(target\.c_str\(\)\);/);
 assert.doesNotMatch(publication, /\blink\(/);
@@ -239,6 +239,7 @@ assert.ok(existsSync(subscriptionModule), 'Animeko subscription parser is availa
 const {
   parseAnimekoSubscription, parseBtSubscription, buildRssSearchUrl, decodeBtSubscriptionState, dedupeBtSourceRules,
   effectiveBtSourceCategories, isBtJsonAdapterKind, normalizeBtSourceCategories, normalizeCustomRssSiteUrl,
+  normalizeKazumiRepoSubscriptionUrls, parseKazumiIndexManifest, parseKazumiRuleObject,
   ruleMatchesCategory, CUSTOM_SITE_SUBSCRIPTION_ID, DEFAULT_MOVIE_TV_JSON_RULES, DEFAULT_XPLAYER_SUBSCRIPTION_NAME,
   DEFAULT_XPLAYER_SUBSCRIPTION_URL, MAX_BT_SUBSCRIPTION_BYTES, MOVIE_TV_JSON_SEED_VERSION, XPLAYER_SUBSCRIPTION_MIRRORS
 } = await import(subscriptionModule);
@@ -284,7 +285,10 @@ const SubscriptionService = runInNewContext(stripTypeScriptTypes(read('ets/media
   isBtJsonAdapterKind,
   normalizeBtSourceCategories,
   normalizeCustomRssSiteUrl,
+  normalizeKazumiRepoSubscriptionUrls,
   parseBtSubscription,
+  parseKazumiIndexManifest,
+  parseKazumiRuleObject,
   ruleMatchesCategory,
   sanitizeBtTrackerUrl,
   http: { HttpDataType: { STRING: 0 } },
@@ -383,7 +387,19 @@ const Manager = runInNewContext(stripTypeScriptTypes(downloads.replace(/^import\
       statuses.set(task, 'metadata');
       return task;
     },
-    pauseTask() {}, resumeTask() {}, removeTask() {},
+    addSourceAsync: async ({ saveDir, magnet }) => {
+      const task = saveDir.split('/').pop();
+      torrentAdds.push({ task, magnet });
+      statuses.set(task, 'metadata');
+      return task;
+    },
+    pauseTask() {}, resumeTask() {}, resumeTaskAsync: async () => {}, removeTask() {}, removeTaskAsync: async () => {},
+    getStatusAsync: async () => undefined,
+    getContiguousEndOffsetAsync: async () => 0,
+    prioritizeAheadAsync: async () => true,
+    allocatedFileSizeAsync: async () => 0,
+    createDownloadPartAsync: async () => 4,
+    finishDownloadPartAsync: async () => true,
     getDownloadStatus: async task => ({ state: statuses.get(task), progress: 0.25, downloadRate: 42,
       numPeers: 4, downloadedBytes: 25, totalBytes: 100 }),
     getMetadata: async task => {
@@ -391,7 +407,8 @@ const Manager = runInNewContext(stripTypeScriptTypes(downloads.replace(/^import\
       const index = torrentAdds.find(entry => entry.task === task)?.magnet === 'alternate' ? 3 : 0;
       return { infoHash: 'b'.repeat(40), files: [{ index, size: 100, isVideo: true, path: 'series/ep.mkv' }] };
     },
-    selectFiles(task, indices) { selectedIndices.push({ task, indices: [...indices] }); }
+    selectFiles(task, indices) { selectedIndices.push({ task, indices: [...indices] }); },
+    selectFilesAsync: async (task, indices) => { selectedIndices.push({ task, indices: [...indices] }); return true; }
   }
 });
 const manager = Manager.get({ cacheDir: '/cache' });
@@ -536,7 +553,7 @@ for (const [name, tokens] of [
   const component = read(`ets/components/bt/${name}.ets`);
   for (const token of tokens) assert.match(component, new RegExp(`\\b${token}\\b`));
   assert.doesNotMatch(component, /\.border\s*\(/);
-  for (const [, symbol] of component.matchAll(/sys\.symbol\.([a-z_0-9]+)/g)) assert.match(symbol, /(?:_fill|^plus|^clean|^chevron_down|^chevron_left|^line_3_horizontal|^arrow_down_to_line|^magnifyingglass)$/);
+  for (const [, symbol] of component.matchAll(/sys\.symbol\.([a-z_0-9]+)/g)) assert.match(symbol, /(?:_fill|^plus|^clean|^chevron_down|^chevron_left|^line_3_horizontal|^arrow_down_to_line|^arrow_clockwise|^magnifyingglass)$/);
 }
 console.log('PASS: BT dialogs and browse/download UI follow the shared native component contracts.');
 
@@ -805,8 +822,8 @@ console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wi
   assert.ok(!cpp.includes('.resume.bin'), 'torrent_napi.cpp must not contain .resume.bin');
   assert.match(session, /async prepare\([\s\S]*?else await trimBtStreamCache\(this\.context\.cacheDir, 0\);/);
   assert.match(session, /async stop\([\s\S]*?await trimBtStreamCache\(this\.context\.cacheDir, 0\);/);
-  assert.match(cpp, /napi_value SelectFiles\([\s\S]*?engine\.ForceReannounce\(\*task\);/);
-  assert.match(session, /selectFiles\(this\.taskId, selected, true\);[\s\S]*?state === 'checking'/);
+  assert.match(cpp, /ApplySelectFiles\([\s\S]*?engine\.ForceReannounce\(task\);/);
+  assert.match(session, /selectFilesAsync\(this\.taskId, selected, true\);[\s\S]*?state === 'checking'/);
   assert.ok(read('ets/components/bt/BtBufferDialog.ets').includes('正在校验本地缓存 ${pct}%…'),
     'BtBufferDialog.ets must display checking percentage');
 
@@ -827,8 +844,8 @@ console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wi
     'BtStreamSession.ets must wire reconnectTask and reconnect()');
   assert.ok(player.includes('btReconnecting') && player.includes('btPlayback.reconnect('),
     'PlayerPage.ets must manage btReconnecting and call btPlayback.reconnect()');
-  assert.ok(mpvEngineSrc.includes('reconnect_on_http_error=502,503'),
-    'MpvPlayerEngine.ets must enable reconnect_on_http_error=502,503');
+  assert.ok(mpvEngineSrc.includes('reconnect_on_http_error=429,502,503,504'),
+    'MpvPlayerEngine.ets must enable reconnect_on_http_error=429,502,503,504');
 
   let supersededCalls = 0;
   const retryProxy = new ReadOnlyRangeProxyCore({

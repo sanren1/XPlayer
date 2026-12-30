@@ -129,6 +129,8 @@ export class ServerBrowser {
 
   ownsServer(id: string): boolean { return this.server?.id === id; }
 
+  activeServer(): SavedServer | undefined { return this.server; }
+
   /** Adopts the server without connecting (cache-served views); the next list/lease connects lazily. */
   select(server: SavedServer): void {
     if (this.ownsServer(server.id)) return;

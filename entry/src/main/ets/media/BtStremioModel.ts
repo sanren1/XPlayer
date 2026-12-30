@@ -4,8 +4,39 @@ import type { BtQualityTags } from './BtQualityModel.ts';
 import { magnetHash } from './BtRssModel.ts';
 import type { BtResourceItem, BtSiteId } from './BtRssModel.ts';
 import { sanitizeBtTrackerUrl } from './TrackerListModel.ts';
+import {
+  classifySniffedMediaUrl,
+  sanitizeVodHeaders,
+  sanitizeVodStreamUrl
+} from './VodModel.ts';
+import type { VodStreamCandidate, VodSubtitleTrack } from './VodModel.ts';
 
 export const MAX_STREMIO_JSON_BYTES: number = 4 * 1024 * 1024;
+
+function utf8ByteLength(raw: string): number {
+  let bytes: number = 0;
+  for (let i: number = 0; i < raw.length; i++) {
+    const code: number = raw.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < raw.length) {
+        const next: number = raw.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 const IMDB_ID_RE: RegExp = /^tt\d{5,12}$/i;
 const HEX_HASH_RE: RegExp = /^[a-f0-9]{40}$/i;
@@ -14,8 +45,20 @@ const SEEDERS_RE: RegExp = /👤\s*(\d[\d,]*)/;
 const SIZE_RE: RegExp = /💾\s*([\d.,]+)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB|B)\b/i;
 const ORIGIN_RE: RegExp = /⚙️\s*([^\r\n]+)/;
 
+interface StremioProxyHeaders {
+  readonly request?: Record<string, string>;
+}
+
 interface StremioBehaviorHints {
   readonly filename?: string;
+  readonly proxyHeaders?: StremioProxyHeaders;
+}
+
+interface StremioSubtitleEntry {
+  readonly id?: string;
+  readonly url?: string;
+  readonly lang?: string;
+  readonly label?: string;
 }
 
 interface StremioStreamEntry {
@@ -26,7 +69,13 @@ interface StremioStreamEntry {
   readonly fileIdx?: number;
   readonly url?: string;
   readonly sources?: Array<string>;
+  readonly subtitles?: Array<StremioSubtitleEntry>;
   readonly behaviorHints?: StremioBehaviorHints;
+}
+
+export interface StremioHttpStreamMeta {
+  readonly seasonNumber?: number;
+  readonly episodeNumber?: number;
 }
 
 interface StremioStreamsResponse {
@@ -139,7 +188,7 @@ export function parseStremioStreams(
   site: BtSiteId,
   sourceName?: string
 ): Array<BtResourceItem> {
-  if (rawText.length === 0 || rawText.length > MAX_STREMIO_JSON_BYTES) {
+  if (rawText.length === 0 || utf8ByteLength(rawText) > MAX_STREMIO_JSON_BYTES) {
     throw new Error('BT_STREMIO_INVALID_RESPONSE');
   }
   let parsed: StremioStreamsResponse | null;
@@ -226,4 +275,118 @@ export function parseStremioStreams(
     });
   }
   return items;
+}
+
+function resolutionRank(resolution: string | undefined): number {
+  if (resolution === '2160p') return 4;
+  if (resolution === '1080p') return 3;
+  if (resolution === '720p') return 2;
+  if (resolution === '480p') return 1;
+  return 0;
+}
+
+function parseStremioSubtitles(raw: Array<StremioSubtitleEntry> | undefined): Array<VodSubtitleTrack> | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const seen: Set<string> = new Set<string>();
+  const tracks: Array<VodSubtitleTrack> = [];
+  for (const item of raw) {
+    if (item === null || item === undefined || typeof item !== 'object') continue;
+    if (typeof item.url !== 'string') continue;
+    const cleanUrl: string | undefined = sanitizeVodStreamUrl(item.url, false, false);
+    if (cleanUrl === undefined || seen.has(cleanUrl)) continue;
+    seen.add(cleanUrl);
+    const lang: string | undefined = typeof item.lang === 'string' && item.lang.trim().length > 0
+      ? item.lang.trim()
+      : undefined;
+    const rawLabel: string = typeof item.label === 'string' && item.label.trim().length > 0
+      ? item.label.trim()
+      : (lang ?? (typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : `字幕 ${tracks.length + 1}`));
+    tracks.push({ url: cleanUrl, label: rawLabel, language: lang });
+  }
+  return tracks.length > 0 ? tracks : undefined;
+}
+
+export function parseStremioHttpStreams(
+  rawText: string,
+  sourceId: string,
+  sourceName?: string,
+  meta?: StremioHttpStreamMeta
+): Array<VodStreamCandidate> {
+  if (rawText.length === 0 || utf8ByteLength(rawText) > MAX_STREMIO_JSON_BYTES) {
+    throw new Error('BT_STREMIO_INVALID_RESPONSE');
+  }
+  let parsed: StremioStreamsResponse | null;
+  try {
+    parsed = JSON.parse(rawText) as StremioStreamsResponse | null;
+  } catch (_) {
+    throw new Error('BT_STREMIO_INVALID_RESPONSE');
+  }
+  if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.streams)) {
+    throw new Error('BT_STREMIO_INVALID_RESPONSE');
+  }
+  const candidates: Array<VodStreamCandidate> = [];
+  const seenUrls: Set<string> = new Set<string>();
+  const resolvedSourceBase: string = sourceName !== undefined && sourceName.trim().length > 0
+    ? sourceName.trim()
+    : sourceId;
+  for (let i: number = 0; i < parsed.streams.length; i++) {
+    const entry: StremioStreamEntry = parsed.streams[i];
+    if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+    if (typeof entry.url !== 'string') continue;
+    const trimmedUrl: string = entry.url.trim();
+    if (trimmedUrl.length === 0 || trimmedUrl.toLowerCase().startsWith('magnet:')) continue;
+    const cleanUrl: string | undefined = sanitizeVodStreamUrl(trimmedUrl, false, false);
+    if (cleanUrl === undefined || seenUrls.has(cleanUrl)) continue;
+    seenUrls.add(cleanUrl);
+
+    const filename: string = firstNonEmptyLine(entry.behaviorHints?.filename);
+    const titleLine: string = firstNonEmptyLine(entry.title);
+    const descLine: string = firstNonEmptyLine(entry.description);
+    const nameLine: string = firstNonEmptyLine(entry.name);
+    const displayTitle: string = filename || titleLine || descLine || nameLine || resolvedSourceBase;
+
+    const metaParts: Array<string> = [];
+    if (typeof entry.title === 'string' && entry.title.length > 0) metaParts.push(entry.title);
+    if (typeof entry.description === 'string' && entry.description.length > 0) metaParts.push(entry.description);
+    if (typeof entry.name === 'string' && entry.name.length > 0) metaParts.push(entry.name);
+    const metaText: string = metaParts.join('\n');
+    const originSite: string = parseOriginSite(metaText);
+    const hint: string = metaParts.join(' ');
+    const resolution: string | undefined = detectResolution(displayTitle, hint);
+    const headers: Record<string, string> | undefined = sanitizeVodHeaders(entry.behaviorHints?.proxyHeaders?.request);
+    const subtitles: Array<VodSubtitleTrack> | undefined = parseStremioSubtitles(entry.subtitles);
+    const format: 'hls' | 'mp4' | 'other' = classifySniffedMediaUrl(cleanUrl) ?? 'other';
+
+    const resolvedSourceName: string = originSite.length > 0
+      ? `${resolvedSourceBase} · ${originSite}`
+      : resolvedSourceBase;
+    const routeBase: string = nameLine.length > 0 ? nameLine : resolvedSourceName;
+    const routeLabel: string = resolution !== undefined && !routeBase.toLowerCase().includes(resolution.toLowerCase())
+      ? `${routeBase} · ${resolution}`
+      : routeBase;
+
+    candidates.push({
+      id: `stremio:${sourceId}:${i}`,
+      sourceId,
+      sourceName: resolvedSourceName,
+      sourceKind: 'stremio-http',
+      routeLabel,
+      title: displayTitle,
+      streamUrl: cleanUrl,
+      headers,
+      subtitles,
+      resolution,
+      seasonNumber: meta?.seasonNumber,
+      episodeNumber: meta?.episodeNumber,
+      format
+    });
+  }
+  candidates.sort((a: VodStreamCandidate, b: VodStreamCandidate): number => {
+    const diff: number = resolutionRank(b.resolution) - resolutionRank(a.resolution);
+    if (diff !== 0) return diff;
+    const srcDiff: number = a.sourceName.localeCompare(b.sourceName);
+    if (srcDiff !== 0) return srcDiff;
+    return a.id.localeCompare(b.id);
+  });
+  return candidates;
 }

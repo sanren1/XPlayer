@@ -30,6 +30,7 @@ import {
 import {
   ControllerPlayerPresenter,
   createEmptyPlayerControlsSnapshot,
+  isClockOnlySnapshotDiff,
   PlayerControlsSnapshot,
   PlayerDisplayOrientation,
   SystemControlLevels,
@@ -43,6 +44,11 @@ import { PipControlHandlers, PlayerPipController } from '../player/PlayerPipCont
 import { createLocalPlayerController } from '../player/PlayerRuntime';
 import { WebDavPlaybackLeaseRegistry } from '../media/WebDavPlaybackLease';
 import { MediaServerPlaybackLeaseRegistry, MediaServerSyncContext } from '../media/MediaServerPlaybackLease';
+import { VodPlaybackLeaseRegistry } from '../media/VodPlaybackLease';
+import type { VodActiveSniffRequest, VodActiveSniffResult } from '../media/VodPlaybackLease';
+import { VodProgressMeta, VodStreamCandidate } from '../media/VodModel';
+import { ArkWebVideoSniffer, VodSniffRequest, VodSniffResult } from '../components/vod/ArkWebVideoSniffer';
+import { VodProgressStore } from '../data/VodProgressStore';
 import { MediaServerProgressSync } from '../media/MediaServerProgressSync';
 import { MediaServerQuality, getMediaServerQualityPreset } from '../media/MediaServerCore';
 import {
@@ -119,6 +125,7 @@ import { DocumentViewPickerAdapter } from '../media/DocumentPickerAdapter';
 import { findSiblingSubtitleUris } from '../media/LocalFolderRepository';
 import { PlaybackHistoryStore } from '../data/PlaybackHistory';
 import { NetworkProgressStore } from '../data/NetworkProgressStore';
+import { isUnfinishedProgress } from '../data/ContinueWatchingModel';
 import { PlaybackCheckpointGate, PlaybackHistoryRecord, VideoPlaybackPreferences } from '../data/PlaybackHistoryModel';
 import { resumePositionOf, shouldSavePosition, worthRemembering } from '../data/HomePageModel';
 import { continueFrameKey, formatSize } from '../data/MediaInfoModel';
@@ -145,11 +152,11 @@ import {
   withPreferences
 } from '../data/PreferencesModel';
 import { beginDiagnosticSession, currentDiagnosticCorrelationId, recordDiagnostic } from '../diagnostics/DiagnosticLog';
-import { PlayerOverlay } from '../components/player/PlayerOverlay';
+import { PlaybackClockState, PlayerOverlay } from '../components/player/PlayerOverlay';
 import { PlayerErrorCard } from '../components/player/PlayerErrorCard';
 import { vibrator } from '@kit.SensorServiceKit';
 import { PlayerGestureLayer } from '../components/player/PlayerGestureLayer';
-import { publishMaterialPreferences } from '../components/GlassSurface';
+import { GlassSurface, publishMaterialPreferences } from '../components/GlassSurface';
 import { PlayerKeyAction, resolvePlayerKeyAction } from '../player/PlayerKeymapModel';
 import { EXTENDED_PLAYBACK_SPEEDS } from '../player/PlayerUiModel';
 
@@ -211,6 +218,17 @@ struct PlayerPage {
   @State private decodeText: string = '';
   @State private decodeMode: DecodeMode = 'auto';
   @State private mediaServerQuality: MediaServerQuality | undefined = undefined;
+  @State private vodAlternatives: Array<VodStreamCandidate> = [];
+  @State private vodActiveCandidateId: string = '';
+  @State private vodAutoRetrying: boolean = false;
+  @State private vodAutoRetryText: string = '';
+  private vodAutoTriedIds: Set<string> = new Set<string>();
+  private vodAutoRetrySeq: number = 0;
+  @State private activeSniffRequest: VodSniffRequest | undefined = undefined;
+  private sniffResolve: ((res: VodActiveSniffResult) => void) | undefined = undefined;
+  private sniffReject: ((err: Error) => void) | undefined = undefined;
+  private readonly vodSnifferHandler = (request: VodActiveSniffRequest): Promise<VodActiveSniffResult> =>
+    this.runPlayerSniff(request);
   @State private anime4kPreset: Anime4kPreset = 'off';
   @State private interpolationMode: InterpolationMode = 'off';
   @State private debandMode: DebandMode = 'off';
@@ -274,12 +292,18 @@ struct PlayerPage {
   private btLastAutoReconnectMs: number = 0;
   private btAutoReconnectCount: number = 0;
   private btLastObservedPosMs: number = -1;
+  private btBufferPollInFlight: boolean = false;
   @State private seekLoading: boolean = false;
   private seekLoadingDelayTimer: number = -1;
   private seekLoadingSafetyTimer: number = -1;
   private pendingSeekTargetMs: number = -1;
   private seekCommitFinished: boolean = false;
-  @State private bufferedMs: number = 0;
+  private bufferedMs: number = 0;
+  @State private playbackClock: PlaybackClockState = new PlaybackClockState();
+  private lastGestureTransformMs: number = 0;
+  private lastColorUpdateMs: number = 0;
+  private pendingColorUpdate: MpvVideoColor | undefined = undefined;
+  private colorFlushTimer: number = -1;
   @State private bufferSpeedText: string = '';
   private gestureOsdTimer: number = -1;
   @State private osdText: string = '';
@@ -369,6 +393,7 @@ struct PlayerPage {
   private noticeAction: (() => void) | undefined = undefined;
   private networkProgressStore: NetworkProgressStore | undefined = undefined;
   private lastNetworkProgressAt: number = 0;
+  private lastVodProgressAt: number = 0;
   private readonly mediaServerSync: MediaServerProgressSync = new MediaServerProgressSync();
   private lastMediaServerPhase: string = '';
   private lastMediaServerGeneration: number = -1;
@@ -425,6 +450,8 @@ struct PlayerPage {
     this.mediaServerQuality = MediaServerPlaybackLeaseRegistry.isLeaseUri(route.media.uri)
       ? MediaServerPlaybackLeaseRegistry.qualityOf(route.media.uri)
       : undefined;
+    this.syncVodRouteState(route.media.uri);
+    VodPlaybackLeaseRegistry.registerActiveSniffer(this.vodSnifferHandler);
     this.btStream = btPlayerPlayback(route.media.uri) !== undefined;
     const netId = WebDavPlaybackLeaseRegistry.progressIdentity(route.media.uri);
     const msServerId: string | undefined = MediaServerPlaybackLeaseRegistry.serverIdOf(route.media.uri);
@@ -502,6 +529,7 @@ struct PlayerPage {
       }).catch((): void => { this.openingBoot = false; });
     }
     this.presentation = this.presenter.getSnapshot();
+    this.syncPlaybackClock(this.presentation);
     this.initSystemVolumeTracking();
     const initialBrightness: number | undefined = this.readSystemBrightnessPercent();
     const initialVolume: number | undefined = this.readSystemVolumePercent();
@@ -520,8 +548,11 @@ struct PlayerPage {
       if (this.pageActive) this.presenter.setControlsVisible(false);
     });
     this.unsubscribePresenter = this.presenter.subscribe((snapshot: PlayerControlsSnapshot): void => {
+      this.syncPlaybackClock(snapshot);
       const previous: PlayerControlsSnapshot = this.presentation;
-      this.presentation = snapshot;
+      if (!isClockOnlySnapshotDiff(previous, snapshot)) {
+        this.presentation = snapshot;
+      }
       if (this.showStatsOverlay && (previous.phase !== snapshot.phase || previous.engineId !== snapshot.engineId)) {
         this.syncStatsPolling();
       }
@@ -624,6 +655,14 @@ struct PlayerPage {
       this.syncMediaServerProgress(state);
       const previousPhase: string = this.lastObservedControllerPhase;
       this.lastObservedControllerPhase = state.phase;
+      if (previousPhase !== 'paused' && state.phase === 'paused' && VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        this.lastVodProgressAt = Date.now();
+        void this.persistVodProgress(state).catch((): void => {});
+      } else if (state.phase === 'playing' && VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '') &&
+        state.positionMs >= 5000 && Date.now() - this.lastVodProgressAt >= 15000) {
+        this.lastVodProgressAt = Date.now();
+        void this.persistVodProgress(state).catch((): void => {});
+      }
       if (this.seekLoading || this.pendingSeekTargetMs >= 0) {
         if (state.phase === 'error' || state.phase === 'ended' || state.phase === 'stopped') {
           this.clearSeekLoading();
@@ -638,6 +677,9 @@ struct PlayerPage {
       this.syncForegroundMpvState(state);
       if (state.phase === 'error') {
         this.cancelActiveSeek();
+        if (state.error?.code !== 'VOD_CANDIDATE_SUPERSEDED' && state.error?.message !== 'VOD_CANDIDATE_SUPERSEDED') {
+          this.scheduleVodSameSourceAutoRetry();
+        }
       }
       if (state.phase === 'playing') this.completedGeneration = undefined; // replay: re-arm the next real ending
       if (state.phase !== 'ended' && this.completedGeneration !== state.generation) this.ended = false; // outro keeps its end screen
@@ -758,6 +800,7 @@ struct PlayerPage {
 
   onPageHide(): void {
     this.pageShown = false;
+    this.cancelActiveSniff();
     this.injectedSystemControls.setKeepScreenOn?.(false);
     this.finishAvSurfaceWait(false);
     this.autoNext = false;
@@ -772,6 +815,9 @@ struct PlayerPage {
       void this.persistCurrentPlaybackHistory(true);
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
         void this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+      }
+      if (VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        void this.persistVodProgress(this.controller.getState()).catch((): void => {});
       }
       this.syncMediaServerProgressOnHide(this.controller.getState());
       this.pageActive = false;
@@ -810,7 +856,7 @@ struct PlayerPage {
       if (!canSeekByGesture(this.presentation.durationMs)) return;
       this.ended = false;
       const deltaMs: number = action === 'seek-back' ? -stepMs : stepMs;
-      this.notifyMediaServerSeek(clampSeekPosition(this.presentation.positionMs + deltaMs, this.presentation.durationMs));
+      this.notifyMediaServerSeek(clampSeekPosition(this.playbackClock.positionMs + deltaMs, this.playbackClock.durationMs));
       void this.presenter.skipBy(deltaMs);
       this.showTransientOsd(action === 'seek-back' ? `后退 ${Math.round(stepMs / 1000)} 秒` : `前进 ${Math.round(stepMs / 1000)} 秒`);
       return;
@@ -886,6 +932,9 @@ struct PlayerPage {
   private teardownPlayer(): void {
     if (this.teardownCompleted) return;
     this.teardownCompleted = true;
+    this.resetVodAutoRetry();
+    this.cancelActiveSniff();
+    VodPlaybackLeaseRegistry.unregisterActiveSniffer(this.vodSnifferHandler);
     this.injectedSystemControls.setKeepScreenOn?.(false);
     if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
     this.pageActive = false;
@@ -895,6 +944,10 @@ struct PlayerPage {
     void this.avSessionAdapter.release();
     this.clearOsdTimer();
     clearTimeout(this.gestureOsdTimer);
+    if (this.colorFlushTimer !== -1) {
+      clearTimeout(this.colorFlushTimer);
+      this.colorFlushTimer = -1;
+    }
     this.clearLockAutoHide();
     this.clearSleepTimer();
     if (this.noticeClearTimer !== undefined) {
@@ -909,6 +962,9 @@ struct PlayerPage {
     void this.persistCurrentPlaybackHistory(true);
     if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
       void this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+    }
+    if (VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+      void this.persistVodProgress(this.controller.getState()).catch((): void => {});
     }
     this.stopMediaServerSync(this.controller.getState());
     // Synchronously detach UI observers and pause playback immediately so no stale state leaks.
@@ -1058,9 +1114,11 @@ struct PlayerPage {
 
   private async switchPlaybackEngine(id: PlayerEngineId, retry: boolean = false): Promise<void> {
     if (!this.pageActive || this.teardownCompleted || this.engineSwitchPending || this.leavingPlayback || this.playlistBusy || this.retryInFlight) return;
+    this.cancelActiveSniff();
     this.engineSwitchPending = true;
     this.autoNext = false;
     this.menuState = CLOSED_MENU;
+    this.resetVodAutoRetry();
     try {
       if (!(await this.pipController.stop())) {
         if (this.pageActive) this.showTransientOsd('画中画未关闭');
@@ -1142,21 +1200,312 @@ struct PlayerPage {
     }
   }
 
-  private async leavePlayback(): Promise<void> {
-    if (this.leavingPlayback || this.teardownCompleted) return;
-    this.leavingPlayback = true;
+  private syncVodRouteState(uri: string | undefined): void {
+    this.resetVodAutoRetry();
+    if (uri !== undefined && VodPlaybackLeaseRegistry.isLeaseUri(uri)) {
+      this.vodAlternatives = VodPlaybackLeaseRegistry.alternativesOf(uri).slice();
+      this.vodActiveCandidateId = VodPlaybackLeaseRegistry.activeCandidateOf(uri)?.id ?? '';
+    } else {
+      this.vodAlternatives = [];
+      this.vodActiveCandidateId = '';
+    }
+  }
+
+  private resetVodAutoRetry(): void {
+    this.vodAutoRetrySeq += 1;
+    this.vodAutoTriedIds.clear();
+    this.vodAutoRetrying = false;
+    this.vodAutoRetryText = '';
+  }
+
+  private scheduleVodSameSourceAutoRetry(): boolean {
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !VodPlaybackLeaseRegistry.isLeaseUri(uri)) return false;
+    if (!this.pageActive || this.leavingPlayback || this.teardownCompleted || this.vodAutoRetrying ||
+      this.engineSwitchPending || this.playlistBusy || this.retryInFlight || this.routeEngineId === undefined) {
+      return false;
+    }
+    const active: VodStreamCandidate | undefined = VodPlaybackLeaseRegistry.activeCandidateOf(uri);
+    if (active === undefined) return false;
+    this.vodAutoTriedIds.add(active.id);
+    const all: ReadonlyArray<VodStreamCandidate> = VodPlaybackLeaseRegistry.alternativesOf(uri);
+    const sameSource: Array<VodStreamCandidate> = all.filter(
+      (cand: VodStreamCandidate): boolean => cand.sourceId === active.sourceId
+    );
+    const hasUntried: boolean = sameSource.some(
+      (cand: VodStreamCandidate): boolean => !this.vodAutoTriedIds.has(cand.id)
+    );
+    if (!hasUntried) return false;
+    const seq: number = ++this.vodAutoRetrySeq;
+    this.vodAutoRetrying = true;
+    const triedCount: number = sameSource.filter(
+      (cand: VodStreamCandidate): boolean => this.vodAutoTriedIds.has(cand.id)
+    ).length;
+    const nextStep: number = Math.min(sameSource.length, triedCount + 1);
+    const retryText: string = `正在尝试线路 ${nextStep}/${sameSource.length}…`;
+    this.vodAutoRetryText = retryText;
+    setTimeout((): void => {
+      if (seq !== this.vodAutoRetrySeq || !this.pageActive || this.teardownCompleted || this.leavingPlayback) return;
+      void this.runVodSameSourceAutoRetry(uri, active.sourceId, seq);
+    }, 0);
+    return true;
+  }
+
+  private async runVodSameSourceAutoRetry(uri: string, sourceId: string, seq: number): Promise<void> {
+    if (seq !== this.vodAutoRetrySeq || !this.pageActive || this.teardownCompleted || this.leavingPlayback ||
+      this.routeMedia?.uri !== uri || this.routeEngineId === undefined) {
+      if (seq === this.vodAutoRetrySeq) {
+        this.vodAutoRetrying = false;
+        this.vodAutoRetryText = '';
+      }
+      return;
+    }
+    const resumePos: number | undefined = this.controller.getState().positionMs > 0
+      ? this.controller.getState().positionMs
+      : this.routeResumePositionMs;
+    const sessionRate: number = this.presentation.playbackRate;
+    let succeeded: boolean = false;
+    let succeededLabel: string = '';
+    try {
+      while (seq === this.vodAutoRetrySeq && this.pageActive && !this.teardownCompleted &&
+        !this.leavingPlayback && this.routeMedia?.uri === uri) {
+        const all: ReadonlyArray<VodStreamCandidate> = VodPlaybackLeaseRegistry.alternativesOf(uri);
+        const sameSource: Array<VodStreamCandidate> = all.filter(
+          (cand: VodStreamCandidate): boolean => cand.sourceId === sourceId
+        );
+        const nextCand: VodStreamCandidate | undefined = sameSource.find(
+          (cand: VodStreamCandidate): boolean => !this.vodAutoTriedIds.has(cand.id)
+        );
+        if (nextCand === undefined) break;
+        this.vodAutoTriedIds.add(nextCand.id);
+        const triedCount: number = sameSource.filter(
+          (cand: VodStreamCandidate): boolean => this.vodAutoTriedIds.has(cand.id)
+        ).length;
+        this.vodAutoRetryText = `正在尝试线路 ${triedCount}/${sameSource.length}…`;
+        if (!VodPlaybackLeaseRegistry.setActiveCandidate(uri, nextCand.id)) continue;
+        this.vodActiveCandidateId = nextCand.id;
+        try {
+          await this.controller.open(this.routeMedia as MediaItem, this.routeEngineId as PlayerEngineId, resumePos);
+          if (seq !== this.vodAutoRetrySeq || !this.pageActive || this.teardownCompleted ||
+            this.leavingPlayback || this.routeMedia?.uri !== uri) {
+            return;
+          }
+          const nextState: PlayerState = this.controller.getState();
+          if (nextState.phase !== 'error') {
+            if (Math.abs(sessionRate - 1) > 0.01) {
+              void this.presenter.setPlaybackRate(sessionRate);
+            }
+            if (nextState.phase === 'ready') {
+              await this.controller.play().catch((): void => {});
+            }
+            succeeded = true;
+            succeededLabel = nextCand.routeLabel;
+            break;
+          }
+        } catch (err) {
+          const msg: string = err instanceof Error ? err.message : '';
+          if (msg === 'VOD_SNIFF_CANCELLED' || msg === 'VOD_CANDIDATE_SUPERSEDED' ||
+            seq !== this.vodAutoRetrySeq || !this.pageActive || this.teardownCompleted || this.leavingPlayback) {
+            return;
+          }
+        }
+      }
+    } finally {
+      if (seq === this.vodAutoRetrySeq) {
+        this.vodAutoRetrying = false;
+        this.vodAutoRetryText = '';
+        if (succeeded) {
+          if (this.pageActive && this.pageShown) {
+            this.showTopNotice(succeededLabel.length > 0 ? `已切换至 ${succeededLabel}` : '已切换至备用线路');
+          }
+        } else {
+          if (this.pageActive && shouldRevealControlsForError(this.presentation.phase, this.presentation.controlsVisible)) {
+            this.presenter.setControlsVisible(true);
+          }
+          this.refreshAutoHide(true);
+        }
+      }
+    }
+  }
+
+  private async switchVodCandidate(candidateId: string): Promise<void> {
+    if (!this.pageActive || this.teardownCompleted || this.engineSwitchPending || this.leavingPlayback ||
+      this.playlistBusy || this.retryInFlight || this.routeMedia === undefined || this.routeEngineId === undefined) return;
+    if (!VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia.uri)) return;
+    if (this.vodActiveCandidateId === candidateId && !this.hasPlaybackError()) {
+      this.menuState = CLOSED_MENU;
+      this.refreshAutoHide(true);
+      return;
+    }
+    const target: VodStreamCandidate | undefined = this.vodAlternatives.find(
+      (item: VodStreamCandidate): boolean => item.id === candidateId
+    );
+    if (target === undefined) return;
+    this.cancelActiveSniff();
+    this.resetVodAutoRetry();
+    this.engineSwitchPending = true;
+    this.autoNext = false;
+    this.menuState = CLOSED_MENU;
+    this.routeError = '';
+    this.ended = false;
     try {
       if (!(await this.pipController.stop())) {
         if (this.pageActive) this.showTransientOsd('画中画未关闭');
         return;
       }
       this.pipRequested = false;
+      if (!this.pageActive || !this.pageShown || this.teardownCompleted || this.leavingPlayback) return;
+      this.handleLongPressEnd();
+      const state: PlayerState = this.controller.getState();
+      const resumePos: number | undefined = state.positionMs > 0 ? state.positionMs : this.routeResumePositionMs;
+      const wasPaused: boolean = state.phase === 'paused';
+      const sessionRate: number = this.presentation.playbackRate;
+      if (!VodPlaybackLeaseRegistry.setActiveCandidate(this.routeMedia.uri, candidateId)) return;
+      this.vodActiveCandidateId = candidateId;
+      await this.controller.open(this.routeMedia, this.routeEngineId, resumePos);
+      if (!this.pageActive || this.teardownCompleted || this.leavingPlayback) return;
+      if (Math.abs(sessionRate - 1) > 0.01) {
+        void this.presenter.setPlaybackRate(sessionRate);
+      }
+      const nextState: PlayerState = this.controller.getState();
+      if (!wasPaused && nextState.phase === 'ready') {
+        await this.controller.play().catch((): void => {});
+      }
+      if (this.pageActive && this.pageShown && this.controller.getState().phase !== 'error') {
+        this.showTopNotice(`已切换至 ${target.routeLabel}`);
+      }
+    } catch (err) {
+      const msg: string = err instanceof Error ? err.message : '';
+      if (msg === 'VOD_CANDIDATE_SUPERSEDED' || msg === 'VOD_SNIFF_CANCELLED') return;
+      // Controller publishes error state.
+    } finally {
+      this.engineSwitchPending = false;
+      this.refreshAutoHide(true);
+    }
+  }
+
+  private runPlayerSniff(request: VodActiveSniffRequest): Promise<VodActiveSniffResult> {
+    this.cancelActiveSniff();
+    const req: VodSniffRequest = {
+      id: request.id,
+      pageUrl: request.pageUrl,
+      userAgent: request.userAgent,
+      referer: request.referer,
+      allowHttp: request.allowHttp,
+      allowPrivateHost: request.allowPrivateHost,
+      timeoutMs: request.timeoutMs,
+      useLegacyParser: request.useLegacyParser
+    };
+    return new Promise<VodActiveSniffResult>((
+      resolve: (res: VodActiveSniffResult) => void,
+      reject: (err: Error) => void
+    ): void => {
+      this.sniffResolve = resolve;
+      this.sniffReject = reject;
+      this.activeSniffRequest = req;
+    });
+  }
+
+  private cancelActiveSniff(): void {
+    const reject: ((err: Error) => void) | undefined = this.sniffReject;
+    this.sniffResolve = undefined;
+    this.sniffReject = undefined;
+    this.activeSniffRequest = undefined;
+    if (reject !== undefined) {
+      reject(new Error('VOD_SNIFF_CANCELLED'));
+    }
+  }
+
+  private handlePlayerSniffResolved(requestId: string, result: VodSniffResult): void {
+    if (this.activeSniffRequest?.id !== requestId) return;
+    const resolve: ((res: VodActiveSniffResult) => void) | undefined = this.sniffResolve;
+    this.sniffResolve = undefined;
+    this.sniffReject = undefined;
+    this.activeSniffRequest = undefined;
+    if (resolve !== undefined) {
+      resolve({
+        streamUrl: result.streamUrl,
+        headers: result.headers,
+        format: result.format
+      });
+    }
+  }
+
+  private handlePlayerSniffError(requestId: string, code: string): void {
+    if (this.activeSniffRequest?.id !== requestId) return;
+    const reject: ((err: Error) => void) | undefined = this.sniffReject;
+    this.sniffResolve = undefined;
+    this.sniffReject = undefined;
+    this.activeSniffRequest = undefined;
+    if (reject !== undefined) {
+      reject(new Error(code));
+    }
+  }
+
+  private switchNextVodCandidate(): void {
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !VodPlaybackLeaseRegistry.isLeaseUri(uri)) return;
+    const next: VodStreamCandidate | undefined = VodPlaybackLeaseRegistry.nextAlternativeOf(uri);
+    if (next !== undefined) { void this.switchVodCandidate(next.id); }
+  }
+
+  private async persistVodProgress(state: PlayerState, completed: boolean = false): Promise<void> {
+    if (!this.prefs.rememberPlaybackPosition) return;
+    const uri: string | undefined = this.routeMedia?.uri;
+    if (uri === undefined || !VodPlaybackLeaseRegistry.isLeaseUri(uri)) return;
+    if (state.media === undefined || state.media.id !== this.routeMedia?.id) return;
+    const meta: VodProgressMeta | undefined = VodPlaybackLeaseRegistry.progressMetaOf(uri);
+    if (meta === undefined) return;
+    const hostContext: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (hostContext === undefined) return;
+    const store: VodProgressStore = new VodProgressStore(hostContext);
+    const durationMs: number = state.durationMs ?? 0;
+    if (completed || (durationMs > 0 && state.positionMs >= durationMs - 3000)) {
+      await store.remove(meta.workKey, meta.episodeLabel, meta.seasonNumber);
+      return;
+    }
+    if (state.positionMs < 5000) return;
+    await store.write({
+      workKey: meta.workKey,
+      sourceId: meta.sourceId,
+      sourceName: meta.sourceName,
+      sourceKind: meta.sourceKind,
+      title: meta.title,
+      episodeLabel: meta.episodeLabel,
+      seasonNumber: meta.seasonNumber,
+      episodeNumber: meta.episodeNumber,
+      imdbId: meta.imdbId,
+      mediaCategory: meta.mediaCategory,
+      thumbPath: meta.thumbPath,
+      posterUrl: meta.posterUrl,
+      tmdbPosterPath: meta.tmdbPosterPath,
+      positionMs: state.positionMs,
+      durationMs,
+      updatedAtMs: Date.now()
+    });
+  }
+
+  private async leavePlayback(): Promise<void> {
+    if (this.leavingPlayback || this.teardownCompleted) return;
+    this.leavingPlayback = true;
+    this.resetVodAutoRetry();
+    this.cancelActiveSniff();
+    try {
+      if ((this.pipRequested || this.pipController.hasWindow()) && !(await this.pipController.stop())) {
+        if (this.pageActive) this.showTransientOsd('画中画未关闭');
+        return;
+      }
+      this.pipRequested = false;
       if (this.teardownCompleted) return;
+      const leaveState: PlayerState = this.controller.getState();
       void this.persistCurrentPlaybackHistory(true);
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
-        await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
+        void this.persistNetworkProgress(leaveState, true).catch((): void => {});
       }
-      this.stopMediaServerSync(this.controller.getState());
+      if (VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        void this.persistVodProgress(leaveState).catch((): void => {});
+      }
+      this.stopMediaServerSync(leaveState);
       if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
       void router.back();
     } finally {
@@ -1171,6 +1520,8 @@ struct PlayerPage {
     if (leaseId !== undefined) await WebDavPlaybackLeaseRegistry.close(leaseId);
     const mediaServerLeaseId: string | undefined = MediaServerPlaybackLeaseRegistry.leaseIdOf(media.uri);
     if (mediaServerLeaseId !== undefined) await MediaServerPlaybackLeaseRegistry.close(mediaServerLeaseId);
+    const vodLeaseId: string | undefined = VodPlaybackLeaseRegistry.leaseIdOf(media.uri);
+    if (vodLeaseId !== undefined) await VodPlaybackLeaseRegistry.close(vodLeaseId);
   }
 
   private applyIntroOutro(state: PlayerState): void {
@@ -1185,7 +1536,7 @@ struct PlayerPage {
     const intro: number | undefined = introSkipTarget(0, (resumeMs ?? 0) > 0, this.introOutro);
     const targetMs: number | undefined = intro ?? resumeMs;
     const passInitialStart: boolean = engineId === 'mpv' && targetMs !== undefined && targetMs > 0 &&
-      /^https?:\/\//i.test(media.uri);
+      (this.isAnyNetworkLeaseUri(media.uri) || /^https?:\/\//i.test(media.uri));
     if (passInitialStart && targetMs !== undefined) {
       setPendingMpvInitialStartPosition(media.uri, targetMs);
     }
@@ -1206,6 +1557,7 @@ struct PlayerPage {
   private handleAbilityBackgroundChange(background: boolean): void {
     if (this.teardownCompleted) return;
     if (background) {
+      this.cancelActiveSniff();
       const state: PlayerState = this.controller.getState();
       if (state.engineId === 'mpv' && this.allowsBackgroundPlayback(state)) {
         this.controller.setBackgroundAudioOnly(true);
@@ -1220,6 +1572,9 @@ struct PlayerPage {
       this.completedGeneration === state.generation) return;
     this.completedGeneration = state.generation;
     void this.persistCurrentPlaybackHistory(true, true, state);
+    if (VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+      void this.persistVodProgress(state, true).catch((): void => {});
+    }
     this.stopMediaServerSync(state, state.durationMs ?? state.positionMs);
     if (this.btStream && state.media !== undefined) void stopBtPlayerPlayback(state.media.uri, 0).catch((): void => {});
     if (this.repeatOne && !this.btStream && this.pageActive && !this.teardownCompleted) {
@@ -1247,7 +1602,7 @@ struct PlayerPage {
     this.currentVideoHistory = undefined;
     this.currentVideoPrefs = undefined;
     if (!this.rememberPlaybackPosition || WebDavPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
-    if (MediaServerPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
+    if (MediaServerPlaybackLeaseRegistry.isLeaseUri(media.uri) || VodPlaybackLeaseRegistry.isLeaseUri(media.uri)) return;
     const loaded = await this.historyStore?.load();
     this.currentVideoHistory = loaded?.records?.find((record: PlaybackHistoryRecord): boolean => record.mediaId === media.id);
     this.currentVideoPrefs = this.currentVideoHistory?.preferences;
@@ -1259,7 +1614,7 @@ struct PlayerPage {
     const store: PlaybackHistoryStore | undefined = this.historyStore;
     const state: PlayerState = stateOverride ?? this.controller.getState();
     if (store === undefined || state.media === undefined || state.engineId === undefined) return Promise.resolve();
-    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return Promise.resolve();
+    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || VodPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return Promise.resolve();
     const canSavePosition: boolean = completed ||
       (this.completedGeneration !== state.generation && shouldSavePosition(state.positionMs, this.currentVideoHistory !== undefined));
     if (!canSavePosition && !preferencesChanged) return Promise.resolve();
@@ -1473,6 +1828,7 @@ struct PlayerPage {
       displayTitle: displayTitle as string | undefined };
     const leaseId: string | undefined = WebDavPlaybackLeaseRegistry.leaseIdOf(uri);
     const mediaServerLeaseId: string | undefined = MediaServerPlaybackLeaseRegistry.leaseIdOf(uri);
+    const vodLeaseId: string | undefined = VodPlaybackLeaseRegistry.leaseIdOf(uri);
     const rawPlaylist: Object | undefined = route['playlist'];
     const rawPlaylistIndex: Object | undefined = route['playlistIndex'];
     let playlist: Array<MediaItem> | undefined = undefined;
@@ -1496,6 +1852,7 @@ struct PlayerPage {
           (eDur !== undefined && (typeof eDur !== 'number' || !Number.isFinite(eDur) || eDur < 0))) return undefined;
         if (WebDavPlaybackLeaseRegistry.leaseIdOf(eUri) !== leaseId) return undefined;
         if (MediaServerPlaybackLeaseRegistry.leaseIdOf(eUri) !== mediaServerLeaseId) return undefined;
+        if (VodPlaybackLeaseRegistry.leaseIdOf(eUri) !== vodLeaseId) return undefined;
         if (eDisplayTitle !== undefined && (typeof eDisplayTitle !== 'string' || eDisplayTitle.trim().length === 0)) return undefined;
         ids.add(eId);
         playlist.push({ id: eId, uri: eUri, title: eTitle, durationMs: eDur as number | undefined,
@@ -1521,9 +1878,25 @@ struct PlayerPage {
 
   private async networkResume(media: MediaItem): Promise<number | undefined> {
     if (!this.prefs.rememberPlaybackPosition) return undefined;
-    const identity = WebDavPlaybackLeaseRegistry.progressIdentity(media.uri);
     const host: common.Context | undefined = this.getUIContext().getHostContext();
-    if (identity === undefined || host === undefined) return undefined;
+    if (host === undefined) return undefined;
+    if (VodPlaybackLeaseRegistry.isLeaseUri(media.uri)) {
+      const meta: VodProgressMeta | undefined = VodPlaybackLeaseRegistry.progressMetaOf(media.uri);
+      if (meta === undefined) return undefined;
+      try {
+        const saved = await new VodProgressStore(host as common.UIAbilityContext)
+          .readEntry(meta.workKey, meta.episodeLabel, meta.seasonNumber);
+        if (saved !== undefined && saved.positionMs >= 10000 &&
+          isUnfinishedProgress(saved.positionMs, saved.durationMs, false)) {
+          return saved.positionMs;
+        }
+        return undefined;
+      } catch (_) {
+        return undefined;
+      }
+    }
+    const identity = WebDavPlaybackLeaseRegistry.progressIdentity(media.uri);
+    if (identity === undefined) return undefined;
     try {
       const store: NetworkProgressStore = new NetworkProgressStore(host as common.UIAbilityContext);
       const record = await store.load(await store.key(identity.serverId, identity.path));
@@ -1541,11 +1914,16 @@ struct PlayerPage {
     let resumeMs: number | undefined = this.routeResumePositionMs;
     const media: MediaItem = this.routeMedia;
     const engineId: PlayerEngineId = this.routeEngineId;
-    void this.loadCurrentVideoHistory(media).then(async (): Promise<void> => {
-      await this.preferencesLoaded;
+    const networkResumePromise: Promise<number | undefined> = resumeMs !== undefined
+      ? Promise.resolve(resumeMs)
+      : this.preferencesLoaded.then((): Promise<number | undefined> => this.networkResume(media));
+    void Promise.all([
+      this.loadCurrentVideoHistory(media),
+      this.preferencesLoaded,
+      networkResumePromise
+    ]).then(async (ready: [void, void, number | undefined]): Promise<void> => {
       if (!this.pageActive) return;
-      resumeMs = resumeMs ?? await this.networkResume(media);
-      if (!this.pageActive) return;
+      resumeMs = resumeMs ?? ready[2];
       if (this.btStream && resumeMs !== undefined && resumeMs > 0) {
         this.beginSeekLoading(resumeMs);
       }
@@ -1620,6 +1998,9 @@ struct PlayerPage {
       if (WebDavPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
         await this.persistNetworkProgress(this.controller.getState(), true).catch((): void => {});
       }
+      if (VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
+        await this.persistVodProgress(this.controller.getState()).catch((): void => {});
+      }
       this.stopMediaServerSync(this.controller.getState());
       this.stopOnlineBufferPolling();
       this.resetBtStallState(true);
@@ -1633,6 +2014,7 @@ struct PlayerPage {
       if ((!this.pageActive && !fromSession) || this.teardownCompleted || this.leavingPlayback) return;
       this.routePlaylistIndex = index;
       this.routeMedia = media;
+      this.syncVodRouteState(media.uri);
       this.routeResumePositionMs = undefined;
       this.routeHasResume = false;
       this.historyOpenPending = false;
@@ -1671,7 +2053,9 @@ struct PlayerPage {
         (nextPhase === 'ready' || nextPhase === 'paused' || nextPhase === 'buffering')) {
         void this.controller.play().catch((): void => {});
       }
-    } catch (_) {
+    } catch (err) {
+      const msg: string = err instanceof Error ? err.message : '';
+      if (msg === 'VOD_CANDIDATE_SUPERSEDED' || msg === 'VOD_SNIFF_CANCELLED') return;
       // Controller publishes error state.
     } finally {
       this.playlistBusy = false;
@@ -1721,13 +2105,19 @@ struct PlayerPage {
   }
 
   private hasPlaybackError(): boolean {
-    if (this.btReconnecting) return false;
+    if (this.btReconnecting || this.vodAutoRetrying) return false;
+    if (this.presentation.phase === 'error') {
+      const err = this.controller.getState().error;
+      if (err?.code === 'VOD_CANDIDATE_SUPERSEDED' || err?.message === 'VOD_CANDIDATE_SUPERSEDED') {
+        return false;
+      }
+    }
     return this.routeError.length > 0 || this.historyRouteError || this.presentation.phase === 'error';
   }
 
   private isAnyNetworkLeaseUri(uri: string | undefined): boolean {
     if (uri === undefined) return false;
-    return WebDavPlaybackLeaseRegistry.isLeaseUri(uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(uri);
+    return WebDavPlaybackLeaseRegistry.isLeaseUri(uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(uri) || VodPlaybackLeaseRegistry.isLeaseUri(uri);
   }
 
   private isNetworkMedia(): boolean {
@@ -2020,8 +2410,10 @@ struct PlayerPage {
   private async retryCurrentPlayback(): Promise<void> {
     if (this.routeMedia === undefined || this.routeEngineId === undefined || this.teardownCompleted || this.leavingPlayback ||
       this.engineSwitchPending || this.playlistBusy || this.retryInFlight) return;
+    this.cancelActiveSniff();
     this.retryInFlight = true;
     this.resetBtStallState(true);
+    this.resetVodAutoRetry();
     this.routeError = '';
     this.ended = false;
     const state: PlayerState = this.controller.getState();
@@ -2037,15 +2429,23 @@ struct PlayerPage {
         if (btPlayback.reconnect !== undefined) {
           this.btReconnecting = true;
           this.bufferSpeedText = '正在重新连接节点…';
+          let reconnectTimerActive: boolean = true;
+          let reconnectStatusInFlight: boolean = false;
           const reconnectTimer: number = setInterval((): void => {
-            const st = BtStreamSession.activeStatus();
-            if (st !== undefined) {
-              this.bufferSpeedText = `重连节点 · ${formatSize(st.downloadRate)}/s · ${st.numPeers} 节点`;
-            }
+            if (!reconnectTimerActive || reconnectStatusInFlight || this.teardownCompleted || !this.pageActive) return;
+            reconnectStatusInFlight = true;
+            void BtStreamSession.activeStatusAsync().then((st): void => {
+              if (reconnectTimerActive && st !== undefined && this.btReconnecting && !this.teardownCompleted && this.pageActive) {
+                this.bufferSpeedText = `重连节点 · ${formatSize(st.downloadRate)}/s · ${st.numPeers} 节点`;
+              }
+            }).catch((): void => {}).finally((): void => {
+              reconnectStatusInFlight = false;
+            });
           }, 500);
           try {
             await btPlayback.reconnect(resumePos, state.durationMs);
           } finally {
+            reconnectTimerActive = false;
             clearInterval(reconnectTimer);
           }
           if (this.teardownCompleted || !this.pageActive) {
@@ -2062,7 +2462,9 @@ struct PlayerPage {
       if (!this.teardownCompleted && this.pageActive && this.controller.getState().phase === 'ready') {
         await this.controller.play();
       }
-    } catch (_) {
+    } catch (err) {
+      const msg: string = err instanceof Error ? err.message : '';
+      if (msg === 'VOD_CANDIDATE_SUPERSEDED' || msg === 'VOD_SNIFF_CANCELLED') return;
       // Controller publishes error state.
     } finally {
       this.btReconnecting = false;
@@ -2342,17 +2744,55 @@ struct PlayerPage {
     this.refreshAutoHide(true);
   }
 
+  private syncPlaybackClock(snapshot: PlayerControlsSnapshot): void {
+    if (this.playbackClock.positionMs !== snapshot.positionMs) this.playbackClock.positionMs = snapshot.positionMs;
+    if (this.playbackClock.durationMs !== snapshot.durationMs) this.playbackClock.durationMs = snapshot.durationMs;
+    const previewMs: number = snapshot.previewPositionMs ?? -1;
+    if (this.playbackClock.previewPositionMs !== previewMs) this.playbackClock.previewPositionMs = previewMs;
+    if (this.playbackClock.isSeeking !== snapshot.isSeeking) this.playbackClock.isSeeking = snapshot.isSeeking;
+  }
+
   private updateVideoColor(color: MpvVideoColor): void {
-    this.videoColor = {
+    const next: MpvVideoColor = {
       brightness: color.brightness,
       contrast: color.contrast,
       saturation: color.saturation,
       gamma: color.gamma
     };
-    this.trackCommandPort.setVideoColor(this.videoColor);
+    const now: number = Date.now();
+    if (now - this.lastColorUpdateMs >= 16) {
+      this.lastColorUpdateMs = now;
+      this.pendingColorUpdate = undefined;
+      if (this.colorFlushTimer !== -1) {
+        clearTimeout(this.colorFlushTimer);
+        this.colorFlushTimer = -1;
+      }
+      this.videoColor = next;
+      this.trackCommandPort.setVideoColor(next);
+      return;
+    }
+    this.pendingColorUpdate = next;
+    if (this.colorFlushTimer === -1) {
+      this.colorFlushTimer = setTimeout((): void => {
+        this.colorFlushTimer = -1;
+        const queued: MpvVideoColor | undefined = this.pendingColorUpdate;
+        this.pendingColorUpdate = undefined;
+        if (queued !== undefined && this.pageActive) {
+          this.lastColorUpdateMs = Date.now();
+          this.videoColor = queued;
+          this.trackCommandPort.setVideoColor(queued);
+        }
+      }, 16);
+    }
   }
 
   private resetVideoColor(): void {
+    if (this.colorFlushTimer !== -1) {
+      clearTimeout(this.colorFlushTimer);
+      this.colorFlushTimer = -1;
+    }
+    this.pendingColorUpdate = undefined;
+    this.lastColorUpdateMs = 0;
     this.videoColor = this.trackCommandPort.resetVideoColor();
     this.showTransientOsd('色彩已重置');
     this.refreshAutoHide(true);
@@ -2666,71 +3106,12 @@ struct PlayerPage {
     const loadingNow: boolean = state.phase === 'opening' || state.phase === 'buffering' || this.seekLoading;
     let nextBuffered: number = engineBufferedMs;
     if (this.btStream) {
-      const btProgress: BtBufferProgressSnapshot | undefined = BtStreamSession.activeBufferProgress(pos, dur);
-      const btBufferedMs: number = btProgress?.bufferedMs ?? 0;
-      nextBuffered = Math.max(engineBufferedMs, btBufferedMs);
-      if (loadingNow && btProgress !== undefined) {
-        this.bufferSpeedText = formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
-      } else if ((state.phase === 'playing' || state.phase === 'paused') && btProgress !== undefined) {
-        if (dur > 0 && nextBuffered >= dur) {
-          this.bufferSpeedText = '已全部缓存';
-        } else if (btProgress.downloadRate > 0 || btProgress.numPeers > 0) {
-          this.bufferSpeedText = '缓存 ' + formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
-        } else {
-          this.bufferSpeedText = '';
-        }
-      } else if (this.bufferSpeedText.length > 0) {
-        this.bufferSpeedText = '';
-      }
-      const btPlayback: BtStreamPlayback | undefined = this.routeMedia !== undefined
-        ? btPlayerPlayback(this.routeMedia.uri)
-        : undefined;
-      const inLoadingOrBuffer: boolean = this.openingBoot || this.seekLoading || state.phase === 'buffering';
-      const nowMs: number = Date.now();
-      if (btPlayback !== undefined && !this.btReconnecting && !this.hasPlaybackError() && btProgress !== undefined) {
-        const posAdvanced: boolean = this.btLastObservedPosMs >= 0 && pos > this.btLastObservedPosMs + 250;
-        if (!inLoadingOrBuffer) {
-          if (posAdvanced || btProgress.downloadRate >= 32 * 1024) {
-            this.resetBtStallState(true);
-          } else {
-            this.btStallSinceMs = 0;
-          }
-          this.btLastObservedPosMs = pos;
-        } else {
-          const stalledNow: boolean = (btProgress.numPeers === 0 || btProgress.downloadRate < 8 * 1024) && !posAdvanced;
-          if (!stalledNow) {
-            this.btStallSinceMs = 0;
-            if (posAdvanced) {
-              this.btAutoReconnectCount = 0;
-            }
-          } else {
-            if (this.btStallSinceMs === 0) {
-              this.btStallSinceMs = nowMs;
-            }
-            const stalledMs: number = nowMs - this.btStallSinceMs;
-            if (stalledMs >= 6000 && nowMs - this.btLastRefreshPeersMs >= 8000 &&
-              btPlayback.refreshPeers !== undefined) {
-              this.btLastRefreshPeersMs = nowMs;
-              btPlayback.refreshPeers();
-            }
-            if (stalledMs >= 18000 &&
-              (btProgress.numPeers === 0 || btProgress.downloadRate < 1024) &&
-              this.btAutoReconnectCount < 2 &&
-              nowMs - this.btLastAutoReconnectMs >= 25000 &&
-              btPlayback.reconnect !== undefined) {
-              this.btAutoReconnectCount += 1;
-              this.btLastAutoReconnectMs = nowMs;
-              this.btStallSinceMs = 0;
-              const targetPos: number | undefined = pos > 0 ? pos : this.routeResumePositionMs;
-              void this.autoReconnectBtPlayback(btPlayback, targetPos, dur > 0 ? dur : undefined);
-            }
-          }
-          this.btLastObservedPosMs = pos;
-        }
-      } else if (!inLoadingOrBuffer) {
-        this.btStallSinceMs = 0;
-        this.btLastObservedPosMs = pos;
-      }
+      if (this.btBufferPollInFlight) return;
+      this.btBufferPollInFlight = true;
+      void this.refreshBtBufferProgress(pos, dur).finally((): void => {
+        this.btBufferPollInFlight = false;
+      });
+      return;
     } else if (this.isNetworkMedia()) {
       if (loadingNow) {
         const speedBytes: number = engineId === 'mpv' ? readActiveMpvCacheSpeed() : 0;
@@ -2747,14 +3128,101 @@ struct PlayerPage {
     } else if (this.bufferSpeedText.length > 0) {
       this.bufferSpeedText = '';
     }
+    this.applyBufferedMs(pos, dur, nextBuffered);
+  }
+
+  private applyBufferedMs(pos: number, dur: number, nextBuffered: number): void {
     if (dur > 0 && nextBuffered > pos) {
       const clamped: number = Math.min(dur, nextBuffered);
       if (Math.abs(clamped - this.bufferedMs) >= 400 || clamped < this.bufferedMs) {
         this.bufferedMs = clamped;
+        this.playbackClock.bufferedMs = clamped;
       }
     } else if (this.bufferedMs !== 0) {
       this.bufferedMs = 0;
+      this.playbackClock.bufferedMs = 0;
     }
+  }
+
+  private async refreshBtBufferProgress(initialPos: number, initialDur: number): Promise<void> {
+    const btProgress: BtBufferProgressSnapshot | undefined =
+      await BtStreamSession.activeBufferProgressAsync(initialPos, initialDur).catch((): undefined => undefined);
+    if (this.teardownCompleted || !this.pageActive || !this.pageShown || !this.btStream) return;
+    const state: PlayerState = this.controller.getState();
+    const pos: number = state.positionMs;
+    const dur: number = state.durationMs ?? 0;
+    const engineId: PlayerEngineId | undefined = state.engineId ?? this.currentEngineId();
+    const engineBufferedMs: number = engineId === 'mpv'
+      ? readActiveMpvBufferedMs(pos, dur)
+      : (engineId === 'avplayer' ? readActiveAvBufferedMs(pos, dur) : 0);
+    const loadingNow: boolean = state.phase === 'opening' || state.phase === 'buffering' || this.seekLoading;
+    const btBufferedMs: number = btProgress?.bufferedMs ?? 0;
+    const nextBuffered: number = Math.max(engineBufferedMs, btBufferedMs);
+    if (!this.btReconnecting) {
+      if (loadingNow && btProgress !== undefined) {
+        this.bufferSpeedText = formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
+      } else if ((state.phase === 'playing' || state.phase === 'paused') && btProgress !== undefined) {
+        if (dur > 0 && nextBuffered >= dur) {
+          this.bufferSpeedText = '已全部缓存';
+        } else if (btProgress.downloadRate > 0 || btProgress.numPeers > 0) {
+          this.bufferSpeedText = '缓存 ' + formatSize(btProgress.downloadRate) + '/s · ' + btProgress.numPeers + ' 节点';
+        } else {
+          this.bufferSpeedText = '';
+        }
+      } else if (this.bufferSpeedText.length > 0) {
+        this.bufferSpeedText = '';
+      }
+    }
+    const btPlayback: BtStreamPlayback | undefined = this.routeMedia !== undefined
+      ? btPlayerPlayback(this.routeMedia.uri)
+      : undefined;
+    const inLoadingOrBuffer: boolean = this.openingBoot || this.seekLoading || state.phase === 'buffering';
+    const nowMs: number = Date.now();
+    if (btPlayback !== undefined && !this.btReconnecting && !this.hasPlaybackError() && btProgress !== undefined) {
+      const posAdvanced: boolean = this.btLastObservedPosMs >= 0 && pos > this.btLastObservedPosMs + 250;
+      if (!inLoadingOrBuffer) {
+        if (posAdvanced || btProgress.downloadRate >= 32 * 1024) {
+          this.resetBtStallState(true);
+        } else {
+          this.btStallSinceMs = 0;
+        }
+        this.btLastObservedPosMs = pos;
+      } else {
+        const stalledNow: boolean = (btProgress.numPeers === 0 || btProgress.downloadRate < 8 * 1024) && !posAdvanced;
+        if (!stalledNow) {
+          this.btStallSinceMs = 0;
+          if (posAdvanced) {
+            this.btAutoReconnectCount = 0;
+          }
+        } else {
+          if (this.btStallSinceMs === 0) {
+            this.btStallSinceMs = nowMs;
+          }
+          const stalledMs: number = nowMs - this.btStallSinceMs;
+          if (stalledMs >= 6000 && nowMs - this.btLastRefreshPeersMs >= 8000 &&
+            btPlayback.refreshPeers !== undefined) {
+            this.btLastRefreshPeersMs = nowMs;
+            btPlayback.refreshPeers();
+          }
+          if (stalledMs >= 18000 &&
+            (btProgress.numPeers === 0 || btProgress.downloadRate < 1024) &&
+            this.btAutoReconnectCount < 2 &&
+            nowMs - this.btLastAutoReconnectMs >= 25000 &&
+            btPlayback.reconnect !== undefined) {
+            this.btAutoReconnectCount += 1;
+            this.btLastAutoReconnectMs = nowMs;
+            this.btStallSinceMs = 0;
+            const targetPos: number | undefined = pos > 0 ? pos : this.routeResumePositionMs;
+            void this.autoReconnectBtPlayback(btPlayback, targetPos, dur > 0 ? dur : undefined);
+          }
+        }
+        this.btLastObservedPosMs = pos;
+      }
+    } else if (!inLoadingOrBuffer) {
+      this.btStallSinceMs = 0;
+      this.btLastObservedPosMs = pos;
+    }
+    this.applyBufferedMs(pos, dur, nextBuffered);
   }
 
   private stopOnlineBufferPolling(): void {
@@ -2765,6 +3233,7 @@ struct PlayerPage {
     }
     if (this.bufferedMs !== 0) {
       this.bufferedMs = 0;
+      this.playbackClock.bufferedMs = 0;
     }
     if (this.bufferSpeedText.length > 0) {
       this.bufferSpeedText = '';
@@ -2987,6 +3456,9 @@ struct PlayerPage {
 
   // Live pinch step: scale is already clamped, no snapping until release.
   private setZoom(scale: number, centerX: number, centerY: number): void {
+    const now: number = Date.now();
+    if (now - this.lastGestureTransformMs < 16 && Math.abs(scale - this.zoomScale) < 0.08) return;
+    this.lastGestureTransformMs = now;
     const from: number = this.zoomScale;
     this.panX = clampFreePan(zoomAnchorPan(this.panX, centerX, this.canvasWidthVp / 2, from, scale), this.canvasWidthVp, scale);
     this.panY = clampFreePan(zoomAnchorPan(this.panY, centerY, this.canvasHeightVp / 2, from, scale), this.canvasHeightVp, scale);
@@ -2994,6 +3466,7 @@ struct PlayerPage {
   }
 
   private settleZoom(target: number): void {
+    this.lastGestureTransformMs = 0;
     const resetPan: boolean = target === 1 && Math.abs(this.freeRotateDeg) < 0.5;
     this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
       this.zoomScale = target;
@@ -3003,6 +3476,9 @@ struct PlayerPage {
   }
 
   private panVideo(x: number, y: number): void {
+    const now: number = Date.now();
+    if (now - this.lastGestureTransformMs < 16 && Math.abs(x) < 6 && Math.abs(y) < 6) return;
+    this.lastGestureTransformMs = now;
     this.panX = clampFreePan(this.panX + x, this.canvasWidthVp, this.zoomScale);
     this.panY = clampFreePan(this.panY + y, this.canvasHeightVp, this.zoomScale);
   }
@@ -3016,6 +3492,9 @@ struct PlayerPage {
 
   private rotateFree(angleDeltaDeg: number): void {
     if (!Number.isFinite(angleDeltaDeg)) return;
+    const now: number = Date.now();
+    if (now - this.lastGestureTransformMs < 16 && Math.abs(angleDeltaDeg) < 2) return;
+    this.lastGestureTransformMs = now;
     this.freeRotateDeg = this.normalizeFreeAngle(this.freeRotateDeg + angleDeltaDeg);
   }
 
@@ -3063,7 +3542,7 @@ struct PlayerPage {
     try {
       if (!this.trackCommandPort.captureScreenshot(tempPath, this.screenshotIncludeSubtitles)) throw new Error('SCREENSHOT_FAILED');
       const rawTitle: string = (this.routeMedia?.title ?? 'XPlayer').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
-      const timeTag: string = formatPlaybackTime(this.presentation.positionMs).replace(/:/g, '-');
+      const timeTag: string = formatPlaybackTime(this.playbackClock.positionMs).replace(/:/g, '-');
       const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       options.newFileNames = [`${rawTitle}_${timeTag}.png`];
       options.fileSuffixChoices = ['PNG Image|.png'];
@@ -3073,16 +3552,16 @@ struct PlayerPage {
         let srcFile: fileIo.File | undefined = undefined;
         let dstFile: fileIo.File | undefined = undefined;
         try {
-          srcFile = fileIo.openSync(tempPath, fileIo.OpenMode.READ_ONLY);
-          dstFile = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-          fileIo.copyFileSync(srcFile.fd, dstFile.fd);
+          srcFile = await fileIo.open(tempPath, fileIo.OpenMode.READ_ONLY);
+          dstFile = await fileIo.open(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          await fileIo.copyFile(srcFile.fd, dstFile.fd);
           this.showTransientOsd('截图已保存');
         } finally {
           if (dstFile !== undefined) {
-            try { fileIo.closeSync(dstFile); } catch (_) {}
+            try { await fileIo.close(dstFile); } catch (_) {}
           }
           if (srcFile !== undefined) {
-            try { fileIo.closeSync(srcFile); } catch (_) {}
+            try { await fileIo.close(srcFile); } catch (_) {}
           }
         }
       }
@@ -3090,7 +3569,7 @@ struct PlayerPage {
       this.showTransientOsd('截图保存失败');
     } finally {
       this.subtitlePickerInFlight = false;
-      try { fileIo.unlinkSync(tempPath); } catch (_) {}
+      try { await fileIo.unlink(tempPath); } catch (_) {}
       if (this.teardownPending) {
         this.teardownPending = false;
         this.stopSystemVolumeTracking();
@@ -3131,9 +3610,17 @@ struct PlayerPage {
     }
     .width('100%').height('100%').backgroundColor(PLAYER_CANVAS).clip(true)
     .onAreaChange((_oldVal: Area, newVal: Area): void => {
-      this.canvasWidthVp = Number(newVal.width);
-      this.canvasHeightVp = Number(newVal.height);
-      this.recomputeVideoScale(this.controller.getState());
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (!Number.isFinite(w) || !Number.isFinite(h)) return;
+      if (w === this.canvasWidthVp && h === this.canvasHeightVp) return;
+      setTimeout((): void => {
+        if (this.teardownCompleted) return;
+        if (w === this.canvasWidthVp && h === this.canvasHeightVp) return;
+        this.canvasWidthVp = w;
+        this.canvasHeightVp = h;
+        this.recomputeVideoScale(this.controller.getState());
+      }, 0);
     })
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
@@ -3260,8 +3747,8 @@ struct PlayerPage {
 
       PlayerOverlay({
         snapshot: this.presentation,
-        openingBoot: this.openingBoot || this.btReconnecting || this.seekLoading || this.playlistBusy || this.engineSwitchPending || this.retryInFlight,
-        bufferedMs: this.bufferedMs,
+        clock: this.playbackClock,
+        openingBoot: this.openingBoot || this.btReconnecting || this.seekLoading || this.playlistBusy || this.engineSwitchPending || this.retryInFlight || this.activeSniffRequest !== undefined,
         bufferSpeedText: this.bufferSpeedText,
         infoLine: this.infoLine,
         colorTag: this.colorTag,
@@ -3292,6 +3779,8 @@ struct PlayerPage {
         decodeText: this.decodeText,
         decodeMode: this.decodeMode,
         mediaServerQuality: this.mediaServerQuality,
+        vodAlternatives: this.vodAlternatives,
+        vodActiveCandidateId: this.vodActiveCandidateId,
         anime4kPreset: this.anime4kPreset,
         debandMode: this.debandMode,
         toneMappingMode: this.toneMappingMode,
@@ -3384,6 +3873,7 @@ struct PlayerPage {
         onSelectEngine: (id: 'avplayer' | 'mpv') => { void this.switchPlaybackEngine(id); },
         onSelectDecodeMode: (mode: DecodeMode) => { this.selectDecodeMode(mode); },
         onSelectMediaServerQuality: (quality: MediaServerQuality) => { void this.switchMediaServerQuality(quality); },
+        onSelectVodCandidate: (candidateId: string) => { void this.switchVodCandidate(candidateId); },
         onSelectAnime4k: (preset: Anime4kPreset) => { this.selectAnime4k(preset); },
         onSelectDeband: (mode: DebandMode) => { this.selectDeband(mode); },
         onSelectToneMapping: (mode: ToneMappingMode) => { this.selectToneMapping(mode); },
@@ -3553,6 +4043,7 @@ struct PlayerPage {
           canTryTranscode: !this.historyRouteError && this.routeMedia !== undefined && this.mediaServerQuality === 'original',
           canFallbackOriginal: !this.historyRouteError && this.routeMedia !== undefined &&
             this.mediaServerQuality !== undefined && this.mediaServerQuality !== 'original',
+          canSwitchVodRoute: !this.historyRouteError && this.routeMedia !== undefined && this.vodAlternatives.length >= 2,
           technicalDetail: `引擎：${this.presentation.engineId} · 关联码：${currentDiagnosticCorrelationId()}`,
           historyRouteError: this.historyRouteError,
           historyReselecting: this.historyReselecting,
@@ -3562,10 +4053,71 @@ struct PlayerPage {
           onRetryAvPlayer: () => { void this.switchPlaybackEngine('avplayer', false); },
           onTryTranscode: () => { void this.switchMediaServerQuality('720p'); },
           onFallbackOriginal: () => { void this.switchMediaServerQuality('original'); },
+          onSwitchVodRoute: () => { this.switchNextVodCandidate(); },
           onReselectHistory: () => { void this.reselectHistoryMedia(); },
           onBack: () => { void this.leavePlayback(); }
         })
       }
+
+      if (this.activeSniffRequest !== undefined) {
+        Column() {
+          Column() {
+            GlassSurface({ darkGlass: true, fitWidth: true, radius: 22 }) {
+              Row({ space: 12 }) {
+                LoadingProgress().width(18).height(18).color(Color.White)
+                Text('正在解析播放地址…').fontSize(14).fontColor(Color.White)
+                Button('取消', { type: ButtonType.Capsule })
+                  .height(28)
+                  .padding({ left: 12, right: 12 })
+                  .fontSize(13)
+                  .fontColor(Color.White)
+                  .backgroundColor('rgba(255,255,255,0.22)')
+                  .onClick((): void => {
+                    this.resetVodAutoRetry();
+                    this.cancelActiveSniff();
+                  })
+              }
+              .padding({ left: 16, right: 10, top: 8, bottom: 8 })
+            }
+          }
+          .hitTestBehavior(HitTestMode.Block)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .position({ bottom: this.playerBottomInsetVp + (this.presentation.controlsVisible ? 148 : 48) })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      if (this.vodAutoRetrying && this.activeSniffRequest === undefined) {
+        Column() {
+          Column() {
+            GlassSurface({ darkGlass: true, fitWidth: true, radius: 22 }) {
+              Row({ space: 10 }) {
+                LoadingProgress().width(18).height(18).color(Color.White)
+                Text(this.vodAutoRetryText.length > 0 ? this.vodAutoRetryText : '正在切换备用线路…')
+                  .fontSize(14)
+                  .fontColor(Color.White)
+              }
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            }
+          }
+          .hitTestBehavior(HitTestMode.Block)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .position({ bottom: this.playerBottomInsetVp + (this.presentation.controlsVisible ? 148 : 48) })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      ArkWebVideoSniffer({
+        request: this.activeSniffRequest,
+        onResolved: (reqId: string, res: VodSniffResult): void => {
+          this.handlePlayerSniffResolved(reqId, res);
+        },
+        onError: (reqId: string, code: string): void => {
+          this.handlePlayerSniffError(reqId, code);
+        }
+      })
     }
     .width('100%').height('100%').backgroundColor(PLAYER_CANVAS)
     .focusable(true).defaultFocus(true)

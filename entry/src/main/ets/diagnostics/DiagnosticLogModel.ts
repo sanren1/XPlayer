@@ -31,7 +31,7 @@ export type DiagnosticReason = 'initial' | 'avoid-area-change' | 'home-state' | 
   'smb-auth-failed' | 'smb-unreachable' | 'smb-share-not-found' | 'smb-not-found' | 'smb-other' |
   'disc-ws-bind' | 'disc-ws-member' | 'disc-ws-send' | 'disc-ws-recv' | 'disc-mdns-found' | 'disc-mdns-resolve' |
   'disc-nb-bind' | 'disc-nb-send' | 'disc-nb-recv' | 'disc-summary' | 'display-fps' |
-  'timeout' | 'dns' | 'tls' | 'http';
+  'timeout' | 'dns' | 'tls' | 'http' | 'vod-sniff' | 'vod-sniff-mute';
 export type DiagnosticState =
   | 'idle' | 'opening' | 'ready' | 'playing' | 'paused' | 'buffering'
   | 'stopped' | 'ended' | 'error' | 'released' | 'pending' | 'success' | 'cancelled';

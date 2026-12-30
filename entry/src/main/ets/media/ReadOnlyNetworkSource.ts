@@ -45,6 +45,11 @@ export interface NetworkDownloadOptions {
   readonly onProgress?: (deltaBytes: number) => void;
   readonly isCancelled?: () => boolean;
   readonly expectedSize?: number;
+  readonly completedChunks?: ReadonlySet<number>;
+  readonly onChunkCompleted?: (chunkIndex: number, chunkBytes: number) => void;
+  readonly onRangeFallbackReset?: () => void;
+  readonly resumeOffset?: number;
+  readonly sequentialOnly?: boolean;
 }
 
 /** Credentials are intentionally session-only and have no serialization method. */

@@ -16,10 +16,17 @@ export interface VideoEntry {
   readonly networkProgress?: NetworkProgressRecord;
 }
 
+export interface ChildFolderSnapshotEntry {
+  readonly path: string;
+  readonly view: FolderView;
+}
+
 export interface FolderView {
   readonly folders: ReadonlyArray<FolderEntry>;
   readonly videos: ReadonlyArray<VideoEntry>;
   readonly exists: boolean;
+  readonly dirPath?: string;
+  readonly localChildEntries?: ReadonlyArray<ChildFolderSnapshotEntry>;
 }
 
 export function naturalCompare(a: string, b: string): number {
@@ -54,10 +61,74 @@ export function directFolderCount(relativeVideoPaths: ReadonlyArray<string>, pat
   return folders.size;
 }
 
+interface DirectoryIndexNode {
+  readonly folders: Set<string>;
+  readonly videos: Array<VideoEntry>;
+}
+
+function getOrCreateDirNode(index: Map<string, DirectoryIndexNode>, dirPath: string): DirectoryIndexNode {
+  let node: DirectoryIndexNode | undefined = index.get(dirPath);
+  if (node === undefined) {
+    node = { folders: new Set<string>(), videos: [] };
+    index.set(dirPath, node);
+  }
+  return node;
+}
+
+function buildDirectoryIndex(relativeVideoPaths: ReadonlyArray<string>): Map<string, DirectoryIndexNode> {
+  const index: Map<string, DirectoryIndexNode> = new Map<string, DirectoryIndexNode>();
+  for (const p of relativeVideoPaths) {
+    const lastSlash: number = p.lastIndexOf('/');
+    if (lastSlash < 0) continue;
+    const parent: string = p.slice(0, lastSlash);
+    const videoName: string = p.slice(lastSlash + 1);
+    getOrCreateDirNode(index, parent).videos.push({ name: videoName, relativePath: p });
+    let cur: string = parent;
+    while (cur.length > 0) {
+      const slash: number = cur.lastIndexOf('/');
+      if (slash < 0) break;
+      const up: string = cur.slice(0, slash);
+      const seg: string = cur.slice(slash + 1);
+      const upNode: DirectoryIndexNode = getOrCreateDirNode(index, up);
+      const already: boolean = seg.length > 0 && upNode.folders.has(seg);
+      if (seg.length > 0) upNode.folders.add(seg);
+      if (already) break;
+      cur = up;
+    }
+  }
+  return index;
+}
+
+function buildFolderViewFromIndex(index: ReadonlyMap<string, DirectoryIndexNode>, path: string): FolderView {
+  const base: string = normalized(path);
+  const prefix: string = prefixOf(base);
+  const node: DirectoryIndexNode | undefined = index.get(base);
+  if (node === undefined) {
+    return { folders: [], videos: [], exists: base === '' };
+  }
+  const folderNames: Array<string> = Array.from(node.folders);
+  folderNames.sort(naturalCompare);
+  const folders: Array<FolderEntry> = folderNames.map((name: string): FolderEntry => {
+    const childPath: string = `${prefix}${name}`;
+    const childNode: DirectoryIndexNode | undefined = index.get(childPath);
+    return {
+      name,
+      path: childPath,
+      videoCount: childNode !== undefined ? childNode.videos.length : 0,
+      folderCount: childNode !== undefined ? childNode.folders.size : 0
+    };
+  });
+  const videos: Array<VideoEntry> = node.videos.slice();
+  videos.sort((a: VideoEntry, b: VideoEntry): number => naturalCompare(a.name, b.name));
+  return { folders, videos, exists: true };
+}
+
 export function buildFolderView(relativeVideoPaths: ReadonlyArray<string>, path: string): FolderView {
   const base: string = normalized(path);
   const prefix: string = prefixOf(base);
-  const folderNames: Array<string> = [];
+  const folderNameSet: Set<string> = new Set<string>();
+  const childVideoCounts: Map<string, number> = new Map<string, number>();
+  const childSubfolders: Map<string, Set<string>> = new Map<string, Set<string>>();
   const videos: Array<VideoEntry> = [];
   let exists: boolean = base === '';
   for (const p of relativeVideoPaths) {
@@ -69,14 +140,33 @@ export function buildFolderView(relativeVideoPaths: ReadonlyArray<string>, path:
       videos.push({ name: rest, relativePath: p });
     } else {
       const name: string = rest.slice(0, slash);
-      if (name.length > 0 && folderNames.indexOf(name) < 0) folderNames.push(name);
+      if (name.length > 0) {
+        folderNameSet.add(name);
+        const afterFirst: string = rest.slice(slash + 1);
+        const secondSlash: number = afterFirst.indexOf('/');
+        if (secondSlash < 0) {
+          childVideoCounts.set(name, (childVideoCounts.get(name) ?? 0) + 1);
+        } else if (secondSlash > 0) {
+          let sub: Set<string> | undefined = childSubfolders.get(name);
+          if (sub === undefined) {
+            sub = new Set<string>();
+            childSubfolders.set(name, sub);
+          }
+          sub.add(afterFirst.slice(0, secondSlash));
+        }
+      }
     }
   }
+  const folderNames: Array<string> = Array.from(folderNameSet);
   folderNames.sort(naturalCompare);
   const folders: Array<FolderEntry> = folderNames.map((name: string): FolderEntry => {
     const childPath: string = `${prefix}${name}`;
-    return { name, path: childPath, videoCount: directVideoCount(relativeVideoPaths, childPath),
-      folderCount: directFolderCount(relativeVideoPaths, childPath) };
+    return {
+      name,
+      path: childPath,
+      videoCount: childVideoCounts.get(name) ?? 0,
+      folderCount: childSubfolders.get(name)?.size ?? 0
+    };
   });
   videos.sort((a: VideoEntry, b: VideoEntry): number => naturalCompare(a.name, b.name));
   return { folders, videos, exists };
@@ -122,6 +212,8 @@ export function buildChildFolderViews(
   folders: ReadonlyArray<FolderEntry>
 ): Map<string, FolderView> {
   const result: Map<string, FolderView> = new Map<string, FolderView>();
+  if (folders.length === 0 || relativeVideoPaths.length === 0) return result;
+  const index: Map<string, DirectoryIndexNode> = buildDirectoryIndex(relativeVideoPaths);
   let frontier: ReadonlyArray<FolderEntry> = folders;
   let listed: number = 0;
   for (let depth: number = 1; depth <= MAX_POSTER_SCAN_DEPTH && frontier.length > 0; depth++) {
@@ -129,7 +221,7 @@ export function buildChildFolderViews(
     for (const folder of frontier) {
       if (listed >= MAX_POSTER_SCAN_LISTS) return result; // shortcut: unscanned subtrees stay folder cards.
       listed++;
-      const view: FolderView = buildFolderView(relativeVideoPaths, folder.path);
+      const view: FolderView = buildFolderViewFromIndex(index, folder.path);
       if (view.folders.length + view.videos.length > MAX_POSTER_SCAN_ENTRIES) continue;
       result.set(folder.path, view);
       next.push(...view.folders);

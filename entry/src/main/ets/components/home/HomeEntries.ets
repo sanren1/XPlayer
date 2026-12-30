@@ -8,14 +8,15 @@ import { SavedLocalFolder } from '../../data/LocalFolderModel';
 import { SavedServer, serverProtocolLabel } from '../../data/ServerModel';
 import { PlaybackHistoryRecord } from '../../data/PlaybackHistoryModel';
 import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
-import { buildChildFolderViews, defaultAscending, FolderView, sortVideos, VideoEntry } from '../../media/FolderBrowseModel';
+import { buildChildFolderViews, ChildFolderSnapshotEntry, defaultAscending, FolderView, sortVideos, VideoEntry } from '../../media/FolderBrowseModel';
 import { MediaItem } from '../../media/MediaItem';
 import { WebDavPlaybackLeaseRegistry } from '../../media/WebDavPlaybackLease';
 import { baseName, formatTileDuration, continueCaption, tileAudioBadge, tileBadge, tileMetaCaption } from '../../data/HomePageModel';
 import { MediaFacts } from '../../data/MediaInfoModel';
 import { BtProgressStore } from '../../data/BtProgressStore';
+import { VodProgressStore } from '../../data/VodProgressStore';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
-import { BtProgressEntry, MediaServerContinueEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem } from '../../data/UnifiedContinueModel';
+import { BtProgressEntry, MediaServerContinueEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem, VodProgressRecord } from '../../data/UnifiedContinueModel';
 import { loadMediaServerContinueEntries } from '../../media/MediaServerBrowser';
 import { MediaLibraryIndex } from '../../data/MediaLibraryIndex';
 import { CachedDirRecord, folderViewFingerprint, isFreshTimestamp, SERVER_DIR_FRESH_TTL_MS } from '../../data/MediaLibraryIndexModel';
@@ -37,9 +38,22 @@ export function homeFolderEntries(raw: FolderView, location: BrowseLocation | un
   const videos: Array<VideoEntry> = sortVideos(raw.videos, field, settings.sortAscending ?? defaultAscending(field),
     (path: string): number | undefined => recordFor(path)?.lastPlayedAtMs);
   const wantsPosterChildren: boolean = local && settings.homeLayout === 'poster' && (settings.posterWallEnabled ?? false);
+  const childMap: Map<string, FolderView> = wantsPosterChildren ? buildChildFolderViews(paths, raw.folders) : new Map<string, FolderView>();
+  const localChildEntries: Array<ChildFolderSnapshotEntry> | undefined = wantsPosterChildren ? [] : undefined;
+  if (localChildEntries !== undefined) {
+    childMap.forEach((childView: FolderView, childPath: string): void => {
+      localChildEntries.push({ path: childPath, view: childView });
+    });
+  }
   return {
-    view: { folders: raw.folders, videos, exists: raw.exists },
-    childViews: wantsPosterChildren ? buildChildFolderViews(paths, raw.folders) : new Map<string, FolderView>(),
+    view: {
+      folders: raw.folders,
+      videos,
+      exists: raw.exists,
+      dirPath: local ? (location?.path ?? '') : undefined,
+      localChildEntries
+    },
+    childViews: childMap,
     tiles: buildTiles(videos, recordFor, local ? facts : undefined, mediaIdFor)
   };
 }
@@ -50,23 +64,32 @@ export async function loadHomeHistory(context: common.UIAbilityContext, history:
   const local: Promise<PlaybackHistoryLoadResult> = history.load();
   const remote: Promise<Array<NetworkProgressEntry>> = network.loadContinueEntries().catch((): Array<NetworkProgressEntry> => []);
   const bt: Promise<Array<BtProgressEntry>> = new BtProgressStore(context).loadAll().catch((): Array<BtProgressEntry> => []);
+  const vod: Promise<Array<VodProgressRecord>> = new VodProgressStore(context).loadAll().catch((): Array<VodProgressRecord> => []);
   const records: Array<PlaybackHistoryRecord> = ((await local).records ?? []).slice();
   const remoteEntries: Array<NetworkProgressEntry> = await remote;
   const btEntries: Array<BtProgressEntry> = await bt;
-  return { records, network: remoteEntries, bt: btEntries, items: mergeContinueWatching(records, remoteEntries, btEntries) };
+  const vodEntries: Array<VodProgressRecord> = await vod;
+  return {
+    records,
+    network: remoteEntries,
+    bt: btEntries,
+    vod: vodEntries,
+    items: mergeContinueWatching(records, remoteEntries, btEntries, undefined, undefined, vodEntries)
+  };
 }
 
 export interface HomeHistory {
   readonly records: Array<PlaybackHistoryRecord>;
   readonly network: Array<NetworkProgressEntry>;
   readonly bt: Array<BtProgressEntry>;
+  readonly vod?: Array<VodProgressRecord>;
   readonly items: Array<UnifiedContinueItem>;
 }
 
 export function loadMediaServerHistory(cacheDir: string, servers: ReadonlyArray<SavedServer>, base: HomeHistory,
   isCurrent: () => boolean, onMerged: (items: Array<UnifiedContinueItem>) => void): Promise<void> {
   return loadMediaServerContinueEntries(cacheDir, servers, isCurrent, (entries: Array<MediaServerContinueEntry>): void => {
-    if (isCurrent()) onMerged(mergeContinueWatching(base.records, base.network, base.bt, undefined, entries));
+    if (isCurrent()) onMerged(mergeContinueWatching(base.records, base.network, base.bt, undefined, entries, base.vod));
   });
 }
 
@@ -80,6 +103,8 @@ export async function removeContinueItem(item: UnifiedContinueItem, context: com
   if (item.networkKey !== undefined) await network.remove(item.networkKey);
   else if (item.btInfoHash !== undefined && item.btFileIndex !== undefined) {
     await new BtProgressStore(context).remove(item.btInfoHash, item.btFileIndex);
+  } else if (item.sourceKind === 'vod' && item.vodWorkKey !== undefined) {
+    await new VodProgressStore(context).remove(item.vodWorkKey, item.vodEpisodeLabel ?? '', item.vodSeasonNumber);
   } else if ((await history.remove(item.id)).status !== 'saved') throw new Error('HISTORY_REMOVE_FAILED');
 }
 
@@ -98,7 +123,8 @@ export function continueEntries(records: ReadonlyArray<UnifiedContinueItem>, fac
     const badge: string = item.sourceKind === 'local' ? '' :
       item.sourceKind === 'webdav' ? 'WebDAV' :
       item.sourceKind === 'jellyfin' ? 'Jellyfin' :
-      item.sourceKind === 'emby' ? 'Emby' : item.sourceKind.toUpperCase();
+      item.sourceKind === 'emby' ? 'Emby' :
+      item.sourceKind === 'vod' ? '在线' : item.sourceKind.toUpperCase();
     const caption = continueCaption(item.title, item.positionMs, item.durationMs);
     const entry: SidebarEntry = { id: item.id, title: caption.title, badge, detail: caption.detail, removable: !isMediaServerContinue(item),
       thumbPath: uri === undefined ? undefined : frames.get(uri) ?? facts.get(uri)?.thumbPath, progress: item.progress };
@@ -114,6 +140,48 @@ export function folderEntries(folders: ReadonlyArray<SavedLocalFolder>, counts: 
 
 export function serverEntries(servers: ReadonlyArray<SavedServer>): Array<SidebarEntry> {
   return servers.map((s: SavedServer): SidebarEntry => ({ id: s.id, title: s.name, detail: serverProtocolLabel(s) }));
+}
+
+export class SidebarEntriesCache {
+  private lastRecent: ReadonlyArray<UnifiedContinueItem> | undefined = undefined;
+  private lastFactsSize: number = -1;
+  private lastFramesSize: number = -1;
+  private cachedContinue: Array<SidebarEntry> = [];
+  private lastFolders: ReadonlyArray<SavedLocalFolder> | undefined = undefined;
+  private lastCounts: ReadonlyMap<string, number> | undefined = undefined;
+  private cachedFolders: Array<SidebarEntry> = [];
+  private lastServers: ReadonlyArray<SavedServer> | undefined = undefined;
+  private cachedServers: Array<SidebarEntry> = [];
+
+  continueItems(records: ReadonlyArray<UnifiedContinueItem>, facts: ReadonlyMap<string, MediaFacts>,
+    frames: ReadonlyMap<string, string>): Array<SidebarEntry> {
+    if (records.length === 0 && this.cachedContinue.length === 0 && this.lastRecent !== undefined) {
+      return this.cachedContinue;
+    }
+    if (records === this.lastRecent && facts.size === this.lastFactsSize && frames.size === this.lastFramesSize) {
+      return this.cachedContinue;
+    }
+    this.lastRecent = records;
+    this.lastFactsSize = facts.size;
+    this.lastFramesSize = frames.size;
+    this.cachedContinue = continueEntries(records, facts, frames);
+    return this.cachedContinue;
+  }
+
+  folders(saved: ReadonlyArray<SavedLocalFolder>, counts: ReadonlyMap<string, number>): Array<SidebarEntry> {
+    if (saved === this.lastFolders && counts === this.lastCounts) return this.cachedFolders;
+    this.lastFolders = saved;
+    this.lastCounts = counts;
+    this.cachedFolders = folderEntries(saved, counts);
+    return this.cachedFolders;
+  }
+
+  servers(saved: ReadonlyArray<SavedServer>): Array<SidebarEntry> {
+    if (saved === this.lastServers) return this.cachedServers;
+    this.lastServers = saved;
+    this.cachedServers = serverEntries(saved);
+    return this.cachedServers;
+  }
 }
 
 export function rootTitle(loc: BrowseLocation | undefined, folders: ReadonlyArray<SavedLocalFolder>,
@@ -228,8 +296,28 @@ export async function pickLocalFolder(folders: LocalFolderRepository, context: c
   });
 }
 
-export function initLibraryIndex(context: common.UIAbilityContext): void {
-  MediaLibraryIndex.shared().init(context, context.cacheDir).catch((): void => {});
+export interface FolderPermissionStatus {
+  readonly uri: string;
+  readonly status: 'ready' | 'authorization-lost';
+}
+
+export async function verifyFolderPermissions(folders: LocalFolderRepository,
+  saved: ReadonlyArray<SavedLocalFolder>): Promise<Array<FolderPermissionStatus>> {
+  return Promise.all(saved.map(async (folder: SavedLocalFolder): Promise<FolderPermissionStatus> => ({
+    uri: folder.uri,
+    status: (await folders.hasActiveReadPermission(folder)) ? 'ready' : 'authorization-lost'
+  })));
+}
+
+let libraryIndexReady: Promise<void> | undefined = undefined;
+
+export function initLibraryIndex(context: common.UIAbilityContext): Promise<void> {
+  libraryIndexReady = MediaLibraryIndex.shared().init(context, context.cacheDir).catch((): void => {});
+  return libraryIndexReady;
+}
+
+export function ensureLibraryIndexReady(): Promise<void> {
+  return libraryIndexReady ?? Promise.resolve();
 }
 
 /** Auto-descend target remembered from a previous sidebar open; applies only to a plain sidebar open of the server root. */
@@ -257,6 +345,7 @@ export interface CachedOpen {
 
 /** L1 synchronous peek first; only an L1 miss awaits SQLite, so a warm open never flashes a skeleton. */
 export async function cachedServerOpen(rootId: string, path: string, wantsPoster: boolean, cacheDir: string): Promise<CachedOpen> {
+  await ensureLibraryIndexReady();
   const index: MediaLibraryIndex = MediaLibraryIndex.shared();
   let snap: PosterLayoutSnapshot | undefined = wantsPoster ? index.peekPosterLayout('server', rootId, path) : undefined;
   let dir: CachedDirRecord | undefined = index.peekDirectory('server', rootId, path);

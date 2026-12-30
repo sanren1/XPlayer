@@ -7,7 +7,12 @@ import torrentNapi from 'libxplayer_torrent.so';
 import type { TorrentFileInfo, TorrentMetadata, TorrentStatus } from 'libxplayer_torrent.so';
 import { DEFAULT_TRACKER_LIST_URL } from './TrackerListModel';
 import { TrackerListService } from './TrackerListService';
-import { formatBtErrorMessage } from './BtStreamModel';
+import { findMatchingSubtitleFiles, formatBtErrorMessage, sanitizeTorrentFileName } from './BtStreamModel';
+import { LoopbackBtRangeProxy } from './LoopbackBtRangeProxy';
+import { compareBtFilePaths } from '../components/bt/BtFileOrder';
+import { BtProgressStore } from '../data/BtProgressStore';
+import type { BtProgressEntry } from '../data/UnifiedContinueModel';
+import { ActiveBtStreamAdapter, BtBufferProgressSnapshot, BtStreamPlayback, registerExternalBtStream, unregisterExternalBtStream } from './BtStreamSession';
 import { planBtSavePaths, splitBtRelativePath } from './BtFileTreeModel';
 import { BtResourceLocation } from './BtRssModel';
 import { MikanClient } from './MikanClient';
@@ -67,6 +72,8 @@ export interface BtDownloadTaskView {
   readonly savedLocalPath?: string;
   readonly savedLocalPaths: Array<string>;
   readonly errorMessage?: string;
+  readonly playableFileIndices: Array<number>;
+  readonly videoCount: number;
 }
 
 export interface BtDownloadTaskDetail {
@@ -118,6 +125,7 @@ interface PersistedDownloadJob {
   readonly trackerUrl?: string;
   readonly keepRootFolder?: boolean;
   readonly errorMessage?: string;
+  readonly cacheDirName?: string;
 }
 
 interface BtMovedFileDir {
@@ -176,6 +184,13 @@ class DownloadJob {
   trackerUrl: string | undefined;
   keepRootFolder: boolean = true;
   lastStatus: TorrentStatus | undefined;
+  playableFileIndices: Array<number> = [];
+  activeStreamCount: number = 0;
+  pendingCleanup: boolean = false;
+  pendingCleanupDeleteFiles: boolean = true;
+  pendingCleanupRoot: string = '';
+  cacheRoot: string = '';
+  activeStreamStops: Set<() => Promise<void>> = new Set();
 
   get savedLocalPaths(): Array<string> {
     return this.savedFiles.map((file: BtSavedFile): string => file.uri);
@@ -203,6 +218,14 @@ class DownloadJob {
   }
 
   toPersisted(): PersistedDownloadJob {
+    let cacheDirName: string | undefined = undefined;
+    if (this.state !== 'completed' && this.cacheRoot.length > 0) {
+      const slash: number = this.cacheRoot.lastIndexOf('/');
+      const name: string = slash >= 0 ? this.cacheRoot.slice(slash + 1) : this.cacheRoot;
+      if (name.length > 0 && name !== '.' && name !== '..' && /^[A-Za-z0-9._-]+$/.test(name)) {
+        cacheDirName = name;
+      }
+    }
     return {
       taskId: this.taskId,
       title: this.title,
@@ -222,7 +245,8 @@ class DownloadJob {
       torrentFile: this.torrentFile,
       trackerUrl: this.trackerUrl,
       keepRootFolder: this.keepRootFolder,
-      errorMessage: this.errorMessage
+      errorMessage: this.errorMessage,
+      cacheDirName
     };
   }
 
@@ -232,7 +256,9 @@ class DownloadJob {
       taskId: this.taskId, title: this.title, targetFolderName: this.targetFolderName,
       state: this.state, progress: this.progress, downloadRate: this.downloadRate, numPeers: this.numPeers,
       downloadedBytes: this.downloadedBytes, totalBytes: this.totalBytes,
-      savedLocalPath: this.savedFiles[0]?.uri, savedLocalPaths: this.savedLocalPaths, errorMessage: this.errorMessage
+      savedLocalPath: this.savedFiles[0]?.uri, savedLocalPaths: this.savedLocalPaths, errorMessage: this.errorMessage,
+      playableFileIndices: this.playableFileIndices.slice(),
+      videoCount: this.files.filter((file: TorrentFileInfo): boolean => file.isVideo).length
     };
   }
 }
@@ -242,6 +268,7 @@ const POLL_INTERVAL_MS: number = 500;
 const METADATA_TIMEOUT_MS: number = 30_000;
 const FILE_IDLE_TIMEOUT_MS: number = 60_000;
 const COPY_CHUNK_BYTES: number = 1024 * 1024;
+const MIB: number = 1024 * 1024;
 const PERSIST_PROGRESS_MS: number = 3_000;
 let startupCleanup: Promise<void> | undefined;
 
@@ -273,6 +300,41 @@ export function cleanBtDownloadCache(cacheDir: string): Promise<void> {
     }).catch((): void => {});
   }
   return startupCleanup;
+}
+
+class DownloadActiveStreamAdapter implements ActiveBtStreamAdapter {
+  private readonly getStatus: () => TorrentStatus | undefined;
+  private readonly getStatusAsync: () => Promise<TorrentStatus | undefined>;
+  private readonly getBufferProgress: (positionMs: number, durationMs: number) => BtBufferProgressSnapshot | undefined;
+  private readonly getBufferProgressAsync: (positionMs: number, durationMs: number) => Promise<BtBufferProgressSnapshot | undefined>;
+
+  constructor(
+    getStatus: () => TorrentStatus | undefined,
+    getStatusAsync: () => Promise<TorrentStatus | undefined>,
+    getBufferProgress: (positionMs: number, durationMs: number) => BtBufferProgressSnapshot | undefined,
+    getBufferProgressAsync: (positionMs: number, durationMs: number) => Promise<BtBufferProgressSnapshot | undefined>
+  ) {
+    this.getStatus = getStatus;
+    this.getStatusAsync = getStatusAsync;
+    this.getBufferProgress = getBufferProgress;
+    this.getBufferProgressAsync = getBufferProgressAsync;
+  }
+
+  status(): TorrentStatus | undefined {
+    return this.getStatus();
+  }
+
+  statusAsync(): Promise<TorrentStatus | undefined> {
+    return this.getStatusAsync();
+  }
+
+  bufferProgress(positionMs: number, durationMs: number): BtBufferProgressSnapshot | undefined {
+    return this.getBufferProgress(positionMs, durationMs);
+  }
+
+  bufferProgressAsync(positionMs: number, durationMs: number): Promise<BtBufferProgressSnapshot | undefined> {
+    return this.getBufferProgressAsync(positionMs, durationMs);
+  }
 }
 
 export class BtDownloadManager {
@@ -360,9 +422,17 @@ export class BtDownloadManager {
     if (statePath === undefined) return Promise.resolve();
     const payload: string = JSON.stringify(Array.from(this.jobs.values()).map((job: DownloadJob): PersistedDownloadJob =>
       job.toPersisted()));
-    const keepIds: Array<string> = Array.from(this.jobs.values())
-      .filter((job: DownloadJob): boolean => job.state !== 'completed' && job.state !== 'error')
-      .map((job: DownloadJob): string => job.taskId);
+    const keepIdSet: Set<string> = new Set<string>();
+    for (const job of this.jobs.values()) {
+      if (job.state === 'completed') continue;
+      keepIdSet.add(job.taskId);
+      if (job.cacheRoot.length > 0) {
+        const slash: number = job.cacheRoot.lastIndexOf('/');
+        const dirName: string = slash >= 0 ? job.cacheRoot.slice(slash + 1) : job.cacheRoot;
+        if (dirName.length > 0) keepIdSet.add(dirName);
+      }
+    }
+    const keepIds: Array<string> = Array.from(keepIdSet);
     const keepPath: string = this.context.cacheDir + '/bt-download-keep.json';
     this.lastPersistMs = Date.now();
     const writeState: Promise<void> = this.persistTail.then(async (): Promise<void> => {
@@ -422,6 +492,10 @@ export class BtDownloadManager {
         job.savedFiles = this.restoreSavedFiles(item, files);
         job.torrentFile = typeof item.torrentFile === 'string' ? item.torrentFile : undefined;
         job.errorMessage = typeof item.errorMessage === 'string' ? item.errorMessage : undefined;
+        if (item.state !== 'completed' && typeof item.cacheDirName === 'string' &&
+          item.cacheDirName !== '.' && item.cacheDirName !== '..' && /^[A-Za-z0-9._-]+$/.test(item.cacheDirName)) {
+          job.cacheRoot = this.context.cacheDir + '/bt-download/' + item.cacheDirName;
+        }
         if (item.state === 'completed') {
           job.state = 'completed';
           job.progress = 1;
@@ -489,6 +563,7 @@ export class BtDownloadManager {
     if (job === undefined || job.cancelled || (job.state !== 'queued' && job.state !== 'downloading')) return;
     job.state = 'paused';
     job.downloadRate = 0;
+    job.playableFileIndices = [];
     if (job.nativeId.length > 0) torrentNapi.pauseTask(job.nativeId);
     this.releaseSlot(job);
     this.pump();
@@ -500,28 +575,38 @@ export class BtDownloadManager {
     const job: DownloadJob | undefined = this.jobs.get(taskId);
     if (job === undefined || job.state !== 'paused' || job.cancelled) return;
     job.state = 'queued';
+    job.playableFileIndices = [];
     this.pump();
     this.emit();
     this.schedulePersist();
   }
 
-  retry(taskId: string): Promise<boolean> {
+  async retry(taskId: string): Promise<boolean> {
     const job: DownloadJob | undefined = this.jobs.get(taskId);
-    if (job === undefined || job.state !== 'error' || job.cancelled || job.runPromise !== undefined) {
-      return Promise.resolve(false);
+    if (job === undefined || job.state !== 'error' || job.cancelled || job.runPromise !== undefined ||
+      job.activeStreamCount > 0) {
+      return false;
     }
-    if (!this.hasDownloadSource(job)) return Promise.resolve(false);
+    if (!this.hasDownloadSource(job)) return false;
+    if (job.pendingCleanup) {
+      job.pendingCleanup = false;
+      job.pendingCleanupRoot = '';
+      job.pendingCleanupDeleteFiles = true;
+      await this.releaseTorrent(job, false);
+      if (job.cancelled || job.state !== 'error' || job.runPromise !== undefined || job.activeStreamCount > 0) {
+        return false;
+      }
+    }
     job.state = 'queued';
-    job.progress = 0;
-    job.downloadedBytes = 0;
     job.downloadRate = 0;
     job.numPeers = 0;
     job.lastStatus = undefined;
+    job.playableFileIndices = [];
     job.errorMessage = undefined;
     this.pump();
     this.emit();
     this.schedulePersist();
-    return Promise.resolve(true);
+    return true;
   }
 
   private canChangeTarget(job: DownloadJob): boolean {
@@ -571,15 +656,26 @@ export class BtDownloadManager {
     const job: DownloadJob | undefined = this.jobs.get(taskId);
     if (job === undefined || job.state === 'completed' || job.cancelled) return;
     job.cancelled = true;
+    job.playableFileIndices = [];
+    job.pendingCleanup = false;
+    job.pendingCleanupDeleteFiles = true;
+    job.pendingCleanupRoot = '';
+    const stops: Array<() => Promise<void>> = Array.from(job.activeStreamStops);
+    job.activeStreamStops.clear();
+    if (stops.length > 0) {
+      await Promise.all(stops.map((stopFn: () => Promise<void>): Promise<void> => stopFn().catch((): void => {})));
+    }
     if (!deleteFiles) this.jobs.delete(taskId);
-    if (job.state !== 'copying') this.releaseTorrent(job);
+    const releasePromise: Promise<void> = job.state !== 'copying' ? this.releaseTorrent(job) : Promise.resolve();
     job.wake?.();
     this.emit();
     this.schedulePersist();
+    await releasePromise;
     if (job.runPromise !== undefined) {
       await job.runPromise;
     } else {
-      await fs.rmdir(this.context.cacheDir + '/bt-download/' + job.taskId).catch((): void => {});
+      const cacheDir: string = job.cacheRoot.length > 0 ? job.cacheRoot : (this.context.cacheDir + '/bt-download/' + job.taskId);
+      await fs.rmdir(cacheDir).catch((): void => {});
     }
     if (deleteFiles && job.savedFiles.length > 0) {
       try {
@@ -887,7 +983,7 @@ export class BtDownloadManager {
     if (!stat.isFile() || (reportMove !== undefined && stat.size !== size)) throw new Error('BT_INVALID_FILE');
     const alreadySaved: number = job?.savedBytes ?? 0;
     const part: string = destDir + '/.' + util.generateRandomUUID() + '.xplayer.part';
-    const output: number = torrentNapi.createDownloadPart(part);
+    const output: number = await torrentNapi.createDownloadPartAsync(part);
     let outputStat: fs.Stat | undefined;
     let saved: boolean = false;
     try {
@@ -939,7 +1035,7 @@ export class BtDownloadManager {
         checkMove?.();
         const target: string = destDir + '/' + (i === 0 ? name : `${stem} (${i})${extension}`);
         if (this.fileIdentity(fs.lstatSync(part)) !== this.fileIdentity(outputStat)) throw new Error('BT_FILE_CHANGED');
-        if (torrentNapi.finishDownloadPart(part, target)) {
+        if (await torrentNapi.finishDownloadPartAsync(part, target)) {
           saved = true;
           const published = fs.lstatSync(target);
           if (published.ino !== outputStat.ino || published.size !== size) throw new Error('BT_FILE_CHANGED');
@@ -967,11 +1063,17 @@ export class BtDownloadManager {
     if (job === undefined) return undefined;
     const connected: boolean = job.state === 'downloading' && job.nativeId.length > 0;
     const status: TorrentStatus | undefined = job.lastStatus;
+    const useStatusProgress: boolean = connected && status !== undefined &&
+      ((status.state !== 'checking' && status.totalBytes > 0) || status.downloadedBytes >= job.downloadedBytes);
     const view: BtDownloadTaskView = connected && status !== undefined ? {
       taskId: job.taskId, title: job.title, targetFolderName: job.targetFolderName,
-      state: job.state, progress: status.progress, downloadRate: status.downloadRate, numPeers: status.numPeers,
-      downloadedBytes: status.downloadedBytes, totalBytes: status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
-      savedLocalPath: job.savedFiles[0]?.uri, savedLocalPaths: job.savedLocalPaths, errorMessage: job.errorMessage
+      state: job.state, progress: useStatusProgress ? status.progress : job.progress,
+      downloadRate: status.downloadRate, numPeers: status.numPeers,
+      downloadedBytes: useStatusProgress ? status.downloadedBytes : job.downloadedBytes,
+      totalBytes: status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
+      savedLocalPath: job.savedFiles[0]?.uri, savedLocalPaths: job.savedLocalPaths, errorMessage: job.errorMessage,
+      playableFileIndices: job.playableFileIndices.slice(),
+      videoCount: job.files.filter((file: TorrentFileInfo): boolean => file.isVideo).length
     } : job.view();
     const savedFiles: Array<BtSavedDownloadFile> = job.savedFiles.map((file: BtSavedFile): BtSavedDownloadFile => {
       const path: string = new fileUri.FileUri(file.uri).path;
@@ -997,7 +1099,7 @@ export class BtDownloadManager {
     return { task: view, path, fileBytes: status?.fileBytes, targetDirUri: job.targetDirUri, canChangeTarget: this.canChangeTarget(job),
       moving: this.editingCompletedJobs.has(taskId), savedFiles, savedBytes: job.savedBytes,
       files: job.files.slice(), infoHash: job.infoHash,
-      downloadedBytes: connected && status !== undefined ? status.downloadedBytes : job.downloadedBytes,
+      downloadedBytes: useStatusProgress && status !== undefined ? status.downloadedBytes : job.downloadedBytes,
       totalBytes: connected && status !== undefined && status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
       uploadRate: connected ? status?.uploadRate ?? 0 : 0,
       numSeeds: connected ? status?.numSeeds ?? 0 : 0, numTrackers: status?.numTrackers ?? 0,
@@ -1007,6 +1109,10 @@ export class BtDownloadManager {
   activeCount(): number {
     return Array.from(this.jobs.values()).filter((job: DownloadJob): boolean =>
       job.move !== undefined || isBtTransferActive(job.state)).length;
+  }
+
+  hasActiveStream(taskId: string): boolean {
+    return (this.jobs.get(taskId)?.activeStreamCount ?? 0) > 0;
   }
 
   subscribe(listener: () => void): () => void {
@@ -1028,7 +1134,7 @@ export class BtDownloadManager {
       job.slotVersion += 1;
       this.running += 1;
       if (job.runPromise !== undefined) {
-        if (job.nativeId.length > 0) torrentNapi.resumeTask(job.nativeId);
+        if (job.nativeId.length > 0) void torrentNapi.resumeTaskAsync(job.nativeId).catch((): void => {});
         job.wake?.();
       } else {
         job.runPromise = this.run(job).finally((): void => {
@@ -1067,7 +1173,8 @@ export class BtDownloadManager {
       }
     }
     const base: string = this.context.cacheDir + '/bt-download/';
-    let root: string = base + job.taskId;
+    let root: string = job.cacheRoot.length > 0 ? job.cacheRoot : (base + job.taskId);
+    job.cacheRoot = root;
     try {
       const initialUri: string = job.targetDirUri;
       const initialPath: string = await this.folders.writablePath(initialUri).catch((): string => '');
@@ -1086,15 +1193,19 @@ export class BtDownloadManager {
         } catch (error) {
           this.check(job);
           if (attempt >= (input.alternativeLocations?.length ?? 0)) throw error as Error;
-          this.releaseTorrent(job);
-          await fs.rmdir(root).catch((): void => {});
-          root = base + util.generateRandomUUID();
-          job.progress = 0;
+          await this.releaseTorrent(job, false);
+          if (job.downloadedBytes <= 0) {
+            root = base + util.generateRandomUUID();
+            job.cacheRoot = root;
+            job.progress = 0;
+            job.downloadedBytes = 0;
+            job.totalBytes = 0;
+            void this.schedulePersist();
+          }
           job.downloadRate = 0;
           job.numPeers = 0;
-          job.downloadedBytes = 0;
-          job.totalBytes = 0;
           job.lastStatus = undefined;
+          job.playableFileIndices = [];
           this.emit();
         }
       }
@@ -1105,6 +1216,8 @@ export class BtDownloadManager {
       job.state = 'copying';
       job.downloadRate = 0;
       job.numPeers = 0;
+      job.playableFileIndices = files.filter((file: TorrentFileInfo): boolean => file.isVideo && file.size > 0)
+        .map((file: TorrentFileInfo): number => file.index);
       job.totalBytes = files.reduce((total: number, file: TorrentFileInfo): number => total + file.size, 0);
       job.progress = job.savedBytes / job.totalBytes;
       torrentNapi.pauseTask(job.nativeId);
@@ -1133,6 +1246,7 @@ export class BtDownloadManager {
       }
       this.check(job);
       job.progress = 1;
+      job.playableFileIndices = [];
       job.state = 'completed';
       this.notifyLibrary();
       job.input = undefined;
@@ -1144,13 +1258,23 @@ export class BtDownloadManager {
         if (job.state === 'copying' && job.totalBytes > 0) job.progress = job.savedBytes / job.totalBytes;
         job.state = 'error';
         job.downloadRate = 0;
+        job.playableFileIndices = [];
         job.errorMessage = formatBtErrorMessage(error as Error);
         this.didFail = true;
         this.schedulePersist();
       }
     } finally {
-      this.releaseTorrent(job);
-      await fs.rmdir(root).catch((): void => {});
+      const shouldDeleteCache: boolean = job.cancelled || job.state === 'completed';
+      if (job.activeStreamCount > 0 && job.nativeId.length > 0) {
+        job.pendingCleanup = true;
+        job.pendingCleanupDeleteFiles = shouldDeleteCache;
+        job.pendingCleanupRoot = shouldDeleteCache ? root : '';
+      } else {
+        await this.releaseTorrent(job, shouldDeleteCache);
+        if (shouldDeleteCache) {
+          await fs.rmdir(root).catch((): void => {});
+        }
+      }
     }
   }
 
@@ -1161,7 +1285,7 @@ export class BtDownloadManager {
       (alternate.torrent ? await MikanClient.downloadTorrent(alternate.url) : undefined);
     const magnet: string | undefined = alternate === undefined ? input.magnet : (alternate.torrent ? undefined : alternate.url);
     await this.waitForSlot(job);
-    job.nativeId = torrentNapi.addSource({ magnet, torrentBytes, saveDir: root, trackers, sequential: false });
+    job.nativeId = await torrentNapi.addSourceAsync({ magnet, torrentBytes, saveDir: root, trackers, sequential: true });
     const metadata: TorrentMetadata = await this.waitForMetadata(job);
     await this.waitForSlot(job);
     const selectedFiles: Array<TorrentFileInfo> = input.selectedFiles ?? [];
@@ -1177,7 +1301,7 @@ export class BtDownloadManager {
     job.infoHash = metadata.infoHash;
     job.files = files;
     job.torrentFileCount = metadata.files.length;
-    torrentNapi.selectFiles(job.nativeId, files.map((file: TorrentFileInfo): number => file.index), false);
+    await torrentNapi.selectFilesAsync(job.nativeId, files.map((file: TorrentFileInfo): number => file.index), true, true);
     await this.waitForFiles(job);
     return files;
   }
@@ -1215,18 +1339,25 @@ export class BtDownloadManager {
       this.check(job);
       if (!job.hasSlot || job.slotVersion !== polledVersion) continue;
       if (status === undefined || status.state === 'error') throw new Error('BT_DOWNLOAD_FAILED');
-      if (slotVersion !== job.slotVersion || status.downloadedBytes > job.downloadedBytes) {
+      const isChecking: boolean = status.state === 'checking';
+      const waitingForCheck: boolean = isChecking || status.totalBytes <= 0;
+      if (slotVersion !== job.slotVersion || waitingForCheck || status.downloadedBytes > job.downloadedBytes) {
         slotVersion = job.slotVersion;
         idleDeadline = Date.now() + FILE_IDLE_TIMEOUT_MS;
       } else if (status.numPeers === 0 && Date.now() >= idleDeadline) {
         throw new Error('BT_NO_PEERS');
       }
       job.lastStatus = status;
-      job.progress = status.progress;
+      if (!waitingForCheck || status.downloadedBytes >= job.downloadedBytes) {
+        job.progress = status.progress;
+        job.downloadedBytes = status.downloadedBytes;
+      }
       job.downloadRate = status.downloadRate;
       job.numPeers = status.numPeers;
-      job.downloadedBytes = status.downloadedBytes;
-      job.totalBytes = status.totalBytes;
+      if (status.totalBytes > 0) {
+        job.totalBytes = status.totalBytes;
+      }
+      job.playableFileIndices = Array.isArray(status.playableFileIndices) ? status.playableFileIndices.slice() : [];
       const running: Array<DownloadJob> = Array.from(this.jobs.values()).filter((item: DownloadJob): boolean => item.hasSlot);
       this.notifier.update({ name: 'BT 下载', index: 1, count: running.length,
         bytes: running.reduce((sum: number, item: DownloadJob): number => sum + item.downloadedBytes, 0),
@@ -1260,10 +1391,282 @@ export class BtDownloadManager {
     if (job.cancelled) throw new Error('BT_CANCELLED');
   }
 
-  private releaseTorrent(job: DownloadJob): void {
+  async openStreamPlayback(taskId: string, preferredFileIndex?: number,
+    rememberPosition?: boolean): Promise<BtStreamPlayback> {
+    const job: DownloadJob | undefined = this.jobs.get(taskId);
+    if (job === undefined || job.cancelled ||
+      (job.state !== 'downloading' && job.state !== 'copying') || job.nativeId.length === 0) {
+      throw new Error('BT_DOWNLOAD_NOT_PLAYABLE');
+    }
+    const playableSet: Set<number> = new Set<number>(job.playableFileIndices);
+    const playableVideos: Array<TorrentFileInfo> = job.files
+      .filter((file: TorrentFileInfo): boolean => file.isVideo && file.size > 0 && playableSet.has(file.index))
+      .sort((a: TorrentFileInfo, b: TorrentFileInfo): number => compareBtFilePaths(a.path, b.path));
+    if (playableVideos.length === 0) {
+      throw new Error('BT_DOWNLOAD_NOT_PLAYABLE');
+    }
+    const target: TorrentFileInfo | undefined = preferredFileIndex !== undefined
+      ? playableVideos.find((file: TorrentFileInfo): boolean => file.index === preferredFileIndex)
+      : playableVideos[0];
+    if (target === undefined) {
+      throw new Error('BT_DOWNLOAD_NOT_PLAYABLE');
+    }
+    const nativeId: string = job.nativeId;
+    const infoHash: string = job.infoHash;
+    const cacheRoot: string = job.cacheRoot.length > 0 ? job.cacheRoot : (this.context.cacheDir + '/bt-download/' + job.taskId);
+    const proxy: LoopbackBtRangeProxy = new LoopbackBtRangeProxy();
+    const streamUrl: string = await proxy.start(nativeId, target.index, target.size);
+    if (job.cancelled || job.nativeId !== nativeId) {
+      await proxy.close().catch((): void => {});
+      throw new Error('BT_CANCELLED');
+    }
+    const subtitleFiles: Array<string> = [];
+    const matchingSubs: Array<TorrentFileInfo> = findMatchingSubtitleFiles(job.files, target.index);
+    for (const sub of matchingSubs) {
+      if (sub.size <= 0 || sub.size > 8 * MIB) continue;
+      const subPath: string = cacheRoot + '/' + sub.path;
+      try {
+        if (await fs.access(subPath)) {
+          const stat: fs.Stat = await fs.lstat(subPath);
+          if (stat.isFile() && !stat.isSymbolicLink() && stat.size === sub.size) {
+            subtitleFiles.push(subPath);
+          }
+        }
+      } catch (_) {
+        // Skip unavailable companion subtitle.
+      }
+    }
+    const remember: boolean = rememberPosition === true;
+    const progressStore: BtProgressStore = new BtProgressStore(this.context);
+    let savedEntry: BtProgressEntry | undefined;
+    let resumePositionMs: number = 0;
+    if (remember && infoHash.length > 0) {
+      savedEntry = await progressStore.readEntry(infoHash, target.index).catch((): undefined => undefined);
+      resumePositionMs = savedEntry !== undefined && Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 0
+        ? savedEntry.positionMs
+        : 0;
+    }
+    if (job.cancelled || job.nativeId !== nativeId) {
+      await proxy.close().catch((): void => {});
+      throw new Error('BT_CANCELLED');
+    }
+    const title: string = sanitizeTorrentFileName(target.path) || job.title;
+    const streamKey: string = 'download:' + job.taskId + ':' + util.generateRandomUUID();
+    let closed: boolean = false;
+    let lastPrioritizeAheadMs: number = 0;
+    const resumeOffset: number = (savedEntry !== undefined &&
+      Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 5000 &&
+      Number.isFinite(savedEntry.durationMs) && savedEntry.durationMs > 0)
+      ? Math.floor(Math.max(0.01, Math.min(0.98, savedEntry.positionMs / savedEntry.durationMs)) * target.size)
+      : 0;
+    const adapter: ActiveBtStreamAdapter = new DownloadActiveStreamAdapter(
+      (): TorrentStatus | undefined => {
+        if (closed || job.nativeId !== nativeId) return undefined;
+        try {
+          return torrentNapi.getStatus(nativeId);
+        } catch (_) {
+          return undefined;
+        }
+      },
+      async (): Promise<TorrentStatus | undefined> => {
+        if (closed || job.nativeId !== nativeId) return undefined;
+        try {
+          return await torrentNapi.getStatusAsync(nativeId);
+        } catch (_) {
+          return undefined;
+        }
+      },
+      (positionMs: number, durationMs: number): BtBufferProgressSnapshot | undefined => {
+        if (closed || job.nativeId !== nativeId || target.size <= 0) return undefined;
+        let st: TorrentStatus | undefined;
+        try {
+          st = torrentNapi.getStatus(nativeId);
+        } catch (_) {
+          st = undefined;
+        }
+        const fileSize: number = target.size;
+        const safePositionMs: number = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
+        const safeDurationMs: number = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+        let fromOffset: number = proxy.getLastReadOffset();
+        if (fromOffset <= 0 && resumeOffset > 0) {
+          fromOffset = resumeOffset;
+        } else if (fromOffset <= 0 && safeDurationMs > 0 && safePositionMs > 0) {
+          fromOffset = Math.floor((safePositionMs / safeDurationMs) * fileSize);
+        }
+        fromOffset = Math.min(fileSize - 1, Math.max(0, Math.floor(fromOffset)));
+        const nowMs: number = Date.now();
+        if (safeDurationMs <= 0) {
+          if (job.state === 'downloading' && nowMs - lastPrioritizeAheadMs >= 5000) {
+            lastPrioritizeAheadMs = nowMs;
+            try {
+              torrentNapi.prioritizeAhead(nativeId, target.index, fromOffset);
+            } catch (_) {}
+          }
+          return {
+            bufferedMs: 0,
+            contiguousAheadBytes: 0,
+            downloadRate: st?.downloadRate ?? 0,
+            numPeers: st?.numPeers ?? 0
+          };
+        }
+        let contiguousEnd: number = fromOffset;
+        try {
+          contiguousEnd = torrentNapi.getContiguousEndOffset(nativeId, target.index, fromOffset);
+        } catch (_) {
+          contiguousEnd = fromOffset;
+        }
+        const aheadBytes: number = Math.max(0, contiguousEnd - fromOffset);
+        const bufferedMs: number = contiguousEnd >= fileSize
+          ? safeDurationMs
+          : Math.min(safeDurationMs, Math.max(safePositionMs, safePositionMs + Math.round((aheadBytes / fileSize) * safeDurationMs)));
+        const targetAheadBytes: number = Math.min(96 * MIB, Math.max(32 * MIB, Math.floor(fileSize / 10)));
+        if (job.state === 'downloading' && contiguousEnd < fileSize && aheadBytes < targetAheadBytes &&
+          nowMs - lastPrioritizeAheadMs >= 5000) {
+          lastPrioritizeAheadMs = nowMs;
+          try {
+            torrentNapi.prioritizeAhead(nativeId, target.index, fromOffset);
+          } catch (_) {}
+        }
+        return {
+          bufferedMs,
+          contiguousAheadBytes: aheadBytes,
+          downloadRate: st?.downloadRate ?? 0,
+          numPeers: st?.numPeers ?? 0
+        };
+      },
+      async (positionMs: number, durationMs: number): Promise<BtBufferProgressSnapshot | undefined> => {
+        if (closed || job.nativeId !== nativeId || target.size <= 0) return undefined;
+        let st: TorrentStatus | undefined;
+        try {
+          st = await torrentNapi.getStatusAsync(nativeId);
+        } catch (_) {
+          st = undefined;
+        }
+        if (closed || job.nativeId !== nativeId) return undefined;
+        const fileSize: number = target.size;
+        const safePositionMs: number = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
+        const safeDurationMs: number = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+        let fromOffset: number = proxy.getLastReadOffset();
+        if (fromOffset <= 0 && resumeOffset > 0) {
+          fromOffset = resumeOffset;
+        } else if (fromOffset <= 0 && safeDurationMs > 0 && safePositionMs > 0) {
+          fromOffset = Math.floor((safePositionMs / safeDurationMs) * fileSize);
+        }
+        fromOffset = Math.min(fileSize - 1, Math.max(0, Math.floor(fromOffset)));
+        const nowMs: number = Date.now();
+        if (safeDurationMs <= 0) {
+          if (job.state === 'downloading' && nowMs - lastPrioritizeAheadMs >= 5000) {
+            lastPrioritizeAheadMs = nowMs;
+            try {
+              await torrentNapi.prioritizeAheadAsync(nativeId, target.index, fromOffset);
+            } catch (_) {}
+          }
+          return {
+            bufferedMs: 0,
+            contiguousAheadBytes: 0,
+            downloadRate: st?.downloadRate ?? 0,
+            numPeers: st?.numPeers ?? 0
+          };
+        }
+        let contiguousEnd: number = fromOffset;
+        try {
+          contiguousEnd = await torrentNapi.getContiguousEndOffsetAsync(nativeId, target.index, fromOffset);
+        } catch (_) {
+          contiguousEnd = fromOffset;
+        }
+        const aheadBytes: number = Math.max(0, contiguousEnd - fromOffset);
+        const bufferedMs: number = contiguousEnd >= fileSize
+          ? safeDurationMs
+          : Math.min(safeDurationMs, Math.max(safePositionMs, safePositionMs + Math.round((aheadBytes / fileSize) * safeDurationMs)));
+        const targetAheadBytes: number = Math.min(96 * MIB, Math.max(32 * MIB, Math.floor(fileSize / 10)));
+        if (job.state === 'downloading' && contiguousEnd < fileSize && aheadBytes < targetAheadBytes &&
+          nowMs - lastPrioritizeAheadMs >= 5000) {
+          lastPrioritizeAheadMs = nowMs;
+          try {
+            await torrentNapi.prioritizeAheadAsync(nativeId, target.index, fromOffset);
+          } catch (_) {}
+        }
+        return {
+          bufferedMs,
+          contiguousAheadBytes: aheadBytes,
+          downloadRate: st?.downloadRate ?? 0,
+          numPeers: st?.numPeers ?? 0
+        };
+      }
+    );
+    registerExternalBtStream(streamKey, adapter);
+    let stopEntry: (() => Promise<void>) | undefined;
+    const stopPlayback = async (positionMs?: number, durationMs?: number): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      if (stopEntry !== undefined) job.activeStreamStops.delete(stopEntry);
+      unregisterExternalBtStream(streamKey);
+      if (remember && infoHash.length > 0 && positionMs !== undefined && Number.isFinite(positionMs) && positionMs > 0) {
+        const entry: BtProgressEntry = {
+          infoHash,
+          fileIndex: target.index,
+          title,
+          positionMs,
+          durationMs: durationMs ?? 0,
+          updatedAtMs: Date.now()
+        };
+        await progressStore.write(entry).catch((): void => {});
+      }
+      await proxy.close().catch((): void => {});
+      job.activeStreamCount = Math.max(0, job.activeStreamCount - 1);
+      if (job.activeStreamCount === 0 && !job.pendingCleanup && job.nativeId === nativeId) {
+        try {
+          torrentNapi.clearPieceDeadlines(nativeId);
+        } catch (_) {}
+      }
+      if (job.activeStreamCount === 0 && job.pendingCleanup) {
+        const cleanupRoot: string = job.pendingCleanupRoot;
+        const deleteCache: boolean = job.pendingCleanupDeleteFiles;
+        job.pendingCleanup = false;
+        job.pendingCleanupRoot = '';
+        job.pendingCleanupDeleteFiles = true;
+        await this.releaseTorrent(job, deleteCache);
+        if (deleteCache && cleanupRoot.length > 0) {
+          await fs.rmdir(cleanupRoot).catch((): void => {});
+        }
+      }
+    };
+    stopEntry = (): Promise<void> => stopPlayback();
+    job.activeStreamCount += 1;
+    job.activeStreamStops.add(stopEntry);
+    const playback: BtStreamPlayback = {
+      streamUrl,
+      title,
+      subtitleFiles,
+      resumePositionMs,
+      refreshPeers: (): void => {
+        if (closed || job.nativeId !== nativeId) return;
+        try {
+          torrentNapi.refreshPeers(nativeId);
+        } catch (_) {}
+      },
+      reconnect: async (): Promise<void> => {
+        if (closed || job.nativeId !== nativeId) return;
+        proxy.resetCache();
+        try {
+          torrentNapi.refreshPeers(nativeId);
+        } catch (_) {}
+      },
+      stop: stopPlayback
+    };
+    return playback;
+  }
+
+  private async releaseTorrent(job: DownloadJob, deleteFiles: boolean = true): Promise<void> {
     const taskId: string = job.nativeId;
     job.nativeId = '';
-    if (taskId.length > 0) torrentNapi.removeTask(taskId, true);
+    if (taskId.length > 0) {
+      if (deleteFiles) {
+        await torrentNapi.removeTaskAsync(taskId, true);
+      } else {
+        await torrentNapi.removeTaskAsync(taskId, false);
+      }
+    }
   }
 
 }

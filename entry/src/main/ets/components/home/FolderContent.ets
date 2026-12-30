@@ -6,11 +6,14 @@ import { LocalFolderRepository } from '../../media/LocalFolderRepository';
 import { SavedLocalFolder } from '../../data/LocalFolderModel';
 import { ServerBrowser } from '../../media/ServerBrowser';
 import { COPY_STAGE_PERMISSION, NetworkCopyManager, recordCopyFailure } from '../../media/NetworkCopyManager';
+import { NetworkCopyQueue } from '../../media/NetworkCopyQueue';
+import { displayNameFromUri } from '../../media/LocalFolderRepository';
+import { getServerProtocol } from '../../data/ServerModel';
 import { Motion } from '../../theme/Motion';
 import { Tokens } from '../../theme/Tokens';
 import { EmptyState } from '../EmptyState';
 import { ListRow } from '../ListRow';
-import { defaultAscending, FolderView, FolderEntry, VideoEntry } from '../../media/FolderBrowseModel';
+import { ChildFolderSnapshotEntry, defaultAscending, FolderView, FolderEntry, VideoEntry } from '../../media/FolderBrowseModel';
 import { breadcrumb, Crumb } from '../../data/HomeNavigationModel';
 import { matchesQuery } from '../../data/HomePageModel';
 import { VideoTile } from './VideoTile';
@@ -64,7 +67,118 @@ export interface VideoTileInfo {
   thumbPath?: string;
 }
 
-// shortcut: tiles are built eagerly inside a Scroll; fine for hundreds of videos, switch to LazyForEach beyond that.
+@Observed
+class VideoRowState {
+  info: VideoTileInfo = EMPTY_VIDEO_TILE_INFO;
+  selecting: boolean = false;
+  selected: boolean = false;
+  opening: boolean = false;
+}
+
+class FolderEntryDataSource implements IDataSource {
+  private items: Array<FolderEntry> = [];
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.items.length; }
+  getData(index: number): FolderEntry { return this.items[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setData(next: Array<FolderEntry>): void {
+    if (next.length === this.items.length && next.every((item: FolderEntry, i: number): boolean => item === this.items[i])) {
+      return;
+    }
+    this.items = next;
+    this.listeners.forEach((listener: DataChangeListener): void => listener.onDataReloaded());
+  }
+}
+
+class VideoEntryDataSource implements IDataSource {
+  private items: Array<VideoEntry> = [];
+  private readonly states: Map<string, VideoRowState> = new Map<string, VideoRowState>();
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.items.length; }
+  getData(index: number): VideoEntry { return this.items[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  stateOf(
+    path: string,
+    tileIndex: ReadonlyMap<string, VideoTileInfo>,
+    selecting: boolean,
+    selectedPaths: ReadonlyArray<string>,
+    openingVideoKey: string
+  ): VideoRowState {
+    let state: VideoRowState | undefined = this.states.get(path);
+    if (state === undefined) {
+      state = new VideoRowState();
+      state.info = tileIndex.get(path) ?? EMPTY_VIDEO_TILE_INFO;
+      state.selecting = selecting;
+      state.selected = selecting && selectedPaths.includes(path);
+      state.opening = openingVideoKey === path;
+      this.states.set(path, state);
+    }
+    return state;
+  }
+
+  setData(
+    next: Array<VideoEntry>,
+    tileIndex: ReadonlyMap<string, VideoTileInfo>,
+    selecting: boolean,
+    selectedPaths: ReadonlyArray<string>,
+    openingVideoKey: string
+  ): void {
+    const same: boolean = next.length === this.items.length &&
+      next.every((item: VideoEntry, i: number): boolean => item === this.items[i]);
+    this.items = next;
+    const keep: Set<string> = new Set<string>();
+    for (const item of next) keep.add(item.relativePath);
+    const stale: Array<string> = [];
+    this.states.forEach((_state: VideoRowState, path: string): void => {
+      if (!keep.has(path)) stale.push(path);
+    });
+    for (const path of stale) this.states.delete(path);
+    const selectedSet: Set<string> = selecting && selectedPaths.length > 0 ? new Set<string>(selectedPaths) : new Set<string>();
+    for (const item of next) {
+      const path: string = item.relativePath;
+      let state: VideoRowState | undefined = this.states.get(path);
+      if (state === undefined) {
+        state = new VideoRowState();
+        this.states.set(path, state);
+      }
+      const info: VideoTileInfo = tileIndex.get(path) ?? EMPTY_VIDEO_TILE_INFO;
+      if (state.info !== info) state.info = info;
+      if (state.selecting !== selecting) state.selecting = selecting;
+      const selected: boolean = selectedSet.has(path);
+      if (state.selected !== selected) state.selected = selected;
+      const opening: boolean = openingVideoKey === path;
+      if (state.opening !== opening) state.opening = opening;
+    }
+    if (!same) {
+      this.listeners.forEach((listener: DataChangeListener): void => listener.onDataReloaded());
+    }
+  }
+
+  updateStates(
+    tileIndex: ReadonlyMap<string, VideoTileInfo>,
+    selecting: boolean,
+    selectedPaths: ReadonlyArray<string>,
+    openingVideoKey: string
+  ): void {
+    const selectedSet: Set<string> = selecting && selectedPaths.length > 0 ? new Set<string>(selectedPaths) : new Set<string>();
+    this.states.forEach((state: VideoRowState, path: string): void => {
+      const info: VideoTileInfo = tileIndex.get(path) ?? EMPTY_VIDEO_TILE_INFO;
+      if (state.info !== info) state.info = info;
+      if (state.selecting !== selecting) state.selecting = selecting;
+      const selected: boolean = selectedSet.has(path);
+      if (state.selected !== selected) state.selected = selected;
+      const opening: boolean = openingVideoKey === path;
+      if (state.opening !== opening) state.opening = opening;
+    });
+  }
+}
+
 @Component
 export struct FolderContent {
   @Prop title: string = '';
@@ -91,6 +205,7 @@ export struct FolderContent {
   private childScanToken: number = 0;
   private childrenReady: boolean = true;
   private forceChildScan: boolean = false;
+  private lastRawViewRef: FolderView | undefined = undefined;
   private lastViewFingerprint: string = '';
   private lastChildrenFingerprint: string = '';
   private lastPosterParams: string = '';
@@ -102,7 +217,7 @@ export struct FolderContent {
   @State private pullRefreshing: boolean = false;
   @State private refreshSpin: number = 0;
   @Prop offlinePoster: boolean = false;
-  @Prop openingVideoKey: string = '';
+  @Prop @Watch('syncVideoRowStates') openingVideoKey: string = '';
   onRefresh: () => Promise<void> = async () => {};
   @Prop @Watch('layoutChanged') layout: HomeLayout = 'compact';
   @Prop @Watch('refreshKey') posterWallEnabled: boolean = false;
@@ -113,6 +228,8 @@ export struct FolderContent {
   @Prop @Watch('snapshotChanged') posterSnapshot: PosterLayoutSnapshot | undefined = undefined;
   @State private posterKey: string = '';
   private readonly posterRows: PosterWallDataSource = new PosterWallDataSource();
+  private readonly folderDataSource: FolderEntryDataSource = new FolderEntryDataSource();
+  private readonly videoDataSource: VideoEntryDataSource = new VideoEntryDataSource();
   private readonly childViewCache: Map<string, Map<string, FolderView>> = new Map<string, Map<string, FolderView>>();
   private scanFrame: number = -1;
   private pendingChildViews: Map<string, FolderView> | undefined;
@@ -146,7 +263,7 @@ export struct FolderContent {
   private searchFocused: boolean = false;
   private focusOnExpand: boolean = false;
   @State private searchExpanded: boolean = false;
-  @State @Watch('refreshPosterGroups') query: string = '';
+  @State @Watch('queryChanged') query: string = '';
   @State private moreMenuShown: boolean = false;
   @State sortMenuShown: boolean = false;
   @State layoutMenuShown: boolean = false;
@@ -182,6 +299,7 @@ export struct FolderContent {
   onOpenSettings: () => void = () => {};
   onBack: () => void = () => {};
   onBackHandlerChanged: (handler: () => boolean, active: boolean) => void = () => {};
+  private readonly syncedSeasonRevision: Map<string, number> = new Map<string, number>();
 
   private readonly closeLayer: () => boolean = (): boolean => {
     if (this.navigationOnly()) return false;
@@ -199,6 +317,7 @@ export struct FolderContent {
     this.scopePaths = [];
     this.selectionMode = false;
     this.selectedPaths = [];
+    this.syncBodyDataSources();
   }
 
   private toggleSelected(path: string): void {
@@ -208,6 +327,7 @@ export struct FolderContent {
     } else {
       this.selectedPaths = this.selectedPaths.concat([path]);
     }
+    this.syncVideoRowStates();
   }
 
   private beginSelection(path: string): void {
@@ -216,6 +336,7 @@ export struct FolderContent {
     if (!this.scopePaths.includes(path)) return;
     this.selectedPaths = [path];
     this.selectionMode = true;
+    this.syncBodyDataSources();
     this.onSelectionChange(true);
   }
 
@@ -263,6 +384,7 @@ export struct FolderContent {
         }
         if (failed.length > 0) {
           this.selectedPaths = failed;
+          this.syncVideoRowStates();
           this.toast(`成功 ${targets.length - failed.length} 项，未完成 ${failed.length} 项，已保留供重试`);
         } else this.exitSelection();
         if (failed.length !== targets.length) {
@@ -301,6 +423,7 @@ export struct FolderContent {
       event.getModifierKeyState?.(['Alt'])) return false;
     if (event.keyCode === KeyCode.KEYCODE_A && this.selectionMode) {
       this.selectedPaths = this.scopePaths.slice();
+      this.syncVideoRowStates();
       return true;
     }
     if (event.keyCode !== KeyCode.KEYCODE_F || this.selectionMode) return false;
@@ -344,6 +467,7 @@ export struct FolderContent {
     this.checkFallback();
     this.snapshotChanged();
     this.refreshChildViews();
+    this.syncBodyDataSources();
   }
 
   aboutToDisappear(): void {
@@ -354,6 +478,7 @@ export struct FolderContent {
     this.lastChildScanKey = '';
     clearTimeout(this.scanFrame);
     this.scanFrame = -1;
+    this.syncedSeasonRevision.clear();
     this.pendingChildViews = undefined;
     this.posterRows.cancelFrame();
     this.dropPosterSession();
@@ -429,7 +554,10 @@ export struct FolderContent {
   }
 
   private chooseCopy(path: string, name: string, directory: boolean): void {
-    if (this.transferBlocksFileAction()) return;
+    if (this.fileActionBusy) {
+      this.toast('已有传输任务进行中');
+      return;
+    }
     this.sourcePath = this.remotePath(path);
     this.sourceName = name;
     this.sourceDirectory = directory;
@@ -445,19 +573,44 @@ export struct FolderContent {
 
   private async copyTo(uri?: string): Promise<void> {
     this.copyTargetOpen = false;
-    if (this.transferBlocksFileAction()) return;
     const rootId: string = this.rootId;
     const path: string = this.sourcePath, name: string = this.sourceName, directory: boolean = this.sourceDirectory;
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.fileActionBusy = true;
     try {
+      let targetUri: string | undefined;
+      let targetFolderName: string = '';
       let destination: string | undefined;
       try {
-        destination = uri === undefined ? (await this.localRepository.pickWritableFolder(ctx))?.path :
-          await this.localRepository.writablePath(uri);
+        if (uri === undefined) {
+          const picked = await this.localRepository.pickWritableFolder(ctx);
+          targetUri = picked?.uri;
+          targetFolderName = picked?.title ?? '';
+          destination = picked?.path;
+        } else {
+          destination = await this.localRepository.writablePath(uri);
+          targetUri = uri;
+          targetFolderName = this.localTargets.find((entry: SavedLocalFolder): boolean => entry.uri === uri)?.title ??
+            displayNameFromUri(uri);
+        }
       }
       catch (error) { recordCopyFailure(COPY_STAGE_PERMISSION, error as Object); throw error as Error; }
-      if (destination === undefined || !this.alive || rootId !== this.rootId || !this.browser.ownsServer(rootId)) return;
+      if (destination === undefined || targetUri === undefined || !this.alive || rootId !== this.rootId || !this.browser.ownsServer(rootId)) return;
+      const activeServer = this.browser.activeServer();
+      if (activeServer !== undefined) {
+        const hadActive: boolean = NetworkCopyManager.hasActive();
+        await NetworkCopyQueue.get(ctx).enqueueNetworkEntry(
+          activeServer.id,
+          getServerProtocol(activeServer),
+          path,
+          name,
+          directory,
+          targetUri,
+          targetFolderName
+        );
+        this.toast(hadActive ? '已加入复制队列' : '已开始复制');
+        return;
+      }
       const target: string = destination;
       this.toast('已开始复制');
       await NetworkCopyManager.runTracked(ctx, name, (task: NetworkCopyManager): Promise<void> =>
@@ -484,6 +637,11 @@ export struct FolderContent {
     this.exitSelection();
     this.closeCopyTarget();
     this.posterNetworkFailed = false;
+    this.posterScope = '';
+    this.lastRawViewRef = undefined;
+    this.lastViewFingerprint = '';
+    this.lastChildrenFingerprint = '';
+    this.lastPosterParams = '';
     this.dropPosterSession();
     const nextDepth: number = breadcrumb(this.path).length;
     const prevDepth: number = breadcrumb(this.previousPath).length;
@@ -496,7 +654,11 @@ export struct FolderContent {
     this.query = '';
     this.fellBack = false;
     this.checkFallback();
-    this.refreshChildViews();
+    const viewDir: string | undefined = UIUtils.getTarget(this.view).dirPath;
+    if (this.isNetwork || viewDir === undefined || viewDir === this.path) {
+      this.refreshChildViews();
+    }
+    this.syncBodyDataSources();
   }
 
   statusChanged(): void {
@@ -516,11 +678,20 @@ export struct FolderContent {
   rootChanged(): void {
     this.scrolled = false;
     this.exitSelection();
+    this.posterScope = '';
+    this.lastRawViewRef = undefined;
+    this.lastViewFingerprint = '';
+    this.lastChildrenFingerprint = '';
+    this.lastPosterParams = '';
     this.dropPosterSession();
     this.posterNetworkFailed = false;
     this.contentAlpha = 0;
     this.getUIContext().animateTo({ duration: Motion.fadeNormal, curve: Curve.EaseOut }, () => { this.contentAlpha = 1; });
-    this.refreshChildViews();
+    const viewDir: string | undefined = UIUtils.getTarget(this.view).dirPath;
+    if (this.isNetwork || viewDir === undefined || viewDir === this.path) {
+      this.refreshChildViews();
+    }
+    this.syncBodyDataSources();
   }
 
   layoutChanged(): void {
@@ -529,6 +700,37 @@ export struct FolderContent {
     this.contentAlpha = 0;
     this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => { this.contentAlpha = 1; });
     this.refreshChildViews();
+    this.syncBodyDataSources();
+  }
+
+  queryChanged(): void {
+    this.syncBodyDataSources();
+    this.refreshPosterGroups();
+  }
+
+  private syncBodyDataSources(): void {
+    this.folderDataSource.setData(this.shownFolders());
+    this.videoDataSource.setData(
+      this.shownVideos(),
+      this.tileIndex,
+      this.selectionMode,
+      this.selectedPaths,
+      this.openingVideoKey
+    );
+  }
+
+  private syncVideoRowStates(): void {
+    this.videoDataSource.updateStates(this.tileIndex, this.selectionMode, this.selectedPaths, this.openingVideoKey);
+  }
+
+  private videoStateOf(relativePath: string): VideoRowState {
+    return this.videoDataSource.stateOf(
+      relativePath,
+      this.tileIndex,
+      this.selectionMode,
+      this.selectedPaths,
+      this.openingVideoKey
+    );
   }
 
   viewChanged(): void {
@@ -540,6 +742,7 @@ export struct FolderContent {
     }
     this.checkFallback();
     this.refreshChildViews();
+    this.syncBodyDataSources();
   }
 
   endpointsChanged(): void {
@@ -605,6 +808,7 @@ export struct FolderContent {
     const m: Map<string, VideoTileInfo> = new Map<string, VideoTileInfo>();
     this.tiles.forEach((t: VideoTileInfo): void => { m.set(t.relativePath, t); });
     this.tileIndex = m;
+    this.videoDataSource.updateStates(m, this.selectionMode, this.selectedPaths, this.openingVideoKey);
     this.posterRows.setTiles(m);
     this.syncActiveSeasons();
   }
@@ -621,6 +825,8 @@ export struct FolderContent {
 
   private async syncGroupSeason(session: PosterSession, g: PosterGroup): Promise<void> {
     if (g.kind !== 'tv' || g.seasons.length <= 1) return;
+    const rev: number = this.historyRevision;
+    if (this.syncedSeasonRevision.get(g.matchKey) === rev) return;
     if (!this.isNetwork) {
       let hasProgress: boolean = false;
       for (const season of g.seasons) {
@@ -633,6 +839,7 @@ export struct FolderContent {
         }
         if (hasProgress) break;
       }
+      this.syncedSeasonRevision.set(g.matchKey, rev);
       if (!hasProgress) {
         session.setPreferredSeason(g.matchKey, undefined);
         return;
@@ -648,26 +855,28 @@ export struct FolderContent {
     if (store === undefined) return;
     const rootId: string = this.rootId;
     const prefix: string = this.serverPrefix;
+    const relPaths: Array<string> = [];
+    for (const season of g.seasons) {
+      for (const ep of season.episodes) relPaths.push(ep.video.relativePath);
+    }
     const progressMap: Map<string, EpisodeProgress> = new Map<string, EpisodeProgress>();
     let hasProgress: boolean = false;
-    for (const season of g.seasons) {
-      for (const ep of season.episodes) {
-        if (!this.alive || this.session !== session || this.rootId !== rootId) return;
-        const remotePath: string = toServerAbsolute(prefix, ep.video.relativePath);
-        const key: string = await store.key(rootId, remotePath);
-        const loaded = await store.load(key);
-        if (loaded !== undefined && (loaded.completed || loaded.positionMs > 0)) {
-          hasProgress = true;
-          progressMap.set(ep.video.relativePath, {
-            positionMs: loaded.positionMs,
-            durationMs: loaded.durationMs,
-            completed: loaded.completed,
-            updatedAtMs: loaded.updatedAt
-          });
-        }
+    await Promise.all(relPaths.map(async (relPath: string): Promise<void> => {
+      const remotePath: string = toServerAbsolute(prefix, relPath);
+      const key: string = await store.key(rootId, remotePath);
+      const loaded = await store.load(key);
+      if (loaded !== undefined && (loaded.completed || loaded.positionMs > 0)) {
+        hasProgress = true;
+        progressMap.set(relPath, {
+          positionMs: loaded.positionMs,
+          durationMs: loaded.durationMs,
+          completed: loaded.completed,
+          updatedAtMs: loaded.updatedAt
+        });
       }
-    }
+    }));
     if (!this.alive || this.session !== session || this.rootId !== rootId) return;
+    this.syncedSeasonRevision.set(g.matchKey, rev);
     if (!hasProgress) {
       session.setPreferredSeason(g.matchKey, undefined);
       return;
@@ -742,7 +951,35 @@ export struct FolderContent {
     });
   }
 
+  private unwrapFolderView(view: FolderView): FolderView {
+    const raw: FolderView = UIUtils.getTarget(view);
+    const folders: ReadonlyArray<FolderEntry> = UIUtils.getTarget(raw.folders).map((f: FolderEntry): FolderEntry => UIUtils.getTarget(f));
+    const videos: ReadonlyArray<VideoEntry> = UIUtils.getTarget(raw.videos).map((v: VideoEntry): VideoEntry => {
+      const rv: VideoEntry = UIUtils.getTarget(v);
+      return rv.subtitlePaths === undefined ? rv : {
+        name: rv.name,
+        relativePath: rv.relativePath,
+        size: rv.size,
+        subtitlePaths: UIUtils.getTarget(rv.subtitlePaths).slice(),
+        networkProgress: rv.networkProgress === undefined ? undefined : UIUtils.getTarget(rv.networkProgress)
+      };
+    });
+    return { folders, videos, exists: raw.exists };
+  }
+
   private activeChildViews(): Map<string, FolderView> {
+    // Rebuild from plain snapshot entries so ArkUI V1 @Prop Map deep-copy/proxy bugs never drop local subfolders.
+    if (!this.isNetwork) {
+      const entries: ReadonlyArray<ChildFolderSnapshotEntry> | undefined = UIUtils.getTarget(this.view).localChildEntries;
+      if (entries !== undefined) {
+        const result: Map<string, FolderView> = new Map<string, FolderView>();
+        for (const entry of UIUtils.getTarget(entries)) {
+          const rawEntry: ChildFolderSnapshotEntry = UIUtils.getTarget(entry);
+          result.set(rawEntry.path, this.unwrapFolderView(rawEntry.view));
+        }
+        return result;
+      }
+    }
     // The worker cannot clone ArkUI's observation proxies, so it gets the underlying objects.
     return UIUtils.getTarget(this.isNetwork ? this.scannedChildViews : this.localChildViews);
   }
@@ -769,8 +1006,12 @@ export struct FolderContent {
   private persistPosterSnapshot(): void {
     if (!this.alive || this.layoutNow() !== 'poster' || this.status !== 'ready' ||
       this.query.trim() !== '' || this.rootId === '') return;
+    if (this.posterScope !== `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}`) return;
     // Degraded-snapshot guard: never persist a wall built before the subfolder scan landed.
     if (this.isNetwork && !this.childrenReady && this.view.folders.length > 0) return;
+    const raw: FolderView = UIUtils.getTarget(this.view);
+    if (!this.isNetwork && raw.dirPath !== undefined && raw.dirPath !== this.path) return;
+    if (!this.isNetwork && raw.folders.length > 0 && this.activeChildViews().size === 0) return;
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (host === undefined) return;
     const snapshot: PosterLayoutSnapshot | undefined = this.posterRows.exportSnapshot(
@@ -860,25 +1101,31 @@ export struct FolderContent {
     }
     if (this.layoutNow() !== 'poster' || this.status !== 'ready') return;
     const raw: FolderView = UIUtils.getTarget(this.view);
+    if (!this.isNetwork && raw.dirPath !== undefined && raw.dirPath !== this.path) return;
     if (this.isNetwork && !this.childrenReady && raw.folders.length > 0 && this.snapshotDisplayed()) {
       // Keep the cached wall on screen instead of collapsing folders to icons while the scan runs.
       if (this.posterScope !== `server|${this.rootId}|${this.path}`) this.snapshotChanged();
       return;
     }
+    const params: string = `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}|${this.sortField}|` +
+      `${this.sortAscending}|${this.query.trim()}|${this.childrenReady}|${this.posterKey !== ''}`;
+    if (!this.isNetwork && raw === this.lastRawViewRef && params === this.lastPosterParams) {
+      return;
+    }
     const children: Map<string, FolderView> = this.activeChildViews();
     const viewFp: string = folderViewFingerprint(raw);
     const childFp: string = childViewsFingerprint(children);
-    const params: string = `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}|${this.sortField}|` +
-      `${this.sortAscending}|${this.query.trim()}|${this.childrenReady}|${this.posterKey !== ''}`;
     if (viewFp === this.lastViewFingerprint && childFp === this.lastChildrenFingerprint &&
       params === this.lastPosterParams) {
+      this.lastRawViewRef = raw;
       return; // e.g. playback-progress-only refresh: nothing the wall depends on changed
     }
+    this.lastRawViewRef = raw;
     this.lastViewFingerprint = viewFp;
     this.lastChildrenFingerprint = childFp;
     this.lastPosterParams = params;
     this.posterRows.update(this.isNetwork ? 'server' : 'local', this.rootId, this.path,
-      raw, children, this.query.trim() !== '');
+      this.unwrapFolderView(raw), children, this.query.trim() !== '');
     if (this.effectiveSort() === 'year') this.triggerYearBackfill();
   }
 
@@ -915,6 +1162,7 @@ export struct FolderContent {
     this.scanFrame = -1;
     this.pendingChildViews = undefined;
     this.scannedChildViews = views;
+    this.syncBodyDataSources();
     this.refreshPosterGroups();
   }
 
@@ -924,6 +1172,7 @@ export struct FolderContent {
       this.lastChildScanKey = '';
       this.childrenReady = true;
       this.scannedChildViews = new Map<string, FolderView>();
+      this.syncBodyDataSources();
       this.refreshPosterGroups();
       return;
     }
@@ -943,6 +1192,7 @@ export struct FolderContent {
     if (this.view.folders.length === 0) {
       this.childrenReady = true;
       this.scannedChildViews = new Map<string, FolderView>();
+      this.syncBodyDataSources();
       this.refreshPosterGroups();
       return;
     }
@@ -959,6 +1209,7 @@ export struct FolderContent {
     }
     this.childrenReady = seed !== undefined;
     this.scannedChildViews = seed ?? new Map<string, FolderView>();
+    this.syncBodyDataSources();
     this.refreshPosterGroups();
     if (seed !== undefined && seedFresh) return;
     const onBatch = (result: Map<string, FolderView>): void => {
@@ -971,6 +1222,7 @@ export struct FolderContent {
         const views: Map<string, FolderView> = this.pendingChildViews;
         this.pendingChildViews = undefined;
         this.scannedChildViews = views;
+        this.syncBodyDataSources();
         this.refreshPosterGroups();
       }, SCAN_BATCH_THROTTLE_MS);
     };
@@ -1013,6 +1265,7 @@ export struct FolderContent {
 
   /** Leaving a directory or server: look-ups that have not started never will, and a grouping in flight is dropped. */
   private dropPosterSession(): void {
+    this.syncedSeasonRevision.clear();
     this.posterRows.cancelAggregation();
     this.session?.dispose();
     this.session = undefined;
@@ -1058,14 +1311,14 @@ export struct FolderContent {
           if (this.posterRows.hasMergeCandidate((k: string): PosterMatch | undefined => this.session?.matchOf(k))) {
             this.posterRows.reapplyGroups();
           } else if (this.effectiveSort() === 'year') {
-            this.posterRows.reapplyGroups();
+            this.posterRows.scheduleReapplyGroups();
           }
           this.persistPosterSnapshot();
         },
         (): void => { this.posterNetworkFailed = true; },
         (): void => {
           if (this.effectiveSort() === 'year') {
-            this.posterRows.reapplyGroups();
+            this.posterRows.scheduleReapplyGroups();
             this.triggerYearBackfill();
           }
         }
@@ -1461,129 +1714,142 @@ export struct FolderContent {
     .alignItems(VerticalAlign.Center)
   }
 
-  @Builder
-  private body() {
-    Scroll(this.bodyScroller) {
-      Column({ space: Tokens.space3 }) {
-        if (this.query.trim() !== '' && this.shownVideos().length === 0 && this.shownFolders().length === 0) {
-          Column() {
-            EmptyState({ symbol: $r('sys.symbol.video_fill'), title: '没有匹配的视频',
-              actionLabel: '清除搜索', onAction: () => this.closeSearch() })
-          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
-        } else if (this.layoutNow() !== 'list') {
-          GridRow({
-            columns: 60,
-            gutter: { x: Tokens.space3, y: Tokens.space3 },
-            breakpoints: { value: ['480vp', '720vp', '960vp', '1200vp'], reference: BreakpointsReference.ComponentSize }
-          }) {
-            ForEach(this.shownFolders(), (f: FolderEntry) => {
-              GridCol({ span: this.layoutNow() === 'compact'
-                ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
-                : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
-                FolderTile({ name: f.name, folderCount: f.folderCount ?? -1, videoCount: this.folderVideoCount(f), onTap: () => this.onOpenFolder(f.path) })
-                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-              }
-              .transition(TransitionEffect.OPACITY)
-            }, (f: FolderEntry) => f.path)
-            ForEach(this.shownVideos(), (v: VideoEntry) => {
-              GridCol({ span: this.layoutNow() === 'compact'
-                ? { xs: 30, sm: 20, md: 15, lg: 12, xl: 10 }
-                : { xs: 30, sm: 30, md: 20, lg: 15, xl: 15 } }) {
-                this.renderVideoGridTile(v, this.infoOf(v.relativePath))
-              }
-            }, (v: VideoEntry) => this.entryKey(v.relativePath))
-          }
-        } else {
-          ForEach(this.shownFolders(), (f: FolderEntry) => {
-            ListRow({ symbol: $r('sys.symbol.folder_fill'), title: f.name, trailing: this.folderVideoCount(f) >= 0 ? `${this.folderVideoCount(f)}` : undefined,
-              selected: false, onTap: () => this.onOpenFolder(f.path) })
-                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-                  .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-              .transition(TransitionEffect.OPACITY)
-          }, (f: FolderEntry) => f.path)
-          ForEach(this.shownVideos(), (v: VideoEntry) => {
-            this.renderVideoListRow(v, this.infoOf(v.relativePath))
-          }, (v: VideoEntry) => this.entryKey(v.relativePath))
-        }
-      }
-      .width('100%')
-      .constraintSize({ minHeight: '100%' }) // a Scroll centres short content; fill it so rows start at the top
-      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 + (this.selectionMode ? Tokens.touchMin : 0) })
+  private bodyGridColumns(): number {
+    const width: number = Math.max(0, this.widthVp - 2 * Tokens.space4);
+    if (this.layoutNow() === 'compact') {
+      if (width < 480) return 2;
+      if (width < 720) return 3;
+      if (width < 960) return 4;
+      return width < 1200 ? 5 : 6;
     }
-    .width('100%')
-    .height('100%')
-    .scrollBar(BarState.Off)
-    .onDidScroll(() => { this.scrolled = this.bodyScroller.currentOffset().yOffset > 0; })
-    .opacity(this.contentAlpha)
-    .translate({ x: this.contentOffset })
-    .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    if (width < 720) return 2;
+    return width < 960 ? 3 : 4;
   }
 
   @Builder
-  private renderVideoGridTile(v: VideoEntry, info: VideoTileInfo) {
-    Stack({ alignContent: Alignment.TopEnd }) {
-      VideoTile({
-        title: v.name,
-        subtitle: info.subtitle,
-        badge: info.badge ?? '',
-        audioBadge: info.audioBadge ?? '',
-        durationText: info.durationText,
-        thumbPath: info.thumbPath,
-        progress: info.progress,
-        completed: info.completed,
-        showProgressBar: true,
-        opening: this.openingVideoKey === v.relativePath,
-        onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); }
-      })
-      if (this.selectionMode) {
-        SymbolGlyph(this.selectedPaths.includes(v.relativePath)
-          ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
-          .fontSize(22).hitTestBehavior(HitTestMode.None)
-          .accessibilityText(this.selectedPaths.includes(v.relativePath) ? '已选择' : '未选择')
-          .backgroundColor(Tokens.textSecondary).borderRadius(12)
-          .fontColor([this.selectedPaths.includes(v.relativePath) ? Tokens.accent : Color.White])
-          .margin({ top: Tokens.space1, right: Tokens.space1 })
-      } else {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.more')).fontSize(16).fontColor([Color.White])
-        }
-        .attributeModifier(new TouchFeedback(this.getUIContext()))
-        .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
-        .accessibilityText('更多操作')
-        .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+  private body() {
+    if (this.query.trim() !== '' && this.shownVideos().length === 0 && this.shownFolders().length === 0) {
+      Column() {
+        EmptyState({ symbol: $r('sys.symbol.video_fill'), title: '没有匹配的视频',
+          actionLabel: '清除搜索', onAction: () => this.closeSearch() })
       }
+      .width('100%')
+      .height('100%')
+      .constraintSize({ minHeight: '100%' })
+      .justifyContent(FlexAlign.Center)
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 + (this.selectionMode ? Tokens.touchMin : 0) })
+      .opacity(this.contentAlpha)
+      .translate({ x: this.contentOffset })
+      .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    } else if (this.layoutNow() !== 'list') {
+      Grid(this.bodyScroller) {
+        LazyForEach(this.folderDataSource, (f: FolderEntry) => {
+          GridItem() {
+            FolderTile({ name: f.name, folderCount: f.folderCount ?? -1, videoCount: this.folderVideoCount(f), onTap: () => this.onOpenFolder(f.path) })
+              .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+              .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+          }
+          .width('100%')
+          .transition(TransitionEffect.OPACITY)
+        }, (f: FolderEntry) => f.path)
+        LazyForEach(this.videoDataSource, (v: VideoEntry) => {
+          GridItem() {
+            this.renderVideoGridTile(v, this.videoStateOf(v.relativePath))
+          }
+          .width('100%')
+        }, (v: VideoEntry) => this.entryKey(v.relativePath))
+      }
+      .columnsTemplate('1fr '.repeat(this.bodyGridColumns()).trim())
+      .columnsGap(Tokens.space3)
+      .rowsGap(Tokens.space3)
+      .cachedCount(2, true)
+      .clipContent(ContentClipMode.BOUNDARY)
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 + (this.selectionMode ? Tokens.touchMin : 0) })
+      .width('100%')
+      .height('100%')
+      .scrollBar(BarState.Off)
+      .onDidScroll(() => { this.scrolled = this.bodyScroller.currentOffset().yOffset > 0; })
+      .opacity(this.contentAlpha)
+      .translate({ x: this.contentOffset })
+      .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    } else {
+      List({ scroller: this.bodyScroller, space: Tokens.space3 }) {
+        LazyForEach(this.folderDataSource, (f: FolderEntry) => {
+          ListItem() {
+            ListRow({ symbol: $r('sys.symbol.folder_fill'), title: f.name, trailing: this.folderVideoCount(f) >= 0 ? `${this.folderVideoCount(f)}` : undefined,
+              selected: false, onTap: () => this.onOpenFolder(f.path) })
+              .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+              .bindContextMenuByResponseType(this.folderMenu(f.path, f.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+          }
+          .width('100%')
+          .transition(TransitionEffect.OPACITY)
+        }, (f: FolderEntry) => f.path)
+        LazyForEach(this.videoDataSource, (v: VideoEntry) => {
+          ListItem() {
+            this.renderVideoListRow(v, this.videoStateOf(v.relativePath))
+          }
+          .width('100%')
+        }, (v: VideoEntry) => this.entryKey(v.relativePath))
+      }
+      .cachedCount(4)
+      .clipContent(ContentClipMode.BOUNDARY)
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 + (this.selectionMode ? Tokens.touchMin : 0) })
+      .width('100%')
+      .height('100%')
+      .scrollBar(BarState.Off)
+      .onDidScroll(() => { this.scrolled = this.bodyScroller.currentOffset().yOffset > 0; })
+      .opacity(this.contentAlpha)
+      .translate({ x: this.contentOffset })
+      .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal }))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     }
+  }
+
+  @Builder
+  private renderVideoGridTile(v: VideoEntry, state: VideoRowState) {
+    Column() {
+      VideoGridTileBody({
+        name: v.name,
+        state: state,
+        onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); },
+        menu: (): void => { this.videoMenu(v.relativePath, v.name); }
+      })
+    }
+    .width('100%')
     .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
     .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
   }
 
   @Builder
-  private renderVideoListRow(v: VideoEntry, info: VideoTileInfo) {
-    Row() {
-      ListRow({ symbol: $r('sys.symbol.video_fill'), title: v.name,
-        thumbPath: info.thumbPath, thumbWidth: 72, progress: info.progress ?? 0,
-        badge: info.badge || info.audioBadge || '',
-        detail: info.durationText ?? info.subtitle,
-        trailing: info.completed ? '已看完' : undefined,
-        selecting: this.selectionMode, checked: this.selectedPaths.includes(v.relativePath),
-        selected: this.selectedPaths.includes(v.relativePath),
-        onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); } })
-        .layoutWeight(1)
-      if (this.openingVideoKey === v.relativePath) {
-        LoadingProgress().width(24).height(24).color(Tokens.accent).accessibilityText('正在打开')
-      }
-      if (!this.selectionMode) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.more')).fontSize(20).fontColor([Tokens.textSecondary])
-        }
-        .attributeModifier(new TouchFeedback(this.getUIContext()))
-        .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
-        .accessibilityText('更多操作')
-        .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-      }
-    }.width('100%')
+  private openingSpinner() {
+    LoadingProgress().width(24).height(24).color(Tokens.accent).accessibilityText('正在打开')
+  }
+
+  @Builder
+  private videoMoreButton(v: VideoEntry) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph($r('sys.symbol.more')).fontSize(20).fontColor([Tokens.textSecondary])
+    }
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
+    .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
+    .accessibilityText('更多操作')
+    .bindMenu(this.videoMenu(v.relativePath, v.name), { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+  }
+
+  @Builder
+  private renderVideoListRow(v: VideoEntry, state: VideoRowState) {
+    Column() {
+      VideoListRowBody({
+        name: v.name,
+        state: state,
+        onTap: () => { if (this.selectionMode) this.toggleSelected(v.relativePath); else this.onPlay(v.relativePath); },
+        spinner: (): void => { this.openingSpinner(); },
+        more: (): void => { this.videoMoreButton(v); }
+      })
+    }
+    .width('100%')
     .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
     .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
   }
@@ -1647,6 +1913,7 @@ export struct FolderContent {
             .attributeModifier(new TouchFeedback(this.getUIContext()))
             .height(Tokens.touchMin).onClick(() => {
               this.selectedPaths = this.selectedPaths.length === this.scopePaths.length ? [] : this.scopePaths.slice();
+              this.syncVideoRowStates();
             })
         }.width('100%').height(HEADER_VP).backgroundColor(Tokens.bg).enabled(!this.fileActionBusy)
       } else if (!this.navigationOnly() && this.isCompactTools() && this.searchExpanded) {
@@ -1826,5 +2093,105 @@ export struct FolderContent {
       const w: number = Number(area.width);
       if (w > 0) this.widthVp = w;
     })
+  }
+}
+
+@Component
+struct VideoGridTileBody {
+  @Prop name: string = '';
+  @ObjectLink state: VideoRowState;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
+  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  onTap: () => void = () => {};
+
+  @Builder
+  private emptyMenu() {
+  }
+
+  @BuilderParam menu: () => void = this.emptyMenu;
+
+  @Builder
+  private cardMenu() {
+    this.menu()
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      VideoTile({
+        title: this.name,
+        subtitle: this.state.info.subtitle,
+        badge: this.state.info.badge ?? '',
+        audioBadge: this.state.info.audioBadge ?? '',
+        durationText: this.state.info.durationText,
+        thumbPath: this.state.info.thumbPath,
+        progress: this.state.info.progress,
+        completed: this.state.info.completed,
+        showProgressBar: true,
+        opening: this.state.opening,
+        onTap: (): void => this.onTap()
+      })
+      if (this.state.selecting) {
+        SymbolGlyph(this.state.selected
+          ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'))
+          .fontSize(22).hitTestBehavior(HitTestMode.None)
+          .accessibilityText(this.state.selected ? '已选择' : '未选择')
+          .backgroundColor(Tokens.textSecondary).borderRadius(12)
+          .fontColor([this.state.selected ? Tokens.accent : Color.White])
+          .margin({ top: Tokens.space1, right: Tokens.space1 })
+      } else {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.more')).fontSize(16).fontColor([Color.White])
+        }
+        .attributeModifier(new TouchFeedback(this.getUIContext()))
+        .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText('更多操作')
+        .bindMenu(this.cardMenu, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
+      }
+    }
+  }
+}
+
+@Component
+struct VideoListRowBody {
+  @Prop name: string = '';
+  @ObjectLink state: VideoRowState;
+  onTap: () => void = () => {};
+
+  @Builder
+  private emptySpinner() {
+  }
+
+  @BuilderParam spinner: () => void = this.emptySpinner;
+
+  @Builder
+  private emptyMore() {
+  }
+
+  @BuilderParam more: () => void = this.emptyMore;
+
+  build() {
+    Row() {
+      ListRow({
+        symbol: $r('sys.symbol.video_fill'),
+        title: this.name,
+        thumbPath: this.state.info.thumbPath,
+        thumbWidth: 72,
+        progress: this.state.info.progress ?? 0,
+        badge: this.state.info.badge || this.state.info.audioBadge || '',
+        detail: this.state.info.durationText ?? this.state.info.subtitle,
+        trailing: this.state.info.completed ? '已看完' : undefined,
+        selecting: this.state.selecting,
+        checked: this.state.selected,
+        selected: this.state.selected,
+        onTap: (): void => this.onTap()
+      })
+        .layoutWeight(1)
+      if (this.state.opening) {
+        this.spinner()
+      }
+      if (!this.state.selecting) {
+        this.more()
+      }
+    }.width('100%')
   }
 }

@@ -36,20 +36,20 @@ assert.match(backdrop, /GradientDirection.Right/);
 assert.match(backdrop, /GradientDirection.Bottom/);
 assert.doesNotMatch(backdrop, /maxWidth|FlexAlign.End/);
 assert.match(hero, /\.constraintSize\(\{ minHeight: this\.heroHeight\(\) \}\)\s*\.expandSafeArea\(\[SafeAreaType.SYSTEM\], \[SafeAreaEdge.TOP\]\)/);
-const build = page.slice(page.indexOf('  build()'));
+const build = page.slice(page.indexOf('  build()', page.indexOf('struct PosterDetailPage')));
 assert.equal((build.match(/TouchLightButton\(\{\s*[^\n]*fixedHeight: Tokens.touchMin, [^\n]*darkGlass: true/g) ?? []).length, 2);
 assert.doesNotMatch(build, /\.systemMaterial\(|GlassSurface\(/);
 assert.equal((build.match(/top: this.topInsetVp \+ Tokens.space3/g) ?? []).length, 2);
 assert.doesNotMatch(build, /\.(?:padding|margin)\(\{[^}]*top:/);
 assert.match(page, /特别篇/);
 assert.match(build, /Stack\(\{ alignContent: Alignment.TopStart \}\) \{\s*this\.detailBackdrop\(\)[\s\S]*?Scroll\(\)/);
-assert.match(page, /maxWidth: 560/);
+assert.match(page, /maxWidth: 920/);
 assert.ok(page.includes('.expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])'), 'PosterDetailPage must expand safe area for backdrop and root');
 assert.ok(page.includes('fileUri.getUriFromPath'), 'PosterDetailPage must use fileUri.getUriFromPath');
 
 // Metadata: title, rating, expandable overview
 assert.ok(page.includes('formatRating'), 'PosterDetailPage must format TMDB rating via formatRating');
-assert.match(page, /\.maxLines\([^)]*\?[^)]*:[^)]*\)/, 'PosterDetailPage must toggle overview maxLines');
+assert.match(page, /\.maxLines\(this\.overviewExpanded \? 999 : this\.overviewCollapsedLines\(/, 'PosterDetailPage must toggle overview maxLines');
 
 // Primary button & movie vs tv branching
 assert.ok(page.includes('pickPrimaryEpisode'), 'PosterDetailPage must use pickPrimaryEpisode');
@@ -129,7 +129,7 @@ assert.ok(page.includes('剧场版'), 'PosterDetailPage must support theatrical 
 assert.ok(page.includes('文件信息'), 'PosterDetailPage must render movie 文件信息 section');
 assert.ok(page.includes('formatFileSize'), 'PosterDetailPage must format movie file size');
 assert.ok(page.includes('formatPlaybackTime'), 'PosterDetailPage must format movie duration/position');
-const fileInfoSection = page.slice(page.indexOf('private movieFileInfoSection('), page.indexOf('  build()'));
+const fileInfoSection = page.slice(page.indexOf('private movieFileInfoSection('), page.indexOf('  build()', page.indexOf('struct PosterDetailPage')));
 assert.match(fileInfoSection, /maxWidth:\s*680/, 'movieFileInfoSection card must constrain maxWidth to 680');
 assert.ok(fileInfoSection.includes('DETAIL_CARD_BG') || fileInfoSection.includes('DETAIL_CHIP_BG'),
   'movieFileInfoSection card must use translucent dark-glass fill');

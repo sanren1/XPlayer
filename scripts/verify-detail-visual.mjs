@@ -13,8 +13,11 @@ assert.match(page, /Text\(this\.displayTitle\(group\)\)[\s\S]*?\.fontSize\((?:th
 // meta as capsule chips
 assert.match(page, /private metaChip\(/);
 assert.match(page, /FlexWrap\.Wrap/, 'chips row wraps');
-// overview: 3 lines, click to expand
-assert.match(page, /\.maxLines\(this\.overviewExpanded \? 999 : 3\)/);
+// overview: dynamic lines aligned to poster bottom, click to expand
+assert.match(page, /\.maxLines\(this\.overviewExpanded \? 999 : this\.overviewCollapsedLines\(/);
+assert.match(page, /heroPosterHeightVp/);
+assert.match(page, /heroHeaderHeightVp/);
+assert.match(page, /maxWidth: 920/);
 assert.match(page, /this\.overviewExpanded = !this\.overviewExpanded/);
 const heroText = page.slice(page.indexOf('private heroText('), page.indexOf('private heroSection('));
 assert.ok(heroText.indexOf('this.triggerPrimaryPlay()') >= 0 &&

@@ -48,7 +48,10 @@ export interface WebDavTransportResponse {
 export interface WebDavHttpTransport {
   request(url: string, options: WebDavTransportOptions): Promise<WebDavTransportResponse>;
   downloadToFd?(url: string, options: WebDavTransportOptions, fd: number,
-    onProgress?: (deltaBytes: number) => void, isCancelled?: () => boolean, expectedSize?: number): Promise<number>;
+    onProgress?: (deltaBytes: number) => void, isCancelled?: () => boolean, expectedSize?: number,
+    completedChunks?: ReadonlySet<number>,
+    onChunkCompleted?: (chunkIndex: number, chunkBytes: number) => void,
+    onRangeFallbackReset?: () => void): Promise<number>;
 }
 
 interface WebDavFileRecord {
@@ -163,7 +166,8 @@ export class WebDavNetworkSource implements ReadOnlyNetworkSource {
         usingCache: false,
         remoteValidation: 'system',
         credentials
-      }, fd, options?.onProgress, options?.isCancelled, options?.expectedSize);
+      }, fd, options?.onProgress, options?.isCancelled, options?.expectedSize,
+        options?.completedChunks, options?.onChunkCompleted, options?.onRangeFallbackReset);
     } catch (error) {
       if (error instanceof Error && error.message === 'NETWORK_CANCELLED') throw error;
       if (error instanceof WebDavCoreError) throw error;

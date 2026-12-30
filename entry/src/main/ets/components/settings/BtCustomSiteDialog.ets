@@ -6,6 +6,8 @@ import {
   normalizeCustomRssSiteUrl
 } from '../../media/BtSubscriptionModel';
 import { BtSubscriptionService } from '../../media/BtSubscriptionService';
+import { normalizeMacCmsApiUrl } from '../../media/MacCmsModel';
+import { WebSelectorRuleConfig, normalizeWebSelectorRule, serializeWebSelectorRule } from '../../media/WebSelectorModel';
 import { Tokens } from '../../theme/Tokens';
 import { GroupCard, RowDivider } from '../GroupCard';
 import { SheetDialog } from '../SheetDialog';
@@ -34,9 +36,11 @@ export struct BtCustomSiteDialog {
   onDelete: () => void = () => {};
   @State private nameInput: string = '';
   @State private urlInput: string = '';
-  @State private factoryId: 'rss' | 'json' | 'stremio' = 'rss';
+  @State private webRuleJsonInput: string = '';
+  @State private factoryId: 'rss' | 'json' | 'stremio' | 'web-selector' | 'maccms' = 'rss';
   @State private jsonAdapter: BtJsonAdapterKind = 'knaben';
   private jsonMapping: BtJsonMapping | undefined = undefined;
+  private cachedWebRule: WebSelectorRuleConfig | undefined = undefined;
   @State private selectedCategories: Array<BtSourceCategory> = ['other'];
   @State private saving: boolean = false;
   @State private message: string = '';
@@ -49,7 +53,15 @@ export struct BtCustomSiteDialog {
       this.urlInput = this.editing.searchUrl;
       this.factoryId = this.editing.factoryId === 'json'
         ? 'json'
-        : this.editing.factoryId === 'stremio' ? 'stremio' : 'rss';
+        : this.editing.factoryId === 'stremio'
+          ? 'stremio'
+          : this.editing.factoryId === 'maccms'
+            ? 'maccms'
+            : this.editing.factoryId === 'web-selector' ? 'web-selector' : 'rss';
+      if (this.editing.webRule !== undefined) {
+        this.webRuleJsonInput = serializeWebSelectorRule(this.editing.webRule);
+        this.cachedWebRule = this.editing.webRule;
+      }
       this.jsonAdapter = this.editing.jsonAdapter ?? 'knaben';
       this.jsonMapping = this.editing.jsonMapping;
       const cats: Array<BtSourceCategory> = normalizeBtSourceCategories(this.editing.categories);
@@ -59,7 +71,33 @@ export struct BtCustomSiteDialog {
 
   aboutToDisappear(): void { this.alive = false; }
 
+  private refreshCachedWebRule(rawText: string): void {
+    const trimmed: string = rawText.trim();
+    if (trimmed.length === 0) {
+      this.cachedWebRule = undefined;
+      return;
+    }
+    try {
+      const raw: Object | null = JSON.parse(trimmed) as Object | null;
+      this.cachedWebRule = normalizeWebSelectorRule(raw);
+    } catch (_) {
+      this.cachedWebRule = undefined;
+    }
+  }
+
+  private parsedWebRule(): WebSelectorRuleConfig | undefined {
+    return this.cachedWebRule;
+  }
+
   private normalized(): CustomRssSiteUrls | undefined {
+    if (this.factoryId === 'web-selector') {
+      const rule: WebSelectorRuleConfig | undefined = this.parsedWebRule();
+      return rule !== undefined ? { searchUrl: rule.searchUrl, latestUrl: rule.baseUrl } : undefined;
+    }
+    if (this.factoryId === 'maccms') {
+      const url: string | undefined = normalizeMacCmsApiUrl(this.urlInput);
+      return url !== undefined ? { searchUrl: url, latestUrl: url } : undefined;
+    }
     if (this.factoryId === 'stremio') {
       const url: string | undefined = normalizeStremioAddonUrl(this.urlInput);
       return url !== undefined ? { searchUrl: url, latestUrl: url } : undefined;
@@ -82,6 +120,9 @@ export struct BtCustomSiteDialog {
   }
 
   private urlPlaceholder(): string {
+    if (this.factoryId === 'maccms') {
+      return 'https://.../api.php/provide/vod';
+    }
     if (this.factoryId === 'stremio') {
       return 'https://torrentio.strem.fun/manifest.json';
     }
@@ -100,43 +141,55 @@ export struct BtCustomSiteDialog {
     this.saving = true;
     this.message = '';
     try {
+      const webRule: WebSelectorRuleConfig | undefined = this.factoryId === 'web-selector'
+        ? this.parsedWebRule() : undefined;
       const options: CustomBtSiteOptions = {
         factoryId: this.factoryId,
         jsonAdapter: this.factoryId === 'json' ? this.jsonAdapter : undefined,
         jsonMapping: this.factoryId === 'json' ? this.jsonMapping : undefined,
+        webRule,
         categories: this.selectedCategories.slice()
       };
       const service: BtSubscriptionService = BtSubscriptionService.forCache(this.cacheDir);
+      const effectiveUrl: string = webRule !== undefined ? webRule.searchUrl : this.urlInput;
       if (this.editing !== undefined) {
-        await service.updateCustomSite(this.editing.id, this.nameInput, this.urlInput, options);
+        await service.updateCustomSite(this.editing.id, this.nameInput, effectiveUrl, options);
       } else {
-        await service.addCustomSite(this.nameInput, this.urlInput, options);
+        await service.addCustomSite(this.nameInput, effectiveUrl, options);
       }
       this.onSaved();
       if (this.alive) this.controller.close();
     } catch (error) {
       if (this.alive) {
         const code: string = (error as Error).message;
-        this.message = code === 'BT_SITE_EXISTS' ? '此站点已添加' : '请输入有效的 HTTPS 地址';
+        this.message = code === 'BT_SITE_EXISTS' ? '此站点已添加' :
+          this.factoryId === 'web-selector' ? '网页规则 JSON 无效，请检查必填字段' : '请输入有效的 HTTPS 地址';
       }
     } finally {
       if (this.alive) this.saving = false;
     }
   }
 
-  @Builder private protocolCapsule(label: string, kind: 'rss' | 'json' | 'stremio') {
-    Button(label, { type: ButtonType.Capsule, stateEffect: false })
+  @Builder private protocolCapsule(label: string, kind: 'rss' | 'json' | 'stremio' | 'web-selector' | 'maccms') {
+    Button({ type: ButtonType.Capsule, stateEffect: false }) {
+      Text(label)
+        .fontSize(Tokens.fontCaption)
+        .fontWeight(this.factoryId === kind ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.factoryId === kind ? Color.White : Tokens.textSecondary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
       .attributeModifier(new TouchFeedback(this.getUIContext()))
       .height(34)
       .layoutWeight(1)
-      .fontSize(Tokens.fontCaption)
-      .fontWeight(this.factoryId === kind ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.factoryId === kind ? Color.White : Tokens.textSecondary)
+      .padding({ left: 6, right: 6 })
       .backgroundColor(this.factoryId === kind ? Tokens.accentFill : Tokens.card)
       .enabled(!this.saving)
       .onClick((): void => {
         this.factoryId = kind;
-        if (this.editing === undefined && kind === 'stremio') {
+        if (this.editing === undefined && (kind === 'web-selector' || kind === 'maccms')) {
+          this.selectedCategories = ['anime', 'tv', 'movie'];
+        } else if (this.editing === undefined && kind === 'stremio') {
           this.selectedCategories = ['movie', 'tv'];
         }
         this.message = '';
@@ -183,12 +236,20 @@ export struct BtCustomSiteDialog {
       onPrimary: (): void => { void this.save(); },
       onClose: (): void => this.controller.close()
     }) {
-      Row({ space: Tokens.space2 }) {
-        this.protocolCapsule('RSS / Torznab', 'rss')
-        this.protocolCapsule('Stremio 插件', 'stremio')
-        if (this.editing?.factoryId === 'json') {
-          this.protocolCapsule('JSON', 'json')
+      Column({ space: Tokens.space2 }) {
+        Row({ space: Tokens.space2 }) {
+          this.protocolCapsule('苹果CMS', 'maccms')
+          this.protocolCapsule('网页规则', 'web-selector')
         }
+        .width('100%')
+        Row({ space: Tokens.space2 }) {
+          this.protocolCapsule('RSS / Torznab', 'rss')
+          this.protocolCapsule('Stremio 插件', 'stremio')
+          if (this.editing?.factoryId === 'json') {
+            this.protocolCapsule('JSON', 'json')
+          }
+        }
+        .width('100%')
       }
       .width('100%')
       .margin({ bottom: Tokens.space2 })
@@ -210,11 +271,29 @@ export struct BtCustomSiteDialog {
           .accessibilityText('站点名称')
           .enabled(!this.saving).onChange((value: string): void => { this.nameInput = value; this.message = ''; })
         RowDivider()
-        TextInput({ placeholder: this.urlPlaceholder(), text: this.urlInput })
-          .type(InputType.URL).maxLength(500).height(Tokens.touchMin)
-          .fontColor(Tokens.text).fontSize(Tokens.fontBody).backgroundColor(Color.Transparent)
-          .accessibilityText('站点 HTTPS 地址')
-          .enabled(!this.saving).onChange((value: string): void => { this.urlInput = value; this.message = ''; })
+        if (this.factoryId === 'web-selector') {
+          TextArea({
+            placeholder: '粘贴单条 Kazumi 规则 JSON（含 baseURL、searchURL、searchList、searchName、searchResult、chapterRoads、chapterResult）',
+            text: this.webRuleJsonInput
+          })
+            .height(140)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.text)
+            .backgroundColor(Color.Transparent)
+            .accessibilityText('网页规则 JSON')
+            .enabled(!this.saving)
+            .onChange((value: string): void => {
+              this.webRuleJsonInput = value;
+              this.refreshCachedWebRule(value);
+              this.message = '';
+            })
+        } else {
+          TextInput({ placeholder: this.urlPlaceholder(), text: this.urlInput })
+            .type(InputType.URL).maxLength(500).height(Tokens.touchMin)
+            .fontColor(Tokens.text).fontSize(Tokens.fontBody).backgroundColor(Color.Transparent)
+            .accessibilityText('站点 HTTPS 地址')
+            .enabled(!this.saving).onChange((value: string): void => { this.urlInput = value; this.message = ''; })
+        }
       }
 
       Row({ space: Tokens.space2 }) {
@@ -228,23 +307,37 @@ export struct BtCustomSiteDialog {
       if (this.message.length > 0) {
         Text(this.message).width('100%').padding(Tokens.space2)
           .fontSize(Tokens.fontCaption).fontColor(Tokens.danger)
+      } else if (this.factoryId === 'web-selector' && this.normalized() !== undefined) {
+        Text(((this.normalized()?.latestUrl ?? '').toLowerCase().startsWith('http://')
+          ? '规则校验通过（HTTP 明文，请求前需确认）：'
+          : '规则校验通过：') + (this.normalized()?.latestUrl ?? ''))
+          .width('100%').padding(Tokens.space2)
+          .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
+      } else if (this.factoryId === 'maccms' && this.normalized() !== undefined) {
+        Text(((this.normalized()?.searchUrl ?? '').toLowerCase().startsWith('http://')
+          ? '接口校验通过（HTTP 明文，请求前需确认）：'
+          : '接口校验通过：') + (this.normalized()?.searchUrl ?? ''))
+          .width('100%').padding(Tokens.space2)
+          .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
       } else if ((this.factoryId === 'rss' || this.factoryId === 'stremio') && this.normalized() !== undefined &&
         this.normalized()!.searchUrl !== this.urlInput.trim()) {
         Text('将保存为：' + this.normalized()!.searchUrl).width('100%').padding(Tokens.space2)
           .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
       } else {
-        Text(this.factoryId === 'stremio'
-          ? '输入 Stremio 插件 HTTPS 地址或 manifest.json 链接'
-          : this.factoryId === 'json'
-            ? (this.jsonAdapter === 'generic'
-              ? '保留已有声明式 JSON 映射配置，仅接受 HTTPS 地址'
-              : '支持内置 YTS / EZTV / APIBay / Knaben 适配器，仅接受 HTTPS 地址')
-            : '支持标准 HTTPS RSS / Torznab 模板（{keyword}）；Nyaa 可直接粘贴首页')
+        Text(this.factoryId === 'web-selector'
+          ? '粘贴 Kazumi 单条规则 JSON'
+          : this.factoryId === 'maccms'
+            ? '苹果CMS V10 JSON 接口地址（provide/vod）'
+            : this.factoryId === 'stremio'
+              ? 'HTTPS 插件地址或 manifest.json'
+              : this.factoryId === 'json'
+                ? (this.jsonAdapter === 'generic' ? '保留已有 JSON 映射，仅 HTTPS' : '内置适配器，仅支持 HTTPS')
+                : 'HTTPS RSS / Torznab 模板（{keyword}）')
           .width('100%').padding(Tokens.space2)
           .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
       }
       if (this.editing !== undefined) {
-        Button('删除站点', { type: ButtonType.Capsule })
+        Button('删除站点', { type: ButtonType.Capsule, stateEffect: false })
           .attributeModifier(new TouchFeedback(this.getUIContext()))
           .width('100%').height(Tokens.touchMin).margin({ top: Tokens.space2 })
           .backgroundColor(Tokens.card).fontColor(Tokens.danger)

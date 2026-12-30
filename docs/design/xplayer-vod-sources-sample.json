@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "name": "XPlayer 合规在线源示例清单",
+  "description": "本清单仅提供 XPlayer Sources v1 的 web-selector（Kazumi 兼容）规则模板与本地 Mock 测试示例，不包含任何未经授权的第三方站点域名。用户可通过「设置 → 数据源 → 订阅源管理 → 本地 JSON / 粘贴 JSON」导入自定义规则，并按需将模板中的占位域名替换为有权访问的站点。",
+  "updatedAt": "2026-12-28T00:00:00Z",
+  "sources": [
+    {
+      "id": "sample-public-domain-template",
+      "name": "公有领域视频页模板（示例）",
+      "description": "通用网页检索与选集规则模板，默认禁用，供规则编写参考",
+      "type": "web-selector",
+      "categories": ["movie", "other"],
+      "tier": 1,
+      "nsfw": false,
+      "enabledByDefault": false,
+      "searchUrl": "http://127.0.0.1:8788/search?query={keyword}",
+      "webRule": {
+        "baseURL": "http://127.0.0.1:8788",
+        "searchURL": "http://127.0.0.1:8788/search?query=@keyword",
+        "searchList": "//div[contains(@class, 'results')]//div[contains(@class, 'item-ia')]",
+        "searchName": ".//div[contains(@class, 'ttl')]/a/text()",
+        "searchResult": ".//div[contains(@class, 'ttl')]/a/@href",
+        "chapterRoads": "//div[contains(@class, 'format-group')]",
+        "chapterResult": ".//a[contains(@href, '.mp4')]",
+        "referer": "http://127.0.0.1:8788/",
+        "usePost": false,
+        "useLegacyParser": false,
+        "version": "1.0"
+      }
+    },
+    {
+      "id": "sample-local-mock-vod",
+      "name": "本地 Mock 在线测试源",
+      "description": "配合 Phase 4 本地合规 Mock HTTP 服务进行真机端到端嗅探联调的规则模板（默认禁用）",
+      "type": "web-selector",
+      "categories": ["movie", "tv", "anime"],
+      "tier": 2,
+      "nsfw": false,
+      "enabledByDefault": false,
+      "searchUrl": "http://127.0.0.1:8787/search?q={keyword}",
+      "webRule": {
+        "baseURL": "http://127.0.0.1:8787",
+        "searchURL": "http://127.0.0.1:8787/search?q=@keyword",
+        "searchList": "//ul[contains(@class, 'search-list')]/li",
+        "searchName": ".//a[contains(@class, 'title')]/text()",
+        "searchResult": ".//a[contains(@class, 'title')]/@href",
+        "chapterRoads": "//div[contains(@class, 'episode-road')]",
+        "chapterResult": ".//a[not(contains(@class, 'ad'))]",
+        "usePost": false,
+        "useLegacyParser": false,
+        "version": "1.0"
+      }
+    }
+  ]
+}

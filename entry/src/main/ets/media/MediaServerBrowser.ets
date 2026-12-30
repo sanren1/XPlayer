@@ -442,12 +442,13 @@ export class MediaServerBrowser {
   async copyItemsToLocal(
     context: common.UIAbilityContext,
     items: ReadonlyArray<MediaServerItem>,
-    destinationDirPath: string
+    destinationDirPath: string,
+    ownerKey?: string
   ): Promise<void> {
     const server: SavedServer = this.requireServer('copyItemsToLocal');
     const token: string = this.currentToken;
     try {
-      await copyMediaServerItemsToLocal(context, server, token, items, destinationDirPath, this.client);
+      await copyMediaServerItemsToLocal(context, server, token, items, destinationDirPath, this.client, ownerKey);
     } catch (error) {
       this.handleAuthFailure(error as Object);
       throw error instanceof Error ? error : new Error('MEDIA_SERVER_COPY_FAILED');

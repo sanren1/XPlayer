@@ -38,6 +38,7 @@ const Folder = Function('KeyType', 'KeyCode', 'return ' + stripTypeScriptTypes('
 const state = Object.assign(new Folder(), {
   navigationOnly: () => false, isCompactTools: () => true, scopePaths: ['a', 'b'],
   openSearch() { this.searchExpanded = true; },
+  syncVideoRowStates() {},
   getUIContext() { return { getFocusController: () => ({ requestFocus: id => { this.focus = id; } }) }; }
 });
 const press = (keyCode, keys = ['Ctrl']) => state.folderShortcut({

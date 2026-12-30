@@ -177,7 +177,6 @@ struct MediaServerPosterCard {
             .objectFit(ImageFit.Cover)
             .borderRadius(Tokens.radiusM)
             .clip(true)
-            .sharedTransition(`poster-ms-${this.serverId}-${this.item.id}`, { duration: 360, curve: Curve.Friction })
         } else {
           Column() {
             SymbolGlyph(this.item.type === 'Folder' || this.item.type === 'BoxSet'

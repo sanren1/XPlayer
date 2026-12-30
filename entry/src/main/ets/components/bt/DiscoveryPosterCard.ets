@@ -35,6 +35,8 @@ export struct DiscoveryPosterCard {
   @Prop @Watch('syncBadge') badge: OwnedBadgeKind = 'none';
   @Consume('ownedSnapshotVersion') @Watch('syncBadge') private snapshotVersion: number = 0;
   @Consume('watchMarkVersion') private watchMarkVersion: number = 0;
+  @Prop watchStatus: WatchMarkStatus | undefined = undefined;
+  @Prop useWatchStatusProp: boolean = false;
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @Prop rating: number | undefined = undefined;
@@ -69,6 +71,9 @@ export struct DiscoveryPosterCard {
   }
 
   private currentWatchStatus(): WatchMarkStatus | undefined {
+    if (this.useWatchStatusProp) {
+      return this.watchStatus;
+    }
     if (this.watchMarkVersion < 0 || this.resolveWatchStatus === undefined || this.work.key.length === 0) {
       return undefined;
     }
@@ -206,7 +211,7 @@ export struct DiscoveryPosterCard {
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.imageSource() !== undefined) {
           Image(this.imageSource() as string)
-            .sourceSize({ width: 500, height: 750 })
+            .sourceSize({ width: 342, height: 513 })
             .draggable(false)
             .interpolation(ImageInterpolation.High)
             .width('100%')

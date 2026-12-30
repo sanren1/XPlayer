@@ -587,22 +587,30 @@ export class MediaLibraryIndex {
     if (this.store === undefined || rows.length === 0) {
       return;
     }
+    const BATCH_SIZE: number = 50;
+    const ROW_PLACEHOLDERS: string = '(?, ?, ?, ?, ?, ?, ?, ?, ?)';
     this.store.beginTransaction();
     try {
-      for (const row of rows) {
-        const bindArgs: Array<relationalStore.ValueType> = [
-          row.scopeHash,
-          kind,
-          rootId,
-          row.dirPath,
-          row.parentPath,
-          row.foldersJson,
-          row.videosJson,
-          row.fingerprint,
-          now
-        ];
+      for (let i: number = 0; i < rows.length; i += BATCH_SIZE) {
+        const chunk: Array<PendingDirRow> = rows.slice(i, i + BATCH_SIZE);
+        const bindArgs: Array<relationalStore.ValueType> = [];
+        const placeholders: Array<string> = [];
+        for (const row of chunk) {
+          placeholders.push(ROW_PLACEHOLDERS);
+          bindArgs.push(
+            row.scopeHash,
+            kind,
+            rootId,
+            row.dirPath,
+            row.parentPath,
+            row.foldersJson,
+            row.videosJson,
+            row.fingerprint,
+            now
+          );
+        }
         await this.store.executeSql(
-          'INSERT OR REPLACE INTO dir_entries (scope_hash, source_kind, root_id, dir_path, parent_path, folders_json, videos_json, fingerprint, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          `INSERT OR REPLACE INTO dir_entries (scope_hash, source_kind, root_id, dir_path, parent_path, folders_json, videos_json, fingerprint, updated_at) VALUES ${placeholders.join(', ')}`,
           bindArgs
         );
       }

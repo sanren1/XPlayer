@@ -5,10 +5,17 @@ import { common } from '@kit.AbilityKit';
 import { cleanupCopyJob } from './CopyCleanup';
 import { CopyNotifier } from './CopyNotifier';
 import { formatEta, RateMeter } from './CopyRate';
+import { HTTP_PARALLEL_MIN_BYTES } from './HttpParallelDownload';
 import { CopyTransferView, EMPTY_COPY_TRANSFER } from './TransferCenterModel';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import { setTransferKeepScreenOn } from '../player/WindowSystemControls';
-import { networkDeletePlan, ReadOnlyNetworkEntry, ReadOnlyNetworkError, ReadOnlyNetworkSession, ReadOnlyNetworkSource } from './ReadOnlyNetworkSource';
+import { networkDeletePlan, NetworkDownloadOptions, ReadOnlyNetworkEntry, ReadOnlyNetworkError, ReadOnlyNetworkSession, ReadOnlyNetworkSource } from './ReadOnlyNetworkSource';
+
+interface ResumableDownloadOptions extends NetworkDownloadOptions {
+  readonly isPaused?: () => boolean;
+}
+
+const SEQUENTIAL_FLUSH_INTERVAL_BYTES: number = 16 * 1024 * 1024;
 
 export interface NetworkCopyProgress {
   readonly name: string;
@@ -22,6 +29,50 @@ export interface NetworkCopyItem {
   readonly path: string;
   readonly name: string;
   readonly size?: number;
+}
+
+export interface ResumableFileCopyParams {
+  readonly source: ReadOnlyNetworkSource;
+  readonly session: ReadOnlyNetworkSession;
+  readonly remotePath: string;
+  readonly displayName: string;
+  readonly targetPath: string;
+  readonly partPath: string;
+  readonly expectedSize: number | undefined;
+  readonly index: number;
+  readonly count: number;
+  readonly otherFilesBytes: number;
+  readonly initialFileBytes: number;
+  readonly total: number;
+  readonly supportsChunkResume: boolean;
+  readonly completedChunks: ReadonlySet<number>;
+  readonly onChunkCompleted?: (chunkIndex: number, chunkBytes: number) => void;
+  readonly onRangeFallbackReset?: () => void;
+  readonly onSequentialProgress?: (writtenBytes: number, flush?: boolean) => void;
+}
+
+export interface ResumableStreamCopyParams {
+  readonly displayName: string;
+  readonly targetPath: string;
+  readonly partPath: string;
+  readonly expectedSize: number | undefined;
+  readonly index: number;
+  readonly count: number;
+  readonly otherFilesBytes: number;
+  readonly initialFileBytes: number;
+  readonly total: number;
+  readonly completedChunks: ReadonlySet<number>;
+  readonly onChunkCompleted?: (chunkIndex: number, chunkBytes: number) => void;
+  readonly onRangeFallbackReset?: () => void;
+  readonly download: (
+    fd: number,
+    onProgress: (deltaBytes: number) => void,
+    isCancelled: () => boolean,
+    expectedSize: number | undefined,
+    completedChunks: ReadonlySet<number>,
+    onChunkCompleted: ((chunkIndex: number, chunkBytes: number) => void) | undefined,
+    onRangeFallbackReset: (() => void) | undefined
+  ) => Promise<number>;
 }
 
 // Failure stages recorded as a number only (never paths, hosts or names).
@@ -44,7 +95,9 @@ export class NetworkCopyManager {
   private static active: NetworkCopyManager | undefined;
   private static notifier: CopyNotifier | undefined;
   private static transfer: CopyTransferView = EMPTY_COPY_TRANSFER;
+  private static transferListener: (() => void) | undefined;
   private cancelled: boolean = false;
+  private paused: boolean = false;
   private ready: Promise<boolean> = Promise.resolve(true);
   private stage: number = COPY_STAGE_PLAN;
   // Paths this job created (never pattern-matched): unfinished .part files and directories.
@@ -54,7 +107,10 @@ export class NetworkCopyManager {
 
   constructor(report: (progress: NetworkCopyProgress) => void) { this.report = report; }
   cancel(): void { this.cancelled = true; }
+  pause(): void { this.paused = true; }
   isCancelled(): boolean { return this.cancelled; }
+  isPaused(): boolean { return this.paused; }
+  isStopped(): boolean { return this.cancelled || this.paused; }
   reportProgress(progress: NetworkCopyProgress): void { this.report(progress); }
   async awaitReady(): Promise<void> {
     await this.ready;
@@ -63,20 +119,46 @@ export class NetworkCopyManager {
 
   static hasActive(): boolean { return NetworkCopyManager.active !== undefined; }
 
+  static activeTaskId(): string | undefined { return NetworkCopyManager.transfer.taskId; }
+
+  static activeTransfer(): CopyTransferView { return NetworkCopyManager.transfer; }
+
+  static setTransferListener(listener?: () => void): void {
+    NetworkCopyManager.transferListener = listener;
+  }
+
   static cancelActive(): void {
     if (NetworkCopyManager.active === undefined) return;
     NetworkCopyManager.active.cancel();
     const t: CopyTransferView = NetworkCopyManager.transfer;
-    NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: t.rateText, etaText: t.etaText, cancelling: true });
+    NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: t.rateText, etaText: t.etaText, cancelling: true, paused: false, taskId: t.taskId, ownerKey: t.ownerKey });
+  }
+
+  static pauseActive(): void {
+    if (NetworkCopyManager.active === undefined) return;
+    NetworkCopyManager.active.pause();
+    const t: CopyTransferView = NetworkCopyManager.transfer;
+    NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: '', etaText: '', cancelling: false, paused: true, taskId: t.taskId, ownerKey: t.ownerKey });
   }
 
   private static publish(transfer: CopyTransferView): void {
     NetworkCopyManager.transfer = transfer;
     AppStorage.setOrCreate('networkCopyTransfer', transfer);
+    if (NetworkCopyManager.transferListener !== undefined) {
+      try {
+        NetworkCopyManager.transferListener();
+      } catch (_) {}
+    }
+  }
+
+  static setActiveTaskId(taskId?: string): void {
+    if (NetworkCopyManager.active === undefined) return;
+    const t: CopyTransferView = NetworkCopyManager.transfer;
+    NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: t.rateText, etaText: t.etaText, cancelling: t.cancelling, paused: t.paused, taskId, ownerKey: t.ownerKey });
   }
 
   static async runTracked(context: common.UIAbilityContext, name: string,
-    execute: (task: NetworkCopyManager) => Promise<void>): Promise<void> {
+    execute: (task: NetworkCopyManager) => Promise<void>, ownerKey?: string): Promise<void> {
     if (NetworkCopyManager.hasActive()) throw new Error('NETWORK_COPY_BUSY');
     if (NetworkCopyManager.notifier === undefined) {
       NetworkCopyManager.notifier = new CopyNotifier(context, () => NetworkCopyManager.cancelActive());
@@ -88,15 +170,15 @@ export class NetworkCopyManager {
       const now: number = Date.now();
       if (now - lastUpdate >= 500 || progress.index !== NetworkCopyManager.transfer.index) {
         lastUpdate = now;
-        const rateText: string = rate.push(now, progress.bytes);
-        const etaText: string = progress.total > progress.bytes ? formatEta(progress.total - progress.bytes, rate.lastBps()) : '';
+        const rateText: string = task.paused ? '' : rate.push(now, progress.bytes);
+        const etaText: string = !task.paused && progress.total > progress.bytes ? formatEta(progress.total - progress.bytes, rate.lastBps()) : '';
         NetworkCopyManager.publish({ active: true, name: progress.name, index: progress.index, count: progress.count,
-          bytes: progress.bytes, total: progress.total, rateText, etaText, cancelling: task.cancelled });
+          bytes: progress.bytes, total: progress.total, rateText, etaText, cancelling: task.cancelled, paused: task.paused, taskId: NetworkCopyManager.transfer.taskId, ownerKey });
       }
       notifier.update(progress);
     });
     NetworkCopyManager.active = task;
-    NetworkCopyManager.publish({ active: true, name, index: 0, count: 0, bytes: 0, total: 0, rateText: '', etaText: '', cancelling: false });
+    NetworkCopyManager.publish({ active: true, name, index: 0, count: 0, bytes: 0, total: 0, rateText: '', etaText: '', cancelling: false, paused: false, ownerKey });
     setTransferKeepScreenOn(true);
     task.ready = notifier.start(name).then((): Promise<boolean> => notifier.keepAlive());
     let result: string = '复制未完成';
@@ -105,7 +187,9 @@ export class NetworkCopyManager {
       await execute(task);
       result = '复制完成';
     } catch (error) {
-      if ((error as Error).message === 'NETWORK_COPY_CANCELLED') result = '已取消';
+      const message: string = (error as Error).message;
+      if (message === 'NETWORK_COPY_CANCELLED') result = '已取消';
+      else if (message === 'NETWORK_COPY_PAUSED') result = '已暂停';
       throw error as Error;
     } finally {
       setTransferKeepScreenOn(false);
@@ -118,6 +202,356 @@ export class NetworkCopyManager {
 
   private check(): void {
     if (this.cancelled) throw new Error('NETWORK_COPY_CANCELLED');
+    if (this.paused) throw new Error('NETWORK_COPY_PAUSED');
+  }
+
+  private mapStopError(_error: Object): Error | undefined {
+    if (this.cancelled) {
+      return new Error('NETWORK_COPY_CANCELLED');
+    }
+    if (this.paused) {
+      return new Error('NETWORK_COPY_PAUSED');
+    }
+    return undefined;
+  }
+
+  async copyFileResumable(params: ResumableFileCopyParams): Promise<number> {
+    await this.ready;
+    this.check();
+    let currentBytes: number = params.otherFilesBytes + params.initialFileBytes;
+    let fileWrittenBytes: number = params.initialFileBytes;
+    let lastFlushBytes: number = params.initialFileBytes;
+    let lastSeqReportMs: number = 0;
+    this.stage = COPY_STAGE_OPEN_DST;
+    let output: fs.File;
+    try {
+      output = await fs.open(params.partPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+    } catch (error) {
+      const stopped: Error | undefined = this.mapStopError(error as Object);
+      if (stopped !== undefined) throw stopped;
+      recordCopyFailure(this.stage, error as Object);
+      if ((error as BusinessError).code === 13900001) {
+        throw new Error('FOLDER_WRITE_BLOCKED');
+      }
+      throw error as Error;
+    }
+    let existingSize: number = 0;
+    try {
+      const stat: fs.Stat = await fs.stat(params.partPath);
+      if (Number.isFinite(stat.size) && stat.size > 0) {
+        existingSize = Math.floor(stat.size);
+      }
+    } catch (_) {
+      existingSize = 0;
+    }
+    if (params.expectedSize !== undefined && params.expectedSize > 0 && existingSize > params.expectedSize) {
+      await fs.truncate(output.fd, 0).catch((): void => {});
+      existingSize = 0;
+    }
+    let shouldClose: boolean = true;
+    try {
+      this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+      let streamed: number | undefined;
+      const isParallelHttp: boolean = params.supportsChunkResume &&
+        params.expectedSize !== undefined && params.expectedSize >= HTTP_PARALLEL_MIN_BYTES;
+      let effectiveCompletedChunks: ReadonlySet<number> = params.completedChunks;
+      if (isParallelHttp && effectiveCompletedChunks.size > 0 && existingSize === 0) {
+        effectiveCompletedChunks = new Set<number>();
+        currentBytes = params.otherFilesBytes;
+        params.onRangeFallbackReset?.();
+      }
+      const useNativeDownload: boolean = params.source.downloadToFd !== undefined &&
+        (params.supportsChunkResume || existingSize === 0);
+      if (useNativeDownload && params.source.downloadToFd !== undefined) {
+        if (params.supportsChunkResume && !isParallelHttp && existingSize > 0) {
+          await fs.truncate(output.fd, 0).catch((): void => {});
+          existingSize = 0;
+          currentBytes = params.otherFilesBytes;
+          fileWrittenBytes = 0;
+        } else if (!params.supportsChunkResume && existingSize === 0) {
+          currentBytes = params.otherFilesBytes;
+          fileWrittenBytes = 0;
+        }
+        this.stage = COPY_STAGE_READ;
+        try {
+          const downloadOptions: ResumableDownloadOptions = {
+            onProgress: (deltaBytes: number): void => {
+              currentBytes += deltaBytes;
+              if (!params.supportsChunkResume) {
+                fileWrittenBytes += deltaBytes;
+                const shouldFlush: boolean = fileWrittenBytes - lastFlushBytes >= SEQUENTIAL_FLUSH_INTERVAL_BYTES;
+                const now: number = Date.now();
+                if (shouldFlush || now - lastSeqReportMs >= 500) {
+                  lastSeqReportMs = now;
+                  if (shouldFlush) {
+                    lastFlushBytes = fileWrittenBytes;
+                  }
+                  params.onSequentialProgress?.(fileWrittenBytes, shouldFlush);
+                }
+              }
+              this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+            },
+            isCancelled: (): boolean => this.isStopped(),
+            isPaused: (): boolean => !this.cancelled && this.paused,
+            expectedSize: params.expectedSize,
+            completedChunks: isParallelHttp ? effectiveCompletedChunks : undefined,
+            onChunkCompleted: isParallelHttp ? params.onChunkCompleted : undefined,
+            onRangeFallbackReset: isParallelHttp ? (): void => {
+              currentBytes = params.otherFilesBytes;
+              params.onRangeFallbackReset?.();
+              this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+            } : undefined,
+            resumeOffset: !params.supportsChunkResume && existingSize > 0 ? existingSize : undefined,
+            sequentialOnly: !params.supportsChunkResume ? true : undefined
+          };
+          streamed = await params.source.downloadToFd(params.session, params.remotePath, output.fd, downloadOptions);
+        } catch (error) {
+          const stopped: Error | undefined = this.mapStopError(error as Object);
+          if (stopped !== undefined) throw stopped;
+          throw error as Error;
+        }
+        if (streamed !== undefined) {
+          if (streamed < 0 || (params.expectedSize !== undefined && streamed !== params.expectedSize)) {
+            throw new Error('NETWORK_COPY_RANGE');
+          }
+          currentBytes = params.otherFilesBytes + streamed;
+          fileWrittenBytes = streamed;
+          this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+        }
+      }
+      if (streamed === undefined) {
+        this.stage = COPY_STAGE_OPEN_SRC;
+        const file = await params.source.open(params.session, params.remotePath);
+        try {
+          let startOffset: number = Math.min(existingSize, Math.max(0, Math.floor(params.initialFileBytes)));
+          if (file.size > 0 && startOffset > file.size) {
+            await fs.truncate(output.fd, 0).catch((): void => {});
+            startOffset = 0;
+          } else if (existingSize > startOffset) {
+            await fs.truncate(output.fd, startOffset);
+          }
+          fileWrittenBytes = startOffset;
+          if (!isParallelHttp) {
+            currentBytes = params.otherFilesBytes + startOffset;
+            this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+          }
+          const chunkSize: number = 1024 * 1024;
+          let nextOffset: number = startOffset;
+          let writeOffset: number = startOffset;
+          let lastFlushOffset: number = startOffset;
+          let lastReadSeqReportMs: number = 0;
+          let pendingRead: Promise<ArrayBuffer> | undefined;
+          let pendingLength: number = 0;
+          if (nextOffset < file.size) {
+            pendingLength = Math.min(chunkSize, file.size - nextOffset);
+            this.stage = COPY_STAGE_READ;
+            pendingRead = params.source.readAt(file, { offset: nextOffset, length: pendingLength });
+            nextOffset += pendingLength;
+          }
+          while (pendingRead !== undefined) {
+            if (this.isStopped()) {
+              await pendingRead.catch((): void => {});
+              throw new Error(this.cancelled ? 'NETWORK_COPY_CANCELLED' : 'NETWORK_COPY_PAUSED');
+            }
+            this.stage = COPY_STAGE_READ;
+            const length: number = pendingLength;
+            const buffer: ArrayBuffer = await pendingRead;
+            if (buffer.byteLength !== length) throw new Error('NETWORK_COPY_RANGE');
+            if (nextOffset < file.size && !this.isStopped()) {
+              pendingLength = Math.min(chunkSize, file.size - nextOffset);
+              pendingRead = params.source.readAt(file, { offset: nextOffset, length: pendingLength });
+              nextOffset += pendingLength;
+            } else {
+              pendingRead = undefined;
+              pendingLength = 0;
+            }
+            try {
+              for (let written: number = 0; written < length;) {
+                this.stage = COPY_STAGE_WRITE;
+                const slice: ArrayBuffer = written === 0 ? buffer : buffer.slice(written);
+                const n: number = await fs.write(output.fd, slice, { offset: writeOffset + written });
+                if (n <= 0) throw new Error('NETWORK_COPY_WRITE');
+                written += n;
+              }
+            } catch (writeError) {
+              if (pendingRead !== undefined) {
+                await pendingRead.catch((): void => {});
+              }
+              throw writeError as Error;
+            }
+            writeOffset += length;
+            fileWrittenBytes = writeOffset;
+            currentBytes = params.otherFilesBytes + writeOffset;
+            if (!params.supportsChunkResume) {
+              let shouldFlush: boolean = false;
+              if (writeOffset - lastFlushOffset >= SEQUENTIAL_FLUSH_INTERVAL_BYTES) {
+                lastFlushOffset = writeOffset;
+                shouldFlush = true;
+              }
+              const now: number = Date.now();
+              if (shouldFlush || now - lastReadSeqReportMs >= 500) {
+                lastReadSeqReportMs = now;
+                params.onSequentialProgress?.(writeOffset, shouldFlush);
+              }
+            }
+            this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+          }
+          if (file.size > 0 && writeOffset !== file.size) {
+            throw new Error('NETWORK_COPY_RANGE');
+          }
+          if (file.size === 0 || writeOffset === file.size) {
+            currentBytes = params.otherFilesBytes + file.size;
+          }
+        } finally {
+          await params.source.close(file);
+        }
+      }
+      await fs.close(output);
+      shouldClose = false;
+      this.check();
+      if (await fs.access(params.targetPath)) {
+        throw new Error('NETWORK_COPY_TARGET_EXISTS');
+      }
+      this.stage = COPY_STAGE_RENAME;
+      await fs.rename(params.partPath, params.targetPath);
+      return currentBytes;
+    } catch (error) {
+      if (shouldClose) {
+        await fs.close(output).catch((): void => {});
+      }
+      const stopped: Error | undefined = this.mapStopError(error as Object);
+      if (stopped !== undefined) {
+        if (stopped.message === 'NETWORK_COPY_CANCELLED') {
+          await fs.unlink(params.partPath).catch((): void => {});
+        } else if (!params.supportsChunkResume) {
+          try {
+            const partStat: fs.Stat = await fs.stat(params.partPath);
+            const statSize: number = Number.isFinite(partStat.size) && partStat.size > 0 ? Math.floor(partStat.size) : 0;
+            params.onSequentialProgress?.(Math.min(statSize, fileWrittenBytes), true);
+          } catch (_) {}
+        }
+        throw stopped;
+      }
+      // Keep the .part file on transient errors so the user can retry from the saved offset/bitmap.
+      if (!params.supportsChunkResume) {
+        try {
+          const partStat: fs.Stat = await fs.stat(params.partPath);
+          const statSize: number = Number.isFinite(partStat.size) && partStat.size > 0 ? Math.floor(partStat.size) : 0;
+          params.onSequentialProgress?.(Math.min(statSize, fileWrittenBytes), true);
+        } catch (_) {}
+      }
+      const message: string = error instanceof Error ? error.message : '';
+      if (message !== 'NETWORK_COPY_TARGET_EXISTS') {
+        recordCopyFailure(this.stage, error as Object);
+      }
+      if (this.stage === COPY_STAGE_OPEN_DST && (error as BusinessError).code === 13900001) {
+        throw new Error('FOLDER_WRITE_BLOCKED');
+      }
+      throw error as Error;
+    }
+  }
+
+  async copyStreamResumable(params: ResumableStreamCopyParams): Promise<number> {
+    await this.ready;
+    this.check();
+    let currentBytes: number = params.otherFilesBytes + params.initialFileBytes;
+    let fileWrittenBytes: number = params.initialFileBytes;
+    let lastFlushBytes: number = params.initialFileBytes;
+    let lastSeqReportMs: number = 0;
+    this.stage = COPY_STAGE_OPEN_DST;
+    let output: fs.File;
+    try {
+      output = await fs.open(params.partPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+    } catch (error) {
+      const stopped: Error | undefined = this.mapStopError(error as Object);
+      if (stopped !== undefined) throw stopped;
+      recordCopyFailure(this.stage, error as Object);
+      if ((error as BusinessError).code === 13900001) {
+        throw new Error('FOLDER_WRITE_BLOCKED');
+      }
+      throw error as Error;
+    }
+    const isParallelHttp: boolean = params.expectedSize !== undefined && params.expectedSize >= HTTP_PARALLEL_MIN_BYTES;
+    let existingSize: number = 0;
+    try {
+      const stat: fs.Stat = await fs.stat(params.partPath);
+      if (Number.isFinite(stat.size) && stat.size > 0) {
+        existingSize = Math.floor(stat.size);
+      }
+    } catch (_) {
+      existingSize = 0;
+    }
+    if (!isParallelHttp && existingSize > 0) {
+      await fs.truncate(output.fd, 0).catch((): void => {});
+      existingSize = 0;
+      currentBytes = params.otherFilesBytes;
+    } else if (params.expectedSize !== undefined && params.expectedSize > 0 && existingSize > params.expectedSize) {
+      await fs.truncate(output.fd, 0).catch((): void => {});
+      existingSize = 0;
+      currentBytes = params.otherFilesBytes;
+    }
+    let effectiveCompletedChunks: ReadonlySet<number> = params.completedChunks;
+    if (isParallelHttp && effectiveCompletedChunks.size > 0 && existingSize === 0) {
+      effectiveCompletedChunks = new Set<number>();
+      currentBytes = params.otherFilesBytes;
+      params.onRangeFallbackReset?.();
+    }
+    let shouldClose: boolean = true;
+    try {
+      this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+      this.stage = COPY_STAGE_READ;
+      const streamed: number = await params.download(
+        output.fd,
+        (deltaBytes: number): void => {
+          currentBytes += deltaBytes;
+          this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+        },
+        (): boolean => this.isStopped(),
+        params.expectedSize,
+        effectiveCompletedChunks,
+        isParallelHttp ? params.onChunkCompleted : undefined,
+        isParallelHttp ? (): void => {
+          currentBytes = params.otherFilesBytes;
+          params.onRangeFallbackReset?.();
+          this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+        } : undefined
+      );
+      if (params.expectedSize !== undefined && params.expectedSize > 0 && streamed !== params.expectedSize) {
+        throw new Error('NETWORK_COPY_RANGE');
+      }
+      if (streamed >= 0) {
+        currentBytes = params.otherFilesBytes + streamed;
+        this.report({ name: params.displayName, index: params.index, count: params.count, bytes: currentBytes, total: params.total });
+      }
+      await fs.close(output);
+      shouldClose = false;
+      this.check();
+      if (await fs.access(params.targetPath)) {
+        throw new Error('MEDIA_SERVER_FILE_EXISTS');
+      }
+      this.stage = COPY_STAGE_RENAME;
+      await fs.rename(params.partPath, params.targetPath);
+      return currentBytes;
+    } catch (error) {
+      if (shouldClose) {
+        await fs.close(output).catch((): void => {});
+      }
+      const stopped: Error | undefined = this.mapStopError(error as Object);
+      if (stopped !== undefined) {
+        if (stopped.message === 'NETWORK_COPY_CANCELLED') {
+          await fs.unlink(params.partPath).catch((): void => {});
+        }
+        throw stopped;
+      }
+      const message: string = error instanceof Error ? error.message : '';
+      if (message !== 'MEDIA_SERVER_FILE_EXISTS') {
+        recordCopyFailure(this.stage, error as Object);
+      }
+      if (this.stage === COPY_STAGE_OPEN_DST && (error as BusinessError).code === 13900001) {
+        throw new Error('FOLDER_WRITE_BLOCKED');
+      }
+      throw error as Error;
+    }
   }
 
   async run(source: ReadOnlyNetworkSource, session: ReadOnlyNetworkSession, path: string, name: string,

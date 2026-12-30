@@ -454,7 +454,6 @@ export struct PosterTile {
       if (e.type === TouchType.Down) this.tapping = true;
       else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.tapping = false;
     })
-    .onVisibleAreaChange([0.01], (visible: boolean): void => { if (visible) this.onVisible(); })
     .focusable(true)
     .hoverEffect(HoverEffect.Highlight)
     .onClick(() => this.onTap())

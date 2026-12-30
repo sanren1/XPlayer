@@ -11,6 +11,7 @@ import {
   BangumiEpisodeItem,
   BangumiSubjectDetail,
   BangumiSubjectResult,
+  normalizeMediaTitle,
   parseBangumiCalendar,
   parseBangumiEpisodes,
   parseBangumiSearchSubjects,
@@ -293,7 +294,7 @@ function isValidCachedDays(rawDays: Object | undefined): Array<BangumiCalendarDa
   return out.length > 0 ? out : undefined;
 }
 
-async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalendarDay> | undefined> {
+async function readCalendarCacheDays(cacheDir: string, ignoreTtl: boolean): Promise<Array<BangumiCalendarDay> | undefined> {
   if (cacheDir.length === 0) return undefined;
   const target: string = `${cacheDir}/${CALENDAR_CACHE_FILE}`;
   try {
@@ -302,10 +303,12 @@ async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalenda
     const parsed: Object = JSON.parse(text) as Object;
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
     const env: Record<string, Object> = parsed as Record<string, Object>;
-    const savedAtMs: Object | undefined = env['savedAtMs'];
-    if (typeof savedAtMs !== 'number') return undefined;
-    const age: number = Date.now() - savedAtMs;
-    if (!Number.isFinite(age) || age < 0 || age >= CALENDAR_CACHE_TTL_MS) return undefined;
+    if (!ignoreTtl) {
+      const savedAtMs: Object | undefined = env['savedAtMs'];
+      if (typeof savedAtMs !== 'number') return undefined;
+      const age: number = Date.now() - savedAtMs;
+      if (!Number.isFinite(age) || age < 0 || age >= CALENDAR_CACHE_TTL_MS) return undefined;
+    }
     const cachedDays: Array<BangumiCalendarDay> | undefined = isValidCachedDays(env['days']);
     if (cachedDays !== undefined) return cachedDays;
     const raw: Object | undefined = env['raw'];
@@ -315,6 +318,58 @@ async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalenda
   } catch (_) {
     return undefined;
   }
+}
+
+async function readCalendarCache(cacheDir: string): Promise<Array<BangumiCalendarDay> | undefined> {
+  return readCalendarCacheDays(cacheDir, false);
+}
+
+function matchesCalendarTitle(entry: BangumiCalendarEntry, wantedNorm: string): boolean {
+  if (wantedNorm.length === 0) return false;
+  const n1: string = entry.nameCn.length > 0 ? normalizeMediaTitle(entry.nameCn) : '';
+  const n2: string = entry.name.length > 0 ? normalizeMediaTitle(entry.name) : '';
+  return (n1.length > 0 && n1 === wantedNorm) || (n2.length > 0 && n2 === wantedNorm);
+}
+
+/** Reads the local calendar disk cache (ignoring TTL) to recover poster/rating/airDate by bangumiId or normalized title. */
+export async function lookupCachedBangumiCalendarEntry(
+  cacheDir: string,
+  bangumiId?: number,
+  title?: string
+): Promise<BangumiCalendarEntry | undefined> {
+  const days: Array<BangumiCalendarDay> | undefined = await readCalendarCacheDays(cacheDir, true);
+  if (days === undefined || days.length === 0) return undefined;
+  const validId: number | undefined = bangumiId !== undefined && Number.isInteger(bangumiId) && bangumiId > 0
+    ? Math.trunc(bangumiId)
+    : undefined;
+  const wantedNorm: string = title !== undefined ? normalizeMediaTitle(title) : '';
+  let idFallback: BangumiCalendarEntry | undefined = undefined;
+  if (validId !== undefined) {
+    for (let i: number = 0; i < days.length; i++) {
+      const items: Array<BangumiCalendarEntry> = days[i].items;
+      for (let j: number = 0; j < items.length; j++) {
+        const entry: BangumiCalendarEntry = items[j];
+        if (entry.id !== validId) continue;
+        if (wantedNorm.length === 0 || matchesCalendarTitle(entry, wantedNorm)) {
+          return entry;
+        }
+        if (idFallback === undefined) {
+          idFallback = entry;
+        }
+      }
+    }
+  }
+  if (wantedNorm.length > 0) {
+    for (let i: number = 0; i < days.length; i++) {
+      const items: Array<BangumiCalendarEntry> = days[i].items;
+      for (let j: number = 0; j < items.length; j++) {
+        if (matchesCalendarTitle(items[j], wantedNorm)) {
+          return items[j];
+        }
+      }
+    }
+  }
+  return idFallback;
 }
 
 async function writeCalendarCache(

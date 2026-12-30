@@ -1,6 +1,5 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import torrentNapi from 'libxplayer_torrent.so';
 import type { BtProgressEntry } from './UnifiedContinueModel';
 
 const STORE: string = 'xplayer-bt-progress';
@@ -35,15 +34,7 @@ export class BtProgressStore {
   async loadAll(): Promise<Array<BtProgressEntry>> {
     await writeTail;
     const storage: preferences.Preferences = await preferences.getPreferences(this.context, STORE);
-    const list: Array<BtProgressEntry> = await this.records(storage);
-    if (list.length > 0) {
-      try {
-        torrentNapi.initSession(this.context.cacheDir);
-      } catch (_) {
-        // Silent DHT warmup is best-effort when direct network is unavailable.
-      }
-    }
-    return list;
+    return await this.records(storage);
   }
 
   write(entry: BtProgressEntry): Promise<void> {

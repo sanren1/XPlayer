@@ -109,6 +109,7 @@ function selection() {
     transferBlocksFileAction: () => false, childViewCache: new Map(), deleted, refreshes: 0,
     getUIContext() { return { showAlertDialog: dialog => { this.dialog = dialog; } }; },
     async deleteTarget(path) { deleted.push(path); }, async onDeleted() {}, toast() {},
+    syncVideoRowStates() {},
     onFilesChanged() { this.refreshes++; }, exitSelection() { this.selectionMode = false; }
   });
 }

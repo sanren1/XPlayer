@@ -43,6 +43,7 @@ import {
 } from '../../media/BtRssModel';
 import { BtEndpoints, BtSearchResult, BtSourceService } from '../../media/BtSourceService';
 import { BtSourceCategory, BtSourceRule } from '../../media/BtSubscriptionModel';
+import { VodSourceService, VodWebSearchResult, VodWebSourceMatchGroup } from '../../media/VodSourceService';
 import { BtSourceInput, BtStreamPlayback, BtStreamSession, formatBtErrorMessage, trimBtStreamCache } from '../../media/BtStreamSession';
 import { matchBtSelectedFiles, sanitizeTorrentFileName } from '../../media/BtStreamModel';
 import { displayNameFromUri, LocalFolderRepository, PickedLocalFolder } from '../../media/LocalFolderRepository';
@@ -97,6 +98,15 @@ interface BtResolutionFilterOption {
   readonly count: number;
 }
 
+interface VodWebFallbackHit {
+  readonly key: string;
+  readonly sourceId: string;
+  readonly sourceName: string;
+  readonly title: string;
+  readonly detailUrl: string;
+  readonly category: BtSourceCategory;
+}
+
 interface DiscoveryStatusOption {
   readonly key: DiscoveryStatusFilter;
   readonly label: string;
@@ -116,6 +126,118 @@ interface DiscoveryTabCacheEntry {
   lastLoadedGenreId: number;
   lastLoadedSortMode: DiscoverySortMode;
   boardKey: string;
+}
+
+interface DiscoveryWorkRow {
+  readonly work: DiscoveryWorkItem;
+  watchStatus: WatchMarkStatus | undefined;
+}
+
+class DiscoveryWorkDataSource implements IDataSource {
+  private rows: Array<DiscoveryWorkRow> = [];
+  private readonly indexByKey: Map<string, number> = new Map<string, number>();
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.rows.length; }
+  getData(index: number): DiscoveryWorkRow { return this.rows[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setItems(items: ReadonlyArray<DiscoveryWorkItem>, watchStatusOf: (key: string) => WatchMarkStatus | undefined): void {
+    const prevLen: number = this.rows.length;
+    if (prevLen === items.length) {
+      let changedCount: number = 0;
+      let lastChangedIdx: number = -1;
+      let structuralChange: boolean = false;
+      for (let i: number = 0; i < items.length; i++) {
+        const prev: DiscoveryWorkRow = this.rows[i];
+        const nextWork: DiscoveryWorkItem = items[i];
+        if (prev.work.key !== nextWork.key) {
+          structuralChange = true;
+          break;
+        }
+        const nextStatus: WatchMarkStatus | undefined = watchStatusOf(nextWork.key);
+        if (prev.work !== nextWork || prev.watchStatus !== nextStatus) {
+          changedCount += 1;
+          lastChangedIdx = i;
+        }
+      }
+      if (!structuralChange && changedCount === 0) return;
+      if (!structuralChange && changedCount === 1 && lastChangedIdx >= 0) {
+        const w: DiscoveryWorkItem = items[lastChangedIdx];
+        this.rows[lastChangedIdx] = { work: w, watchStatus: watchStatusOf(w.key) };
+        this.notifyDataChange(lastChangedIdx);
+        return;
+      }
+    } else if (prevLen > 0 && items.length > prevLen) {
+      let prefixMatches: boolean = true;
+      for (let i: number = 0; i < prevLen; i++) {
+        const prev: DiscoveryWorkRow = this.rows[i];
+        const nextWork: DiscoveryWorkItem = items[i];
+        if (prev.work.key !== nextWork.key || prev.work !== nextWork ||
+          prev.watchStatus !== watchStatusOf(nextWork.key)) {
+          prefixMatches = false;
+          break;
+        }
+      }
+      if (prefixMatches) {
+        for (let i: number = prevLen; i < items.length; i++) {
+          const w: DiscoveryWorkItem = items[i];
+          this.rows.push({ work: w, watchStatus: watchStatusOf(w.key) });
+          this.indexByKey.set(w.key, i);
+          this.notifyDataAdd(i);
+        }
+        return;
+      }
+    }
+    const nextRows: Array<DiscoveryWorkRow> = new Array<DiscoveryWorkRow>(items.length);
+    this.indexByKey.clear();
+    for (let i: number = 0; i < items.length; i++) {
+      const w: DiscoveryWorkItem = items[i];
+      nextRows[i] = { work: w, watchStatus: watchStatusOf(w.key) };
+      this.indexByKey.set(w.key, i);
+    }
+    this.rows = nextRows;
+    this.notifyDataReload();
+  }
+
+  refreshWatchMarks(watchStatusOf: (key: string) => WatchMarkStatus | undefined): void {
+    for (let i: number = 0; i < this.rows.length; i++) {
+      const row: DiscoveryWorkRow = this.rows[i];
+      const nextStatus: WatchMarkStatus | undefined = watchStatusOf(row.work.key);
+      if (row.watchStatus !== nextStatus) {
+        this.rows[i] = { work: row.work, watchStatus: nextStatus };
+        this.notifyDataChange(i);
+      }
+    }
+  }
+
+  notifyWatchMarkForKey(key: string, nextStatus: WatchMarkStatus | undefined): void {
+    const idx: number | undefined = this.indexByKey.get(key);
+    if (idx === undefined) return;
+    const row: DiscoveryWorkRow = this.rows[idx];
+    if (row.watchStatus === nextStatus) return;
+    this.rows[idx] = { work: row.work, watchStatus: nextStatus };
+    this.notifyDataChange(idx);
+  }
+
+  private notifyDataReload(): void {
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+
+  private notifyDataAdd(index: number): void {
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataAdd(index);
+    });
+  }
+
+  private notifyDataChange(index: number): void {
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataChange(index);
+    });
+  }
 }
 
 function tabOrder(tab: AggregateTab): number {
@@ -343,6 +465,10 @@ export struct BtBrowseContent {
   @State private calendarDays: Array<BangumiCalendarDay> = [];
   @State private discoveryItems: Array<DiscoveryWorkItem> = [];
   @State private ownedFileHits: Array<OwnedMediaMatch> = [];
+  @State private webSearchHits: Array<VodWebFallbackHit> = [];
+  @State private webSearchLoading: boolean = false;
+  @State private webSearchProgressText: string = '';
+  @State private webPendingHttpCount: number = 0;
   @State private discoveryLoading: boolean = false;
   @State private discoveryPage: number = 1;
   @State private discoveryLoadingMore: boolean = false;
@@ -382,6 +508,12 @@ export struct BtBrowseContent {
   private btListOriginOffset: number | undefined = undefined;
   private rawDiscoveryItems: Array<TmdbDiscoveryItem> = [];
   private readonly discoveryScrollers: Array<Scroller> = [new Scroller(), new Scroller()];
+  private readonly discoveryDataSources: Array<DiscoveryWorkDataSource> = [
+    new DiscoveryWorkDataSource(),
+    new DiscoveryWorkDataSource()
+  ];
+  private discoveryGridWidthVp: number = 0;
+  private discoveryWatchMarkVersion: number = 0;
   private readonly btListScroller: Scroller = new Scroller();
   private holdOutgoingInActiveSlot: boolean = false;
   private deferredLoadingTimer: number = -1;
@@ -415,16 +547,31 @@ export struct BtBrowseContent {
   private cachedDiscoveryRef: Array<DiscoveryWorkItem> | undefined = undefined;
   private cachedDiscoveryKey: string = '';
   private cachedDiscoveryList: Array<DiscoveryWorkItem> = [];
+  private cachedSourcesRef: Array<BtResourceItem> | undefined = undefined;
+  private cachedSourcesRulesRef: Array<BtSourceRule> | undefined = undefined;
+  private cachedSourcesKey: string = '';
+  private cachedSourcesList: Array<BtSourceFilterOption> = [];
+  private cachedResRef: Array<BtResourceItem> | undefined = undefined;
+  private cachedResSitesKey: string = '';
+  private cachedResList: Array<BtResolutionFilterOption> = [];
   private readonly discoveryBoardCache: Map<string, DiscoveryTabCacheEntry> = new Map<string, DiscoveryTabCacheEntry>();
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
 
   aboutToAppear(): void {
     this.alive = true;
-    this.watchMarkVersion = this.globalWatchMarkVersion;
+    this.discoveryWatchMarkVersion = this.globalWatchMarkVersion;
     this.barHeight = this.topInset + Tokens.space3 + (this.narrow ? HEADER_VP * 2 + Tokens.space2 : HEADER_VP) + 48;
     const cacheDir: string = this.context().cacheDir;
     void ensureWatchMarksLoaded(this.context()).then((v: number): void => {
-      if (this.alive) this.watchMarkVersion = v;
+      if (!this.alive) return;
+      this.discoveryWatchMarkVersion = v;
+      if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
+        this.syncActiveDiscoveryDataSource();
+      } else {
+        this.discoveryDataSources[this.activeSlot].refreshWatchMarks(
+          (key: string): WatchMarkStatus | undefined => peekWatchMark(key)
+        );
+      }
     }).catch((): void => {});
     this.initSessionTimer = setTimeout((): void => {
       this.initSessionTimer = -1;
@@ -541,7 +688,14 @@ export struct BtBrowseContent {
   }
 
   private onGlobalWatchMarkChanged(): void {
-    this.watchMarkVersion = this.globalWatchMarkVersion;
+    this.discoveryWatchMarkVersion = this.globalWatchMarkVersion;
+    if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
+      this.syncActiveDiscoveryDataSource();
+    } else {
+      this.discoveryDataSources[this.activeSlot].refreshWatchMarks(
+        (key: string): WatchMarkStatus | undefined => peekWatchMark(key)
+      );
+    }
   }
 
   private async updateWorkWatchMark(work: DiscoveryWorkItem, status: WatchMarkStatus | undefined): Promise<void> {
@@ -550,13 +704,41 @@ export struct BtBrowseContent {
         ? await clearWatchMark(this.context(), work.key)
         : await setWatchMark(this.context(), work, status);
       if (this.alive) {
-        this.watchMarkVersion = nextVersion;
+        this.discoveryWatchMarkVersion = nextVersion;
+        if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
+          this.syncActiveDiscoveryDataSource();
+        } else {
+          this.discoveryDataSources[this.activeSlot].notifyWatchMarkForKey(work.key, status);
+        }
       }
     } catch (_) {
       if (this.alive) {
         this.getUIContext().getPromptAction().showToast({ message: '保存标记失败' });
       }
     }
+  }
+
+  private discoveryColumns(): number {
+    const w: number = this.discoveryGridWidthVp;
+    if (w > 0) {
+      if (w < 720) return 3;
+      if (w < 960) return 4;
+      if (w < 1200) return 5;
+      return 6;
+    }
+    return this.narrow ? 3 : 5;
+  }
+
+  private syncDiscoverySlotDataSource(slot: number): void {
+    const items: Array<DiscoveryWorkItem> = this.slotItems(slot);
+    this.discoveryDataSources[slot].setItems(
+      items,
+      (key: string): WatchMarkStatus | undefined => peekWatchMark(key)
+    );
+  }
+
+  private syncActiveDiscoveryDataSource(): void {
+    this.syncDiscoverySlotDataSource(this.activeSlot);
   }
 
   private isPagedDiscoveryBoard(): boolean {
@@ -642,6 +824,7 @@ export struct BtBrowseContent {
     this.discoveryLoading = false;
     this.discoveryLoadingMore = false;
     this.failures = [];
+    this.syncActiveDiscoveryDataSource();
   }
 
   private scrollContentToTop(): void {
@@ -655,9 +838,12 @@ export struct BtBrowseContent {
 
   private beginDiscoveryCrossFade(direction: number, frozenOutgoing?: Array<DiscoveryWorkItem>): void {
     this.transitionDir = direction >= 0 ? 1 : -1;
+    const prevSlot: number = this.activeSlot;
     this.outgoingItems = frozenOutgoing !== undefined ? frozenOutgoing : this.displayedDiscoveryItems().slice();
-    const nextSlot: number = this.activeSlot === 0 ? 1 : 0;
+    this.syncDiscoverySlotDataSource(prevSlot);
+    const nextSlot: number = prevSlot === 0 ? 1 : 0;
     this.activeSlot = nextSlot;
+    this.syncDiscoverySlotDataSource(nextSlot);
     try {
       this.discoveryScrollers[nextSlot].scrollTo({ xOffset: 0, yOffset: 0, animation: false });
     } catch (_) {}
@@ -705,6 +891,10 @@ export struct BtBrowseContent {
     this.lastLoadedGenreId = 0;
     this.lastLoadedSortMode = 'default';
     this.ownedFileHits = [];
+    this.webSearchHits = [];
+    this.webSearchLoading = false;
+    this.webSearchProgressText = '';
+    this.webPendingHttpCount = 0;
     this.filterOpen = false;
     this.selectedSites = [];
     this.selectedResolutions = [];
@@ -736,6 +926,7 @@ export struct BtBrowseContent {
       if (!wasBtMode && prevItems.length > 0) {
         this.outgoingItems = prevItems;
         this.holdOutgoingInActiveSlot = true;
+        this.syncActiveDiscoveryDataSource();
         this.discoveryLoading = false;
         this.discoveryLoadingMore = false;
         this.transitionDir = direction >= 0 ? 1 : -1;
@@ -747,6 +938,7 @@ export struct BtBrowseContent {
       }
       this.rawDiscoveryItems = [];
       this.discoveryItems = [];
+      this.syncActiveDiscoveryDataSource();
       this.discoveryPage = 1;
       this.discoveryHasMore = false;
       this.discoveryLoading = true;
@@ -790,6 +982,10 @@ export struct BtBrowseContent {
     if (value.trim().length === 0 && this.activeSearchTerm.length > 0) {
       this.activeSearchTerm = '';
       this.ownedFileHits = [];
+      this.webSearchHits = [];
+      this.webSearchLoading = false;
+      this.webSearchProgressText = '';
+      this.webPendingHttpCount = 0;
       this.resetSubBarScroll();
       void this.loadActiveTab();
     }
@@ -812,6 +1008,7 @@ export struct BtBrowseContent {
     if (hasPendingCrossFade && prevItems.length > 0) {
       this.outgoingItems = prevItems;
       this.holdOutgoingInActiveSlot = true;
+      this.syncActiveDiscoveryDataSource();
       this.discoveryLoading = false;
       this.deferredLoadingTimer = setTimeout((): void => {
         this.deferredLoadingTimer = -1;
@@ -840,6 +1037,8 @@ export struct BtBrowseContent {
           this.holdOutgoingInActiveSlot = false;
           if (hasPendingCrossFade) {
             this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+          } else {
+            this.syncActiveDiscoveryDataSource();
           }
         } else {
           if (this.calendarDays.length === 0) {
@@ -856,6 +1055,8 @@ export struct BtBrowseContent {
           this.holdOutgoingInActiveSlot = false;
           if (hasPendingCrossFade) {
             this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+          } else {
+            this.syncActiveDiscoveryDataSource();
           }
         }
         return;
@@ -872,6 +1073,8 @@ export struct BtBrowseContent {
         this.holdOutgoingInActiveSlot = false;
         if (hasPendingCrossFade) {
           this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+        } else {
+          this.syncActiveDiscoveryDataSource();
         }
         return;
       }
@@ -950,6 +1153,8 @@ export struct BtBrowseContent {
       this.holdOutgoingInActiveSlot = false;
       if (hasPendingCrossFade) {
         this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+      } else {
+        this.syncActiveDiscoveryDataSource();
       }
     } catch (_) {
       if (this.alive && this.discoveryQueryId === id) {
@@ -963,6 +1168,8 @@ export struct BtBrowseContent {
         this.holdOutgoingInActiveSlot = false;
         if (hasPendingCrossFade) {
           this.beginDiscoveryCrossFade(crossFadeDir, prevItems);
+        } else {
+          this.syncActiveDiscoveryDataSource();
         }
       }
     } finally {
@@ -1047,6 +1254,7 @@ export struct BtBrowseContent {
         this.rawDiscoveryItems = merged;
         this.discoveryItems = merged.map((row: TmdbDiscoveryItem): DiscoveryWorkItem => tmdbItemToWorkItem(row));
         this.discoveryPage = nextPage;
+        this.syncActiveDiscoveryDataSource();
         if (merged.length === prevRawCount) {
           this.discoveryHasMore = false;
           return;
@@ -1178,10 +1386,12 @@ export struct BtBrowseContent {
     if (returningFromWatchlist && this.usesServerGenreFilter() &&
       (this.selectedGenreId !== this.lastLoadedGenreId || this.discoverySortMode !== this.lastLoadedSortMode)) {
       this.resetSubBarScroll();
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {
         void this.loadDiscovery();
       });
     } else {
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {});
     }
   }
@@ -1193,10 +1403,12 @@ export struct BtBrowseContent {
     this.discoveryFilterOpen = false;
     if (shouldReloadServer) {
       this.resetSubBarScroll();
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {
         void this.loadDiscovery();
       });
     } else {
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {});
       if (this.needsNonAllGenreTopUp()) {
         void this.loadMoreDiscovery();
@@ -1211,10 +1423,12 @@ export struct BtBrowseContent {
     this.discoveryFilterOpen = false;
     if (shouldReloadServer) {
       this.resetSubBarScroll();
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {
         void this.loadDiscovery();
       });
     } else {
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {});
     }
   }
@@ -1223,6 +1437,7 @@ export struct BtBrowseContent {
     if (this.animeMinRating === minRating) return;
     this.animeMinRating = minRating;
     this.discoveryFilterOpen = false;
+    this.syncActiveDiscoveryDataSource();
     this.changeFilter((): void => {});
   }
 
@@ -1242,20 +1457,26 @@ export struct BtBrowseContent {
     this.discoveryFilterOpen = false;
     if (shouldReloadServer) {
       this.resetSubBarScroll();
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {
         void this.loadDiscovery();
       });
     } else {
+      this.syncActiveDiscoveryDataSource();
       this.changeFilter((): void => {});
     }
   }
 
   private displayedDiscoveryItems(): Array<DiscoveryWorkItem> {
-    const watchVersion: number = this.watchMarkVersion;
-    if (watchVersion >= 0 && (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched')) {
+    const watchVersion: number = this.discoveryWatchMarkVersion;
+    if (this.discoveryStatusFilter === 'want' || this.discoveryStatusFilter === 'watched') {
       if (this.activeTab === 'other') return [];
-      const marks: Array<DiscoveryWorkItem> = peekWatchMarksByCategory(this.activeTab, this.discoveryStatusFilter);
       const lowerTerm: string = this.activeSearchTerm.trim().toLowerCase();
+      const cacheKey: string = `wl|${this.activeTab}|${this.discoveryStatusFilter}|${watchVersion}|${lowerTerm}|${this.selectedGenreId}|${this.animeMinRating}|${this.discoverySortMode}`;
+      if (this.cachedDiscoveryRef === undefined && this.cachedDiscoveryKey === cacheKey) {
+        return this.cachedDiscoveryList;
+      }
+      const marks: Array<DiscoveryWorkItem> = peekWatchMarksByCategory(this.activeTab, this.discoveryStatusFilter);
       const filtered: Array<DiscoveryWorkItem> = marks.filter((work: DiscoveryWorkItem): boolean => {
         if (!this.matchesDiscoveryTerm(work, lowerTerm)) return false;
         if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.selectedGenreId > 0) {
@@ -1266,11 +1487,15 @@ export struct BtBrowseContent {
         }
         return true;
       });
-      if ((this.activeTab === 'tv' || this.activeTab === 'movie') && this.discoverySortMode === 'rating') {
-        return filtered.slice().sort((a: DiscoveryWorkItem, b: DiscoveryWorkItem): number =>
-          (b.rating ?? -1) - (a.rating ?? -1));
-      }
-      return filtered;
+      const result: Array<DiscoveryWorkItem> =
+        (this.activeTab === 'tv' || this.activeTab === 'movie') && this.discoverySortMode === 'rating'
+          ? filtered.slice().sort((a: DiscoveryWorkItem, b: DiscoveryWorkItem): number =>
+              (b.rating ?? -1) - (a.rating ?? -1))
+          : filtered;
+      this.cachedDiscoveryRef = undefined;
+      this.cachedDiscoveryKey = cacheKey;
+      this.cachedDiscoveryList = result;
+      return result;
     }
     const rawDiscovery: Array<DiscoveryWorkItem> = UIUtils.getTarget(this.discoveryItems);
     const serverSortedRating: boolean = this.usesServerGenreFilter() && this.discoverySortMode === 'rating' &&
@@ -1346,6 +1571,10 @@ export struct BtBrowseContent {
     this.failures = [];
     this.failedSiteIds = new Set<BtSiteId>();
     this.ownedFileHits = [];
+    this.webSearchHits = [];
+    this.webSearchLoading = false;
+    this.webSearchProgressText = '';
+    this.webPendingHttpCount = 0;
     const term: string = this.keyword.trim();
     const category: BtSourceCategory = this.currentBtCategory();
     this.searchProgress = term === '' ? '正在获取资源…' : '正在搜索资源…';
@@ -1353,6 +1582,62 @@ export struct BtBrowseContent {
       void searchOwnedFiles(this.context(), term, this.ownedSnapshot).then((hits: Array<OwnedMediaMatch>): void => {
         if (this.alive && this.queryId === id) this.ownedFileHits = hits;
       }).catch((): void => {});
+    }
+    if (term.length > 0) {
+      this.webSearchLoading = true;
+      const progressiveHits: Array<VodWebFallbackHit> = [];
+      const seenKeys: Set<string> = new Set<string>();
+      const appendGroupHits = (group: VodWebSourceMatchGroup): void => {
+        const limit: number = Math.min(group.candidates.length, 6);
+        for (let j: number = 0; j < limit; j++) {
+          const cand = group.candidates[j];
+          const key: string = `${group.rule.id}|${cand.detailUrl}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          progressiveHits.push({
+            key,
+            sourceId: group.rule.id,
+            sourceName: group.rule.name,
+            title: cand.title,
+            detailUrl: cand.detailUrl,
+            category
+          });
+        }
+      };
+      void VodSourceService.searchWebWorks(
+        term,
+        category,
+        this.context().cacheDir,
+        undefined,
+        undefined,
+        VodSourceService.getSessionAllowedHttpRuleIds(),
+        false,
+        (group: VodWebSourceMatchGroup): void => {
+          if (!this.alive || this.queryId !== id) return;
+          appendGroupHits(group);
+          this.webSearchHits = progressiveHits.slice();
+        },
+        (): boolean => !this.alive || this.queryId !== id,
+        (completed: number, total: number): void => {
+          if (!this.alive || this.queryId !== id) return;
+          this.webSearchProgressText = total > 0 ? `${completed}/${total}` : '';
+        }
+      )
+        .then((webResult: VodWebSearchResult): void => {
+          if (!this.alive || this.queryId !== id) return;
+          for (let i: number = 0; i < webResult.groups.length; i++) {
+            appendGroupHits(webResult.groups[i]);
+          }
+          this.webSearchHits = progressiveHits.slice();
+          this.webPendingHttpCount = webResult.pendingHttpRules.length;
+        })
+        .catch((): void => {})
+        .finally((): void => {
+          if (this.alive && this.queryId === id) {
+            this.webSearchLoading = false;
+            this.webSearchProgressText = '';
+          }
+        });
     }
     const endpoints: BtEndpoints = { mikanBaseUrl: this.mikanBaseUrl, dmhyBaseUrl: this.dmhyBaseUrl };
     try {
@@ -1647,10 +1932,18 @@ export struct BtBrowseContent {
   }
 
   private availableBtSources(): Array<BtSourceFilterOption> {
+    const rawItems: Array<BtResourceItem> = UIUtils.getTarget(this.items);
+    const rawSources: Array<BtSourceRule> = UIUtils.getTarget(this.sources);
+    const isEmptyKeyword: boolean = this.keyword.trim().length === 0;
+    const failedKey: string = Array.from(this.failedSiteIds).sort().join('\u0001');
+    const cacheKey: string = `${isEmptyKeyword ? '1' : '0'}|${failedKey}`;
+    if (this.cachedSourcesRef === rawItems && this.cachedSourcesRulesRef === rawSources &&
+      this.cachedSourcesKey === cacheKey) {
+      return this.cachedSourcesList;
+    }
     const merged: Array<BtMergedResourceItem> = this.mergedBtItems();
     const counts: Map<BtSiteId, number> = new Map<BtSiteId, number>();
     const names: Map<BtSiteId, string> = new Map<BtSiteId, string>();
-    const isEmptyKeyword: boolean = this.keyword.trim().length === 0;
     for (let i: number = 0; i < this.sources.length; i++) {
       names.set(this.sources[i].id, this.sources[i].name);
     }
@@ -1690,7 +1983,12 @@ export struct BtBrowseContent {
         ready.push({ id, name: names.get(id) ?? id, count, state: 'ready' });
       }
     });
-    return ready.concat(others);
+    const result: Array<BtSourceFilterOption> = ready.concat(others);
+    this.cachedSourcesRef = rawItems;
+    this.cachedSourcesRulesRef = rawSources;
+    this.cachedSourcesKey = cacheKey;
+    this.cachedSourcesList = result;
+    return result;
   }
 
   private siteFilteredBtItems(): Array<BtMergedResourceItem> {
@@ -1701,6 +1999,11 @@ export struct BtBrowseContent {
   }
 
   private availableBtResolutions(): Array<BtResolutionFilterOption> {
+    const rawItems: Array<BtResourceItem> = UIUtils.getTarget(this.items);
+    const sitesKey: string = this.selectedSites.join('\u0001');
+    if (this.cachedResRef === rawItems && this.cachedResSitesKey === sitesKey) {
+      return this.cachedResList;
+    }
     const subset: Array<BtMergedResourceItem> = this.siteFilteredBtItems();
     const counts: Map<string, number> = new Map<string, number>();
     for (let i: number = 0; i < subset.length; i++) {
@@ -1721,6 +2024,9 @@ export struct BtBrowseContent {
       if (rankDiff !== 0) return rankDiff;
       return a.label.localeCompare(b.label);
     });
+    this.cachedResRef = rawItems;
+    this.cachedResSitesKey = sitesKey;
+    this.cachedResList = out;
     return out;
   }
 
@@ -2152,7 +2458,6 @@ export struct BtBrowseContent {
       .width('100%')
       .opacity(this.subBarVisible ? 1 : 0)
       .translate({ y: this.subBarVisible ? 0 : -16 })
-      .scale({ x: this.subBarVisible ? 1 : 0.96, y: this.subBarVisible ? 1 : 0.96 })
       .animation({ duration: 260, curve: Curve.FastOutSlowIn })
       .hitTestBehavior(this.subBarVisible ? HitTestMode.Default : HitTestMode.None)
     }
@@ -2270,6 +2575,60 @@ export struct BtBrowseContent {
       .backgroundColor(Tokens.card)
       .borderRadius(Tokens.radiusL)
     }
+  }
+
+  private openWebFallbackHit(hit: VodWebFallbackHit): void {
+    const workCategory: 'anime' | 'tv' | 'movie' =
+      hit.category === 'movie' ? 'movie' : (hit.category === 'anime' ? 'anime' : 'tv');
+    const work: DiscoveryWorkItem = {
+      key: `web:${hit.key}`,
+      category: workCategory,
+      title: hit.title,
+      aliases: [hit.title]
+    };
+    openAggregateDetail(this.getUIContext(), {
+      work,
+      snapshot: this.ownedSnapshot,
+      settings: this.settings,
+      onPlayBt: this.onPlay,
+      vodCategory: hit.category,
+      initialDetailMode: 'online',
+      initialWebSourceId: hit.sourceId,
+      initialWebDetailUrl: hit.detailUrl
+    });
+  }
+
+  @Builder private webFallbackCard(hit: VodWebFallbackHit) {
+    Row({ space: Tokens.space3 }) {
+      SymbolGlyph($r('sys.symbol.play_circle_fill'))
+        .fontSize(20).fontColor([Tokens.accent])
+      Column({ space: 2 }) {
+        Text(hit.title)
+          .fontSize(Tokens.fontBody).fontColor(Tokens.text).fontWeight(FontWeight.Medium)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(hit.sourceName)
+          .fontSize(Tokens.fontCaption).fontColor(Tokens.accent)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      ImmersivePressSurface({
+        bgColor: Tokens.accentSoft,
+        radius: ACTION_PILL_HEIGHT / 2,
+        fixedHeight: 36,
+        a11yLabel: '查看在线源',
+        onTap: (): void => this.openWebFallbackHit(hit)
+      }) {
+        Row({ space: Tokens.space1 }) {
+          SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Tokens.accent])
+          Text('选线').fontColor(Tokens.accent).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
+        }.padding({ left: 12, right: 12 })
+      }
+    }
+    .width('100%')
+    .padding({ left: Tokens.space3, right: Tokens.space3, top: 10, bottom: 10 })
+    .backgroundColor(Tokens.card)
+    .borderRadius(Tokens.radiusL)
+    .alignItems(VerticalAlign.Center)
+    .onClick((): void => this.openWebFallbackHit(hit))
   }
 
   @Builder private ownedFileCard(match: OwnedMediaMatch) {
@@ -2528,15 +2887,19 @@ export struct BtBrowseContent {
   }
 
   @Builder private discoverySlotBody(slot: number) {
-    Scroll(this.discoveryScrollers[slot]) {
-      Column({ space: Tokens.space2 }) {
-        if (slot === this.activeSlot && this.discoveryLoading) {
+    Grid(this.discoveryScrollers[slot]) {
+      if (slot === this.activeSlot && this.discoveryLoading) {
+        GridItem() {
           Row({ space: Tokens.space2 }) {
             LoadingProgress().width(24).height(24).color(Tokens.accent)
             Text('正在加载…').fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary)
           }.width('100%').height(Tokens.touchMin).padding({ left: Tokens.space2 })
         }
-        if (slot === this.activeSlot && this.failures.length > 0 && !this.discoveryLoading) {
+        .columnStart(0)
+        .columnEnd(this.discoveryColumns() - 1)
+      }
+      if (slot === this.activeSlot && this.failures.length > 0 && !this.discoveryLoading) {
+        GridItem() {
           Row({ space: Tokens.space2 }) {
             SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor([Tokens.danger])
             Text(`${this.failures.join('、')}暂时无法连接`)
@@ -2547,36 +2910,36 @@ export struct BtBrowseContent {
           }.width('100%').padding({ left: Tokens.space3, right: Tokens.space2, top: 6, bottom: 6 })
             .backgroundColor(Tokens.card).borderRadius(Tokens.radiusS).alignItems(VerticalAlign.Center)
         }
-        if (this.slotItems(slot).length > 0) {
-          GridRow({
-            columns: 60,
-            gutter: { x: Tokens.space3, y: Tokens.space4 },
-            breakpoints: { value: ['480vp', '720vp', '960vp', '1200vp'], reference: BreakpointsReference.ComponentSize }
-          }) {
-            ForEach(this.slotItems(slot), (work: DiscoveryWorkItem) => {
-              GridCol({ span: { xs: 20, sm: 20, md: 15, lg: 12, xl: 10 } }) {
-                DiscoveryPosterCard({
-                  work,
-                  title: work.title,
-                  posterUrl: work.posterUrl,
-                  tmdbPosterPath: work.tmdbPosterPath,
-                  badge: this.badgeFor(work),
-                  resolveBadge: (): OwnedBadgeKind => this.badgeFor(work),
-                  resolveWatchStatus: (key: string): WatchMarkStatus | undefined => peekWatchMark(key),
-                  onSetWatchStatus: (target: DiscoveryWorkItem, status: WatchMarkStatus | undefined): void => {
-                    void this.updateWorkWatchMark(target, status);
-                  },
-                  rating: work.rating,
-                  year: work.year,
-                  resolvePoster: (path: string): Promise<string | undefined> => this.resolvePoster(path),
-                  resolveRemotePoster: (url: string): Promise<string | undefined> => this.resolveRemotePoster(url),
-                  peekPosterPath: (cacheKey: string): string | undefined => this.peekPosterPath(cacheKey),
-                  onTap: (): void => this.openWorkDetail(work)
-                })
-              }
-            }, (work: DiscoveryWorkItem): string => work.key)
-          }.width('100%')
-          if (slot === this.activeSlot && this.isPagedDiscoveryBoard() && this.discoveryHasMore && this.discoveryStatusFilter === 'all') {
+        .columnStart(0)
+        .columnEnd(this.discoveryColumns() - 1)
+      }
+      if (this.slotItems(slot).length > 0) {
+        LazyForEach(this.discoveryDataSources[slot], (row: DiscoveryWorkRow) => {
+          GridItem() {
+            DiscoveryPosterCard({
+              work: row.work,
+              title: row.work.title,
+              posterUrl: row.work.posterUrl,
+              tmdbPosterPath: row.work.tmdbPosterPath,
+              badge: this.badgeFor(row.work),
+              resolveBadge: (): OwnedBadgeKind => this.badgeFor(row.work),
+              watchStatus: row.watchStatus,
+              useWatchStatusProp: true,
+              resolveWatchStatus: (key: string): WatchMarkStatus | undefined => peekWatchMark(key),
+              onSetWatchStatus: (target: DiscoveryWorkItem, status: WatchMarkStatus | undefined): void => {
+                void this.updateWorkWatchMark(target, status);
+              },
+              rating: row.work.rating,
+              year: row.work.year,
+              resolvePoster: (path: string): Promise<string | undefined> => this.resolvePoster(path),
+              resolveRemotePoster: (url: string): Promise<string | undefined> => this.resolveRemotePoster(url),
+              peekPosterPath: (cacheKey: string): string | undefined => this.peekPosterPath(cacheKey),
+              onTap: (): void => this.openWorkDetail(row.work)
+            })
+          }
+        }, (row: DiscoveryWorkRow): string => `${row.work.key}:${row.watchStatus ?? ''}`)
+        if (slot === this.activeSlot && this.isPagedDiscoveryBoard() && this.discoveryHasMore && this.discoveryStatusFilter === 'all') {
+          GridItem() {
             Row() {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.space2 }) {
@@ -2598,7 +2961,11 @@ export struct BtBrowseContent {
             .justifyContent(FlexAlign.Center)
             .padding({ top: Tokens.space3, bottom: Tokens.space2 })
           }
-        } else if (slot === this.activeSlot && !this.discoveryLoading) {
+          .columnStart(0)
+          .columnEnd(this.discoveryColumns() - 1)
+        }
+      } else if (slot === this.activeSlot && !this.discoveryLoading) {
+        GridItem() {
           Column() {
             EmptyState({
               symbol: $r('sys.symbol.compass_circle_fill'),
@@ -2611,16 +2978,35 @@ export struct BtBrowseContent {
             })
           }.width('100%').constraintSize({ minHeight: 240 }).justifyContent(FlexAlign.Center)
         }
+        .columnStart(0)
+        .columnEnd(this.discoveryColumns() - 1)
       }
-      .width('100%')
-      .padding({
-        left: Tokens.space4,
-        right: Tokens.space4,
-        top: this.barHeight + Tokens.space2,
-        bottom: this.bottomInset + this.tabBarInset + Tokens.space4
-      })
     }
-    .width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+    .columnsTemplate('1fr '.repeat(this.discoveryColumns()).trim())
+    .columnsGap(Tokens.space3)
+    .rowsGap(Tokens.space4)
+    .cachedCount(2)
+    .clipContent(ContentClipMode.BOUNDARY)
+    .padding({
+      left: Tokens.space4,
+      right: Tokens.space4,
+      top: this.barHeight + Tokens.space2,
+      bottom: this.bottomInset + this.tabBarInset + Tokens.space4
+    })
+    .width('100%').height('100%').scrollBar(BarState.Off)
+    .onAreaChange((_old: Area, area: Area): void => {
+      const w: number = Number(area.width);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.discoveryGridWidthVp) >= 1) {
+        this.discoveryGridWidthVp = w;
+      }
+    })
+    .onReachEnd((): void => {
+      if (slot === this.activeSlot && this.isPagedDiscoveryBoard() &&
+        this.discoveryHasMore && this.discoveryStatusFilter === 'all' &&
+        !this.discoveryLoading && !this.discoveryLoadingMore) {
+        void this.loadMoreDiscovery();
+      }
+    })
     .onDidScroll((_xOffset: number, yOffset: number): void => {
       if (slot === this.activeSlot) {
         this.handleScrollDelta(yOffset, this.discoveryScrollers[slot].currentOffset().yOffset);
@@ -2643,17 +3029,45 @@ export struct BtBrowseContent {
         ForEach(this.ownedFileHits, (match: OwnedMediaMatch) => {
           ListItem() { this.ownedFileCard(match) }
         }, (match: OwnedMediaMatch): string => match.id)
-        ListItem() {
-          Text('BT 资源')
-            .fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.textSecondary)
-            .padding({ left: Tokens.space1, top: Tokens.space2 })
+        if (this.webSearchHits.length === 0 && (this.loading || this.filteredItems().length > 0)) {
+          ListItem() {
+            Text('BT 资源')
+              .fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.textSecondary)
+              .padding({ left: Tokens.space1, top: Tokens.space2 })
+          }
         }
       }
-      if (this.loading) {
+      if (this.webSearchHits.length > 0) {
+        ListItem() {
+          Text(
+            this.webSearchLoading && this.webSearchProgressText.length > 0
+              ? `在线源结果 · 加载中 ${this.webSearchProgressText}`
+              : '在线源结果'
+          )
+            .fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.textSecondary)
+            .padding({ left: Tokens.space1, top: Tokens.space1 })
+        }
+        ForEach(this.webSearchHits, (hit: VodWebFallbackHit) => {
+          ListItem() { this.webFallbackCard(hit) }
+        }, (hit: VodWebFallbackHit): string => hit.key)
+        if (this.loading || this.filteredItems().length > 0) {
+          ListItem() {
+            Text('BT 资源')
+              .fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.textSecondary)
+              .padding({ left: Tokens.space1, top: Tokens.space2 })
+          }
+        }
+      }
+      if (this.loading || (this.webSearchLoading && this.filteredItems().length === 0 && this.webSearchHits.length === 0)) {
         ListItem() {
           Row({ space: Tokens.space2 }) {
             LoadingProgress().width(24).height(24).color(Tokens.accent)
-            Text(this.searchProgress).fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary)
+            Text(
+              this.loading
+                ? this.searchProgress
+                : (this.webSearchProgressText.length > 0 ? `正在搜索在线源 ${this.webSearchProgressText}` : '正在搜索在线源…')
+            )
+              .fontSize(Tokens.fontBody).fontColor(Tokens.textSecondary)
           }.width('100%').height(Tokens.touchMin).padding({ left: Tokens.space3, right: Tokens.space3 })
         }
       }
@@ -2675,9 +3089,18 @@ export struct BtBrowseContent {
         }
       }
       ForEach(this.filteredItems(), (item: BtMergedResourceItem) => {
-        ListItem() { this.card(item) }
-      }, (item: BtMergedResourceItem): string => item.key + ':' + item.offers.length + ':' + this.queryId)
-      if (!this.loading && this.filteredItems().length === 0) {
+        ListItem() {
+          BtSearchResultCard({
+            title: item.title,
+            offers: this.badges(item.offers),
+            metaDetail: this.metaDetail(item),
+            narrow: this.narrow,
+            onPlay: (): void => this.pick(item, 'play'),
+            onDownload: (): void => this.pick(item, 'download')
+          })
+        }
+      }, (item: BtMergedResourceItem): string => item.key)
+      if (!this.loading && this.filteredItems().length === 0 && !this.webSearchLoading && this.webSearchHits.length === 0) {
         ListItem() {
           Column() {
             EmptyState({
@@ -2691,6 +3114,16 @@ export struct BtBrowseContent {
               }
             })
           }.width('100%').constraintSize({ minHeight: 208 }).justifyContent(FlexAlign.Center)
+        }
+      }
+      if (this.webPendingHttpCount > 0) {
+        ListItem() {
+          Row({ space: Tokens.space2 }) {
+            SymbolGlyph($r('sys.symbol.info_circle_fill')).fontSize(14).fontColor([Tokens.textSecondary])
+            Text(`有 ${this.webPendingHttpCount} 个 HTTP 明文在线源未启用，请在详情页确认连接`)
+              .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          }.width('100%').padding({ left: Tokens.space3, right: Tokens.space3, top: 6, bottom: 6 })
         }
       }
     }
@@ -2756,7 +3189,7 @@ export struct BtHomeContent {
     Stack() {
       if (this.section === 'bt-downloads') {
         Column() {
-          BtDownloadContent({ showBack: this.narrow, showSidebarButton: this.showSidebar, tabBarInset: this.tabBarInset,
+          BtDownloadContent({ showBack: this.narrow, showSidebarButton: this.showSidebar, narrow: this.narrow, tabBarInset: this.tabBarInset,
             folders: this.settings.localFolders ?? [],
             defaultDownloadDirUri: this.settings.btDefaultDownloadDirUri ?? '',
             trackerUrl: this.settings.btTrackerListUrl ?? DEFAULT_TRACKER_LIST_URL,
@@ -2792,5 +3225,114 @@ export struct BtHomeContent {
           .combine(TransitionEffect.translate({ y: 10 }).animation({ curve: Motion.springPanel })))
       }
     }.width('100%').height('100%')
+  }
+}
+
+@Component
+struct BtSearchResultCard {
+  @Prop title: string = '';
+  @Prop offers: Array<BtResourceOffer> = [];
+  @Prop metaDetail: string = '';
+  @Prop narrow: boolean = false;
+  onPlay: () => void = () => {};
+  onDownload: () => void = () => {};
+
+  @Builder private actions() {
+    Row({ space: Tokens.space2 }) {
+      ImmersivePressSurface({
+        bgColor: Tokens.accentFill,
+        radius: ACTION_PILL_HEIGHT / 2,
+        fixedHeight: ACTION_PILL_HEIGHT,
+        a11yLabel: '播放',
+        onTap: (): void => this.onPlay()
+      }) {
+        Row({ space: Tokens.space1 }) {
+          SymbolGlyph($r('sys.symbol.play_fill')).fontSize(14).fontColor([Color.White])
+          Text('播放').fontColor(Color.White).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
+        }.padding({ left: 14, right: 14 })
+      }
+      ImmersivePressSurface({
+        bgColor: Tokens.accentSoft,
+        radius: ACTION_PILL_HEIGHT / 2,
+        fixedHeight: ACTION_PILL_HEIGHT,
+        a11yLabel: '下载',
+        onTap: (): void => this.onDownload()
+      }) {
+        Row({ space: Tokens.space1 }) {
+          SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(14).fontColor([Tokens.accent])
+          Text('下载').fontColor(Tokens.accent).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
+        }.padding({ left: 14, right: 14 })
+      }
+    }
+  }
+
+  @Builder private meta() {
+    Column({ space: Tokens.space1 }) {
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.offers, (offer: BtResourceOffer) => {
+          Text(offer.sourceName).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
+            .fontColor(offer.sourceId === 'dmhy' ? DMHY_BADGE_TEXT : Tokens.accent)
+            .backgroundColor(offer.sourceId === 'dmhy' ? DMHY_BADGE_BG : Tokens.accentSoft)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .margin({ right: Tokens.space1, bottom: Tokens.space1 }).borderRadius(Tokens.radiusS)
+        }, (offer: BtResourceOffer): string => offer.sourceId)
+      }.width('100%')
+      if (this.metaDetail.length > 0) {
+        Text(this.metaDetail)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  build() {
+    if (this.narrow) {
+      Column({ space: Tokens.space2 }) {
+        Text(this.title)
+          .fontSize(Tokens.fontBody)
+          .fontColor(Tokens.text)
+          .fontWeight(FontWeight.Medium)
+          .lineHeight(20)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        this.meta()
+        Row() {
+          Blank()
+          this.actions()
+        }.width('100%').margin({ top: 2 })
+      }
+      .width('100%')
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: 12, bottom: 12 })
+      .alignItems(HorizontalAlign.Start)
+      .backgroundColor(Tokens.card)
+      .borderRadius(Tokens.radiusL)
+    } else {
+      Row({ space: Tokens.space4 }) {
+        Column({ space: 6 }) {
+          Text(this.title)
+            .fontSize(Tokens.fontBody)
+            .fontColor(Tokens.text)
+            .fontWeight(FontWeight.Medium)
+            .lineHeight(21)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          this.meta()
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        this.actions()
+      }
+      .width('100%')
+      .padding({ left: Tokens.space4, right: Tokens.space4, top: 14, bottom: 14 })
+      .alignItems(VerticalAlign.Center)
+      .backgroundColor(Tokens.card)
+      .borderRadius(Tokens.radiusL)
+    }
   }
 }

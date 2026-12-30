@@ -81,7 +81,7 @@ test('all eleven BT fields validate at the preferences write boundary', () => {
     ['mikanBaseUrl', 'http://example.com', 'https://example.com/mikan'],
     ['dmhyBaseUrl', 'https://user:pass@example.com', 'https://example.com/dmhy'],
     ['btTrackerListUrl', 'https://example.com/all.txt#fragment', 'https://example.com/all.txt?list=all'],
-    ['btMaxConcurrentDownloads', 4, 3],
+    ['btMaxConcurrentDownloads', 6, 5],
     ['btUploadLimitKbps', -1, 0],
     ['btDownloadLimitKbps', 0.5, 10240],
     ['btEnableDht', 'true', false],

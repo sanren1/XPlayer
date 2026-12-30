@@ -14,9 +14,11 @@ import { displayNameFromUri, LocalFolderRepository } from '../../../media/LocalF
 import { trimBtStreamCache } from '../../../media/BtStreamSession';
 import {
   BT_SOURCE_CATEGORIES, BtSourceCategory, BtSourceRule, BtSubscriptionRecord,
-  DEFAULT_XPLAYER_SUBSCRIPTION_URL, effectiveBtSourceCategories
+  CUSTOM_SITE_SUBSCRIPTION_ID, DEFAULT_XPLAYER_SUBSCRIPTION_URL, effectiveBtSourceCategories,
+  isLocalSubscriptionUrl, isStremioHttpCapableRule, isSubscriptionEnabled
 } from '../../../media/BtSubscriptionModel';
-import { BtSubscriptionService } from '../../../media/BtSubscriptionService';
+import { BtSubscriptionService, SubscriptionRefreshAllResult } from '../../../media/BtSubscriptionService';
+import { SourceProbeResult, SourceProbeService } from '../../../media/SourceProbeService';
 import { TrackerListService, TrackerRefreshResult } from '../../../media/TrackerListService';
 import { FALLBACK_TRACKERS, TrackerListSource } from '../../../media/TrackerListModel';
 import { Tokens } from '../../../theme/Tokens';
@@ -150,11 +152,43 @@ struct TrackerSourceRow {
 }
 
 const LIMIT_LABELS: Array<string> = ['512 MB', '1 GB', '2 GB', '4 GB'];
-const CONCURRENCY_LABELS: Array<string> = ['1', '2', '3'];
+const CONCURRENCY_LABELS: Array<string> = ['1', '2', '3', '4', '5'];
 const UPLOAD_LABELS: Array<string> = ['不限速', '512 KB/s', '1 MB/s', '2 MB/s'];
 const DOWNLOAD_LABELS: Array<string> = ['不限速', '5 MB/s', '10 MB/s', '20 MB/s'];
 const PREBUFFER_LABELS: Array<string> = ['1 MB', '2 MB', '4 MB'];
 const SOURCE_CATEGORY_FILTERS: Array<string> = ['all', 'anime', 'tv', 'movie', 'other'];
+const GENERIC_RULE_DESCRIPTIONS: ReadonlyArray<string> = [
+  '苹果CMS 在线源',
+  '自定义苹果CMS 在线源',
+  'Kazumi 兼容网页规则',
+  '自定义网页规则源',
+  '自定义 RSS 站点',
+  '自定义 Stremio 插件源',
+  '自定义 JSON 站点'
+];
+
+interface SourceRuleGroup {
+  readonly id: string;
+  readonly title: string;
+  readonly isCustom: boolean;
+  readonly subscriptionEnabled: boolean;
+  readonly rules: Array<BtSourceRule>;
+  readonly enabledCount: number;
+  readonly totalCount: number;
+  readonly supportedRuleIds: Array<string>;
+}
+
+function probeTextColor(detailCode: string): string | Resource {
+  if (detailCode === 'ok') return '#2E9B5F';
+  if (detailCode === 'empty' || detailCode === 'http-confirm') return '#C97A10';
+  return Tokens.danger;
+}
+
+function probeBgColor(detailCode: string): string {
+  if (detailCode === 'ok') return '#1F2E9B5F';
+  if (detailCode === 'empty' || detailCode === 'http-confirm') return '#1FE08A1E';
+  return '#1FBE283F';
+}
 
 function sourceCategoryLabel(category: string): string {
   if (category === 'anime') return '动漫';
@@ -237,6 +271,12 @@ struct BtSourceRuleRow {
   @Prop on: boolean = true;
   @Prop isEnabled: boolean = true;
   @Prop canEditCategory: boolean = true;
+  @Prop isCustom: boolean = false;
+  @Prop probing: boolean = false;
+  @Prop probeLabel: string = '';
+  @Prop probeDetailCode: string = '';
+  onEdit: () => void = () => {};
+  onProbe: () => void = () => {};
   onEditCategories: () => void = () => {};
   onToggle: (value: boolean) => void = () => {};
   private touchFeedback: TouchFeedback | undefined = undefined;
@@ -252,54 +292,121 @@ struct BtSourceRuleRow {
     return this.touchFeedback;
   }
 
-  build() {
-    Row({ space: 8 }) {
-      Column({ space: 4 }) {
-        Row({ space: 6 }) {
-          Text(this.name)
-            .fontSize(Tokens.fontBody)
-            .fontColor(Tokens.text)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: '68%' })
-          if (this.factoryId === 'stremio') {
-            Text('Stremio')
-              .fontSize(10)
-              .fontColor(Tokens.accent)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(6)
-              .backgroundColor(Tokens.accentSoft)
-          } else if (this.factoryId === 'json') {
-            Text('JSON')
-              .fontSize(10)
-              .fontColor(Tokens.accent)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(6)
-              .backgroundColor(Tokens.accentSoft)
-          }
+  @Builder private ruleInfoContent() {
+    Column({ space: 4 }) {
+      Row({ space: 6 }) {
+        Text(this.name)
+          .fontSize(Tokens.fontBody)
+          .fontColor(Tokens.text)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxWidth: '68%' })
+        if (this.factoryId === 'stremio') {
+          Text('Stremio')
+            .fontSize(10)
+            .fontColor(Tokens.accent)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .backgroundColor(Tokens.accentSoft)
+        } else if (this.factoryId === 'web-selector') {
+          Text('在线')
+            .fontSize(10)
+            .fontColor(Tokens.accent)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .backgroundColor(Tokens.accentSoft)
+        } else if (this.factoryId === 'maccms') {
+          Text('苹果CMS')
+            .fontSize(10)
+            .fontColor(Tokens.accent)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .backgroundColor(Tokens.accentSoft)
+        } else if (this.factoryId === 'json') {
+          Text('JSON')
+            .fontSize(10)
+            .fontColor(Tokens.accent)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .backgroundColor(Tokens.accentSoft)
         }
-        .alignItems(VerticalAlign.Center)
-        Row({ space: 4 }) {
-          ForEach(this.categories, (category: BtSourceCategory) => {
-            Text(sourceCategoryLabel(category))
-              .fontSize(10)
-              .fontColor(Tokens.textSecondary)
-              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-              .borderRadius(6)
-              .backgroundColor(Tokens.surface)
-          }, (category: BtSourceCategory): string => category)
-        }
-        if (this.detail.length > 0) {
-          Text(this.detail)
-            .fontSize(Tokens.fontCaption)
-            .fontColor(Tokens.textSecondary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.isCustom) {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(12)
+            .fontColor([Tokens.textSecondary])
         }
       }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-      .padding({ top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+      Row({ space: 4 }) {
+        ForEach(this.categories, (category: BtSourceCategory) => {
+          Text(sourceCategoryLabel(category))
+            .fontSize(10)
+            .fontColor(Tokens.textSecondary)
+            .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+            .borderRadius(6)
+            .backgroundColor(Tokens.surface)
+        }, (category: BtSourceCategory): string => category)
+        if (this.probeLabel.length > 0) {
+          Text(this.probeLabel)
+            .fontSize(10)
+            .fontColor(probeTextColor(this.probeDetailCode))
+            .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+            .borderRadius(6)
+            .backgroundColor(probeBgColor(this.probeDetailCode))
+            .maxLines(1)
+        }
+      }
+      if (this.detail.length > 0) {
+        Text(this.detail)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ top: 10, bottom: 10 })
+  }
+
+  build() {
+    Row({ space: 8 }) {
+      if (this.isCustom) {
+        Button({ type: ButtonType.Normal, stateEffect: false }) {
+          this.ruleInfoContent()
+        }
+        .attributeModifier(this.ensureTouchFeedback())
+        .layoutWeight(1)
+        .height('auto')
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText('编辑 ' + this.name)
+        .enabled(this.canEditCategory)
+        .onClick((): void => this.onEdit())
+      } else {
+        Column() {
+          this.ruleInfoContent()
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+
+      if (this.probing) {
+        Stack() {
+          LoadingProgress().width(16).height(16).color(Tokens.accent)
+        }.width(46).height(30)
+      } else {
+        Button('测试', { type: ButtonType.Capsule, stateEffect: false })
+          .attributeModifier(this.ensureTouchFeedback())
+          .height(30)
+          .padding({ left: 10, right: 10 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.accent)
+          .backgroundColor(Tokens.accentSoft)
+          .accessibilityText('测试 ' + this.name)
+          .enabled(this.isEnabled)
+          .onClick((): void => this.onProbe())
+      }
 
       Button('分类', { type: ButtonType.Capsule, stateEffect: false })
         .attributeModifier(this.ensureTouchFeedback())
@@ -316,13 +423,13 @@ struct BtSourceRuleRow {
         .accessibilityText(this.name)
         .enabled(this.isEnabled)
         .onChange((value: boolean): void => {
-          if (value !== this.on) this.onToggle(value);
+          if (this.isEnabled && value !== this.on) this.onToggle(value);
         })
     }
     .width('100%')
     .constraintSize({ minHeight: 60 })
     .padding({ left: 16, right: 16 })
-    .opacity(this.isEnabled ? 1 : 0.65)
+    .opacity(this.isEnabled ? 1 : 0.55)
   }
 }
 
@@ -373,16 +480,28 @@ export struct BtSettingsPage {
   @State private trackerCount: number = 0;
   @State private refreshing: boolean = false;
   @State private subscriptions: Array<BtSubscriptionRecord> = [];
-  @State private customSites: Array<BtSourceRule> = [];
   @State private rules: Array<BtSourceRule> = [];
   @State private selectedCategory: string = 'all';
+  @State private ruleTab: 'online' | 'bt' = 'online';
+  @State private ruleSearchQuery: string = '';
+  @State private enabledOnlyFilter: boolean = false;
+  @State private collapsedGroupIds: Array<string> = [];
+  @State private probeResults: Record<string, SourceProbeResult> = {};
+  @State private probingIds: Array<string> = [];
+  @State private batchProbing: boolean = false;
+  @State private probeDone: number = 0;
+  @State private probeTotal: number = 0;
   @State private webSourceCount: number = 0;
   @State private trackerSources: Array<TrackerListSource> = [];
   @State private updatingSources: boolean = false;
+  @State private refreshingSubId: string = '';
+  @State private refreshingAllSubs: boolean = false;
   @State private updatingTrackers: boolean = false;
   @State private pickingDefaultDir: boolean = false;
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
+  private readonly initializedDisabledCollapse: Set<string> = new Set<string>();
   private alive: boolean = false;
+  private probeRunToken: number = 0;
   private confirmationDialog: CustomDialogController | undefined;
   private subscriptionDialog: CustomDialogController | undefined;
   private customSiteDialog: CustomDialogController | undefined;
@@ -397,6 +516,7 @@ export struct BtSettingsPage {
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.stopBatchProbe();
     this.confirmationDialog?.close();
     this.subscriptionDialog?.close();
     this.customSiteDialog?.close();
@@ -416,8 +536,47 @@ export struct BtSettingsPage {
     return TrackerListService.forCache(this.cacheDir());
   }
 
+  private disabledSubIds(): Set<string> {
+    const disabled: Set<string> = new Set<string>();
+    for (const sub of this.subscriptions) {
+      if (!isSubscriptionEnabled(sub)) disabled.add(sub.id);
+    }
+    return disabled;
+  }
+
+  private remoteSubscriptionCount(): number {
+    return this.subscriptions.filter((sub: BtSubscriptionRecord): boolean => !isLocalSubscriptionUrl(sub.url)).length;
+  }
+
+  private hasRemoteSubscriptions(): boolean {
+    return this.remoteSubscriptionCount() > 0;
+  }
+
   private enabledRssCount(): number {
-    return this.rules.filter((rule: BtSourceRule): boolean => rule.supported && rule.enabled).length;
+    const disabled: Set<string> = this.disabledSubIds();
+    return this.rules.filter((rule: BtSourceRule): boolean =>
+      rule.supported && rule.enabled && !disabled.has(rule.subscriptionId)).length;
+  }
+
+  private subscriptionCountLabel(subscription: BtSubscriptionRecord): string {
+    const disabled: boolean = !isSubscriptionEnabled(subscription);
+    let countsText: string = '';
+    if (subscription.onlineCount === undefined && subscription.btCount === undefined) {
+      countsText = `${subscription.rssCount} 个可用源`;
+    } else {
+      const online: number = subscription.onlineCount ?? 0;
+      const bt: number = subscription.btCount ?? 0;
+      if (online > 0 && bt > 0) {
+        countsText = `在线 ${online} · BT ${bt}`;
+      } else if (online > 0) {
+        countsText = `在线 ${online}`;
+      } else if (bt > 0) {
+        countsText = `BT ${bt}`;
+      } else {
+        countsText = `${subscription.rssCount} 个可用源`;
+      }
+    }
+    return disabled ? `已停用 · ${countsText}` : countsText;
   }
 
   private hasDefaultSubscription(): boolean {
@@ -428,14 +587,28 @@ export struct BtSettingsPage {
   private async readSources(): Promise<void> {
     try {
       const subscriptions: Array<BtSubscriptionRecord> = await this.sourceService().listSubscriptions();
-      const customSites: Array<BtSourceRule> = await this.sourceService().listCustomSites();
       const rules: Array<BtSourceRule> = await this.sourceService().listRules();
       if (!this.alive) return;
       this.subscriptions = subscriptions;
-      this.customSites = customSites;
       this.rules = rules.filter((rule: BtSourceRule): boolean =>
-        rule.factoryId === 'rss' || rule.factoryId === 'json' || rule.factoryId === 'stremio');
-      this.webSourceCount = rules.filter((rule: BtSourceRule): boolean => rule.factoryId === 'web-selector').length;
+        rule.factoryId === 'rss' || rule.factoryId === 'json' || rule.factoryId === 'stremio' ||
+        rule.factoryId === 'maccms' || (rule.factoryId === 'web-selector' && rule.supported));
+      this.webSourceCount = rules.filter((rule: BtSourceRule): boolean =>
+        rule.factoryId === 'web-selector' && !rule.supported).length;
+      const nextCollapsed: Array<string> = this.collapsedGroupIds.slice();
+      let collapseChanged: boolean = false;
+      for (const sub of subscriptions) {
+        if (!isSubscriptionEnabled(sub) && !this.initializedDisabledCollapse.has(sub.id)) {
+          this.initializedDisabledCollapse.add(sub.id);
+          if (!nextCollapsed.includes(sub.id)) {
+            nextCollapsed.push(sub.id);
+            collapseChanged = true;
+          }
+        } else if (isSubscriptionEnabled(sub) && this.initializedDisabledCollapse.has(sub.id)) {
+          this.initializedDisabledCollapse.delete(sub.id);
+        }
+      }
+      if (collapseChanged) this.collapsedGroupIds = nextCollapsed;
     } catch (_) {
       if (this.alive) this.getUIContext().getPromptAction().showToast({ message: '无法读取数据源设置' });
     }
@@ -572,11 +745,300 @@ export struct BtSettingsPage {
     );
   }
 
-  private filteredRules(): Array<BtSourceRule> {
-    if (this.selectedCategory === 'all') return this.rules;
-    const cat: BtSourceCategory = this.selectedCategory as BtSourceCategory;
+  private async refreshSingleSubscription(subscription: BtSubscriptionRecord): Promise<void> {
+    if (this.updatingSources || this.refreshingAllSubs || this.refreshingSubId.length > 0 || isLocalSubscriptionUrl(subscription.url)) return;
+    this.refreshingSubId = subscription.id;
+    try {
+      const service: BtSubscriptionService = this.sourceService();
+      await service.refreshSubscription(subscription.id);
+      const notice: string = service.consumeLastNotice();
+      if (this.alive) {
+        await this.readSources();
+        this.getUIContext().getPromptAction().showToast({
+          message: notice.length > 0 ? `已刷新 · ${notice}` : '已刷新订阅源'
+        });
+      }
+    } catch (_) {
+      if (this.alive) {
+        this.getUIContext().getPromptAction().showToast({ message: '无法刷新订阅，请检查地址和网络' });
+      }
+    } finally {
+      if (this.alive) this.refreshingSubId = '';
+    }
+  }
+
+  private async refreshAllRemoteSubscriptions(): Promise<void> {
+    if (this.updatingSources || this.refreshingAllSubs || this.refreshingSubId.length > 0 || !this.hasRemoteSubscriptions()) return;
+    this.refreshingAllSubs = true;
+    try {
+      const result: SubscriptionRefreshAllResult = await this.sourceService().refreshAllSubscriptions();
+      if (!this.alive) return;
+      await this.readSources();
+      if (result.total === 0) {
+        this.getUIContext().getPromptAction().showToast({ message: '暂无可刷新的远程订阅' });
+      } else if (result.failed === 0) {
+        this.getUIContext().getPromptAction().showToast({ message: `已刷新 ${result.succeeded} 个订阅源` });
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: `已刷新 ${result.succeeded}/${result.total}，失败 ${result.failed}` });
+      }
+    } catch (_) {
+      if (this.alive) {
+        this.getUIContext().getPromptAction().showToast({ message: '刷新全部订阅失败，请重试' });
+      }
+    } finally {
+      if (this.alive) this.refreshingAllSubs = false;
+    }
+  }
+
+  private toggleSubscriptionEnabled(subscriptionId: string, enabled: boolean): void {
+    if (enabled) {
+      this.initializedDisabledCollapse.delete(subscriptionId);
+      if (this.collapsedGroupIds.includes(subscriptionId)) {
+        this.collapsedGroupIds = this.collapsedGroupIds.filter((id: string): boolean => id !== subscriptionId);
+      }
+    } else {
+      this.initializedDisabledCollapse.add(subscriptionId);
+      if (!this.collapsedGroupIds.includes(subscriptionId)) {
+        this.collapsedGroupIds = this.collapsedGroupIds.concat([subscriptionId]);
+      }
+    }
+    void this.updateSources((): Promise<void> => this.sourceService().setSubscriptionEnabled(subscriptionId, enabled));
+  }
+
+  private tabRules(): Array<BtSourceRule> {
+    if (this.ruleTab === 'online') {
+      return this.rules.filter((rule: BtSourceRule): boolean =>
+        rule.supported && (rule.factoryId === 'web-selector' || isStremioHttpCapableRule(rule) || rule.factoryId === 'maccms'));
+    }
     return this.rules.filter((rule: BtSourceRule): boolean =>
-      effectiveBtSourceCategories(rule).includes(cat));
+      rule.supported && (rule.factoryId === 'rss' || rule.factoryId === 'json' || rule.factoryId === 'stremio'));
+  }
+
+  private filteredRules(): Array<BtSourceRule> {
+    const disabled: Set<string> = this.disabledSubIds();
+    const query: string = this.ruleSearchQuery.trim().toLowerCase();
+    const catFilter: boolean = this.selectedCategory !== 'all';
+    const cat: BtSourceCategory = this.selectedCategory as BtSourceCategory;
+    return this.tabRules().filter((rule: BtSourceRule): boolean => {
+      if (catFilter && !effectiveBtSourceCategories(rule).includes(cat)) return false;
+      if (this.enabledOnlyFilter && (!rule.enabled || disabled.has(rule.subscriptionId))) return false;
+      if (query.length > 0) {
+        const hay: string = (rule.name + ' ' + (rule.description ?? '')).toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+  }
+
+  private ruleDetailText(rule: BtSourceRule): string {
+    if (!rule.supported) {
+      return rule.factoryId === 'stremio'
+        ? '需要合法 HTTPS 插件地址'
+        : rule.factoryId === 'json' ? '需要合法 HTTPS 地址与适配器' : '需要 HTTPS RSS 地址';
+    }
+    if (rule.nsfw) return '成人内容';
+    const desc: string = (rule.description ?? '').trim();
+    if (desc.length === 0 || GENERIC_RULE_DESCRIPTIONS.includes(desc)) return '';
+    return desc;
+  }
+
+  private isRuleGroupCollapsed(groupId: string): boolean {
+    return this.collapsedGroupIds.includes(groupId);
+  }
+
+  private toggleRuleGroupCollapsed(groupId: string): void {
+    if (this.collapsedGroupIds.includes(groupId)) {
+      this.collapsedGroupIds = this.collapsedGroupIds.filter((id: string): boolean => id !== groupId);
+    } else {
+      this.collapsedGroupIds = this.collapsedGroupIds.concat([groupId]);
+    }
+  }
+
+  private groupedFilteredRules(): Array<SourceRuleGroup> {
+    const filtered: Array<BtSourceRule> = this.filteredRules();
+    const buckets: Map<string, Array<BtSourceRule>> = new Map<string, Array<BtSourceRule>>();
+    for (const rule of filtered) {
+      const key: string = rule.subscriptionId === CUSTOM_SITE_SUBSCRIPTION_ID
+        ? CUSTOM_SITE_SUBSCRIPTION_ID : rule.subscriptionId;
+      const list: Array<BtSourceRule> | undefined = buckets.get(key);
+      if (list !== undefined) {
+        list.push(rule);
+      } else {
+        buckets.set(key, [rule]);
+      }
+    }
+    const groups: Array<SourceRuleGroup> = [];
+    const customList: Array<BtSourceRule> | undefined = buckets.get(CUSTOM_SITE_SUBSCRIPTION_ID);
+    if (customList !== undefined && customList.length > 0) {
+      const supportedIds: Array<string> = customList.filter((r: BtSourceRule): boolean => r.supported).map((r: BtSourceRule): string => r.id);
+      const enabledCount: number = customList.filter((r: BtSourceRule): boolean => r.supported && r.enabled).length;
+      groups.push({
+        id: CUSTOM_SITE_SUBSCRIPTION_ID,
+        title: '自定义数据源',
+        isCustom: true,
+        subscriptionEnabled: true,
+        rules: customList,
+        enabledCount,
+        totalCount: customList.length,
+        supportedRuleIds: supportedIds
+      });
+      buckets.delete(CUSTOM_SITE_SUBSCRIPTION_ID);
+    }
+    for (const sub of this.subscriptions) {
+      const list: Array<BtSourceRule> | undefined = buckets.get(sub.id);
+      if (list === undefined || list.length === 0) continue;
+      const subEnabled: boolean = isSubscriptionEnabled(sub);
+      const supportedIds: Array<string> = list.filter((r: BtSourceRule): boolean => r.supported).map((r: BtSourceRule): string => r.id);
+      const enabledCount: number = subEnabled ? list.filter((r: BtSourceRule): boolean => r.supported && r.enabled).length : 0;
+      groups.push({
+        id: sub.id,
+        title: sub.name,
+        isCustom: false,
+        subscriptionEnabled: subEnabled,
+        rules: list,
+        enabledCount,
+        totalCount: list.length,
+        supportedRuleIds: supportedIds
+      });
+      buckets.delete(sub.id);
+    }
+    buckets.forEach((list: Array<BtSourceRule>, key: string): void => {
+      if (list.length === 0) return;
+      const supportedIds: Array<string> = list.filter((r: BtSourceRule): boolean => r.supported).map((r: BtSourceRule): string => r.id);
+      const enabledCount: number = list.filter((r: BtSourceRule): boolean => r.supported && r.enabled).length;
+      groups.push({
+        id: key,
+        title: '其他订阅',
+        isCustom: false,
+        subscriptionEnabled: true,
+        rules: list,
+        enabledCount,
+        totalCount: list.length,
+        supportedRuleIds: supportedIds
+      });
+    });
+    return groups;
+  }
+
+  private groupKey(group: SourceRuleGroup): string {
+    const collapsed: boolean = this.isRuleGroupCollapsed(group.id);
+    const ruleSig: string = collapsed ? '' : group.rules.map((r: BtSourceRule): string => {
+      const res: SourceProbeResult | undefined = this.probeResults[r.id];
+      return `${r.id}:${r.name}:${r.enabled ? 1 : 0}:${this.isProbing(r.id) ? 1 : 0}:${res?.detailCode ?? ''}:${res?.statusLabel ?? ''}:${effectiveBtSourceCategories(r).join('.')}`;
+    }).join('|');
+    return `${group.id}:${group.title}:${group.subscriptionEnabled ? 1 : 0}:${group.enabledCount}/${group.totalCount}:${collapsed ? 1 : 0}:${ruleSig}`;
+  }
+
+  private isProbing(ruleId: string): boolean {
+    return this.probingIds.includes(ruleId);
+  }
+
+  private setProbeResult(result: SourceProbeResult): void {
+    const next: Record<string, SourceProbeResult> = {};
+    const keys: Array<string> = Object.keys(this.probeResults);
+    for (let i: number = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      next[k] = this.probeResults[k];
+    }
+    next[result.ruleId] = result;
+    this.probeResults = next;
+  }
+
+  private setProbing(ruleId: string, active: boolean): void {
+    if (active) {
+      if (!this.probingIds.includes(ruleId)) {
+        this.probingIds = this.probingIds.concat([ruleId]);
+      }
+    } else if (this.probingIds.includes(ruleId)) {
+      this.probingIds = this.probingIds.filter((id: string): boolean => id !== ruleId);
+    }
+  }
+
+  private failedTabRules(): Array<BtSourceRule> {
+    const disabled: Set<string> = this.disabledSubIds();
+    return this.filteredRules().filter((rule: BtSourceRule): boolean => {
+      const res: SourceProbeResult | undefined = this.probeResults[rule.id];
+      return rule.enabled && !disabled.has(rule.subscriptionId) &&
+        res !== undefined && !res.ok && res.detailCode !== 'http-confirm';
+    });
+  }
+
+  private stopBatchProbe(): void {
+    this.probeRunToken += 1;
+    this.batchProbing = false;
+    this.probingIds = [];
+    SourceProbeService.cancelActiveProbes();
+  }
+
+  private switchRuleTab(tab: 'online' | 'bt'): void {
+    if (this.ruleTab === tab) return;
+    if (this.batchProbing) {
+      this.stopBatchProbe();
+    }
+    this.ruleTab = tab;
+  }
+
+  private async probeSingleRule(rule: BtSourceRule): Promise<void> {
+    if (this.isProbing(rule.id)) return;
+    const token: number = this.probeRunToken;
+    this.setProbing(rule.id, true);
+    try {
+      const result: SourceProbeResult = await SourceProbeService.probeRule(rule, false);
+      if (!this.alive || this.probeRunToken !== token) return;
+      this.setProbeResult(result);
+    } finally {
+      if (this.alive && this.probeRunToken === token) {
+        this.setProbing(rule.id, false);
+      }
+    }
+  }
+
+  private async probeCurrentTab(): Promise<void> {
+    if (this.batchProbing) {
+      this.stopBatchProbe();
+      return;
+    }
+    const disabled: Set<string> = this.disabledSubIds();
+    const targets: Array<BtSourceRule> = this.filteredRules().filter((rule: BtSourceRule): boolean =>
+      rule.enabled && !disabled.has(rule.subscriptionId));
+    if (targets.length === 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '当前分类暂无已启用源' });
+      return;
+    }
+    this.probeRunToken += 1;
+    const token: number = this.probeRunToken;
+    this.batchProbing = true;
+    this.probeDone = 0;
+    this.probeTotal = targets.length;
+    this.probingIds = targets.map((rule: BtSourceRule): string => rule.id);
+    try {
+      await SourceProbeService.probeRules(
+        targets,
+        (result: SourceProbeResult): void => {
+          if (!this.alive || this.probeRunToken !== token) return;
+          this.setProbeResult(result);
+          this.setProbing(result.ruleId, false);
+          this.probeDone += 1;
+        },
+        (): boolean => !this.alive || this.probeRunToken !== token,
+        4
+      );
+    } finally {
+      if (this.alive && this.probeRunToken === token) {
+        this.batchProbing = false;
+        this.probingIds = [];
+      }
+    }
+  }
+
+  private disableFailedTabRules(): void {
+    const failed: Array<BtSourceRule> = this.failedTabRules();
+    if (failed.length === 0) return;
+    const ids: Array<string> = failed.map((rule: BtSourceRule): string => rule.id);
+    void this.updateSources(
+      (): Promise<void> => this.sourceService().setRulesEnabled(ids, false),
+      `已停用 ${ids.length} 个失败源`
+    );
   }
 
   private editRuleCategories(rule: BtSourceRule): void {
@@ -758,7 +1220,7 @@ export struct BtSettingsPage {
       ListItem() {
         SwitchRow({
           title: '允许 BT 传输使用系统代理',
-          detail: '资源站始终跟随系统代理。关闭后 BT 直连，节点可见真实出口 IP，可能消耗移动流量。切换时会重连节点。',
+          detail: '资源站始终跟随系统代理；关闭后 BT 直连。',
           on: this.useSystemProxy,
           onToggle: (value: boolean): void => this.onPatch({ btUseSystemProxy: value })
         })
@@ -816,27 +1278,95 @@ export struct BtSettingsPage {
         ListRow({
           title: '添加订阅源',
           chevron: true,
-          isEnabled: !this.updatingSources,
+          isEnabled: !this.updatingSources && !this.refreshingAllSubs,
           onTap: (): void => this.addSubscription()
         })
       }
-      ForEach(this.subscriptions, (subscription: BtSubscriptionRecord) => {
+      if (this.hasRemoteSubscriptions()) {
         ListItem() {
           ListRow({
-            title: subscription.name,
-            detail: subscription.rssCount + ' 个可用 RSS 源',
-            chevron: true,
-            isEnabled: !this.updatingSources,
-            onTap: (): void => this.manageSubscription(subscription)
+            title: '刷新全部订阅',
+            trailing: this.refreshingAllSubs ? '刷新中' : `${this.remoteSubscriptionCount()} 个远程订阅`,
+            action: true,
+            isEnabled: !this.updatingSources && !this.refreshingAllSubs && this.refreshingSubId.length === 0,
+            onTap: (): void => { void this.refreshAllRemoteSubscriptions(); }
           })
         }
-      }, (subscription: BtSubscriptionRecord): string => subscription.id + ':' + subscription.updatedMs)
+      }
+      ForEach(this.subscriptions, (subscription: BtSubscriptionRecord) => {
+        ListItem() {
+          Row({ space: 8 }) {
+            Button({ type: ButtonType.Normal, stateEffect: false }) {
+              Column({ space: 3 }) {
+                Text(subscription.name)
+                  .fontSize(Tokens.fontBody)
+                  .fontColor(Tokens.text)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.subscriptionCountLabel(subscription))
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(Tokens.textSecondary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding({ top: 10, bottom: 10 })
+              .opacity(isSubscriptionEnabled(subscription) ? 1 : 0.48)
+            }
+            .layoutWeight(1)
+            .height('auto')
+            .padding(0)
+            .backgroundColor(Color.Transparent)
+            .accessibilityText(subscription.name + ' ' + this.subscriptionCountLabel(subscription))
+            .enabled(!this.updatingSources && !this.refreshingAllSubs && this.refreshingSubId.length === 0)
+            .onClick((): void => this.manageSubscription(subscription))
+
+            if (!isLocalSubscriptionUrl(subscription.url)) {
+              if (this.refreshingSubId === subscription.id) {
+                Stack() {
+                  LoadingProgress().width(16).height(16).color(Tokens.accent)
+                }.width(46).height(30)
+              } else {
+                Button('刷新', { type: ButtonType.Capsule, stateEffect: false })
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .height(30)
+                  .padding({ left: 10, right: 10 })
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(Tokens.accent)
+                  .backgroundColor(Tokens.accentSoft)
+                  .accessibilityText('刷新 ' + subscription.name)
+                  .enabled(!this.updatingSources && !this.refreshingAllSubs && this.refreshingSubId.length === 0)
+                  .onClick((): void => { void this.refreshSingleSubscription(subscription); })
+              }
+            }
+
+            Toggle({ type: ToggleType.Switch, isOn: isSubscriptionEnabled(subscription) })
+              .selectedColor(Tokens.accentFill)
+              .accessibilityText(subscription.name)
+              .enabled(!this.updatingSources && !this.refreshingAllSubs)
+              .onChange((value: boolean): void => {
+                if (value !== isSubscriptionEnabled(subscription)) {
+                  this.toggleSubscriptionEnabled(subscription.id, value);
+                }
+              })
+          }
+          .width('100%')
+          .constraintSize({ minHeight: 58 })
+          .padding({ left: 16, right: 16 })
+          .alignItems(VerticalAlign.Center)
+        }
+      }, (subscription: BtSubscriptionRecord): string =>
+        subscription.id + ':' + subscription.name + ':' + subscription.updatedMs + ':' +
+        (subscription.onlineCount ?? -1) + ':' + (subscription.btCount ?? -1) + ':' +
+        (isSubscriptionEnabled(subscription) ? '1' : '0') + ':' +
+        (this.refreshingSubId === subscription.id ? '1' : '0'))
       if (!this.hasDefaultSubscription()) {
         ListItem() {
           ListRow({
             title: '恢复 XPlayer 官方订阅源',
             action: true,
-            isEnabled: !this.updatingSources,
+            isEnabled: !this.updatingSources && !this.refreshingAllSubs,
             onTap: (): void => this.restoreDefaultSubscription()
           })
         }
@@ -844,17 +1374,215 @@ export struct BtSettingsPage {
     }
     .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
     .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
-    this.footerCaption('支持 XPlayer Sources v1 规范 JSON 及兼容的 Animeko RSS 订阅链接。官方规范与默认订阅源托管于 https://github.com/sanren1/XPlayer-Sources，可按需移除或恢复。')
+    this.footerCaption('支持 XPlayer Sources v1、苹果CMS / TVBox JSON、Kazumi 规则及 Animeko RSS 订阅。')
+  }
+
+  @Builder private ruleTabSegment() {
+    Row({ space: 2 }) {
+      Button('在线源', { type: ButtonType.Capsule, stateEffect: false })
+        .height(32)
+        .padding({ left: 14, right: 14 })
+        .fontSize(Tokens.fontCaption)
+        .fontWeight(this.ruleTab === 'online' ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.ruleTab === 'online' ? Color.White : Tokens.textSecondary)
+        .backgroundColor(this.ruleTab === 'online' ? Tokens.accentFill : Color.Transparent)
+        .onClick((): void => this.switchRuleTab('online'))
+      Button('BT 源', { type: ButtonType.Capsule, stateEffect: false })
+        .height(32)
+        .padding({ left: 14, right: 14 })
+        .fontSize(Tokens.fontCaption)
+        .fontWeight(this.ruleTab === 'bt' ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.ruleTab === 'bt' ? Color.White : Tokens.textSecondary)
+        .backgroundColor(this.ruleTab === 'bt' ? Tokens.accentFill : Color.Transparent)
+        .onClick((): void => this.switchRuleTab('bt'))
+    }
+    .padding(3)
+    .borderRadius(19)
+    .backgroundColor(Tokens.card)
+  }
+
+  @Builder private ruleProbeActions() {
+    Row({ space: Tokens.space2 }) {
+      if (this.batchProbing) {
+        Text(`测试中 ${this.probeDone}/${this.probeTotal}`)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.textSecondary)
+          .maxLines(1)
+      }
+      if (!this.batchProbing && this.failedTabRules().length > 0) {
+        Button('停用失败源', { type: ButtonType.Capsule, stateEffect: false })
+          .height(32)
+          .padding({ left: 12, right: 12 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.danger)
+          .backgroundColor('#1FBE283F')
+          .enabled(!this.updatingSources)
+          .onClick((): void => this.disableFailedTabRules())
+      }
+      Button(this.batchProbing ? '停止' : '测试当前页', { type: ButtonType.Capsule, stateEffect: false })
+        .height(32)
+        .padding({ left: 12, right: 12 })
+        .fontSize(Tokens.fontCaption)
+        .fontColor(this.batchProbing ? Tokens.danger : Tokens.accent)
+        .backgroundColor(this.batchProbing ? '#1FBE283F' : Tokens.accentSoft)
+        .enabled(this.batchProbing || this.filteredRules().length > 0)
+        .onClick((): void => { void this.probeCurrentTab(); })
+    }
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder private ruleGroupCardHeader(group: SourceRuleGroup) {
+    Row({ space: 8 }) {
+      Button({ type: ButtonType.Normal, stateEffect: false }) {
+        Row({ space: 6 }) {
+          Text(group.title)
+            .fontSize(Tokens.fontBody)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .opacity(group.subscriptionEnabled ? 1 : 0.5)
+          Text(`· ${group.enabledCount}/${group.totalCount}`)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.textSecondary)
+            .maxLines(1)
+            .opacity(group.subscriptionEnabled ? 1 : 0.6)
+          if (!group.subscriptionEnabled) {
+            Text('已停用')
+              .fontSize(10)
+              .fontColor(Tokens.textSecondary)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor(Tokens.surface)
+          }
+          Blank()
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .layoutWeight(1)
+      .height(44)
+      .padding(0)
+      .backgroundColor(Color.Transparent)
+      .accessibilityText(group.title + (this.isRuleGroupCollapsed(group.id) ? ' 展开' : ' 折叠'))
+      .onClick((): void => this.toggleRuleGroupCollapsed(group.id))
+
+      if (!group.subscriptionEnabled) {
+        Button('启用', { type: ButtonType.Capsule, stateEffect: false })
+          .height(26)
+          .padding({ left: 10, right: 10 })
+          .fontSize(11)
+          .fontColor(Tokens.accent)
+          .backgroundColor(Tokens.accentSoft)
+          .enabled(!this.updatingSources)
+          .onClick((): void => this.toggleSubscriptionEnabled(group.id, true))
+      } else if (!this.isRuleGroupCollapsed(group.id) && group.rules.length >= 3 && group.supportedRuleIds.length > 0) {
+        Button(group.enabledCount === group.supportedRuleIds.length ? '全停' : '全启',
+          { type: ButtonType.Capsule, stateEffect: false })
+          .height(26)
+          .padding({ left: 10, right: 10 })
+          .fontSize(11)
+          .fontColor(Tokens.accent)
+          .backgroundColor(Tokens.accentSoft)
+          .enabled(!this.updatingSources)
+          .onClick((): void => {
+            const enableAll: boolean = group.enabledCount !== group.supportedRuleIds.length;
+            void this.updateSources((): Promise<void> =>
+              this.sourceService().setRulesEnabled(group.supportedRuleIds, enableAll));
+          })
+      }
+
+      Button({ type: ButtonType.Circle, stateEffect: false }) {
+        SymbolGlyph($r(this.isRuleGroupCollapsed(group.id) ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_up'))
+          .fontSize(14)
+          .fontColor([Tokens.textSecondary])
+      }
+      .width(28)
+      .height(28)
+      .padding(0)
+      .backgroundColor(Color.Transparent)
+      .accessibilityText(this.isRuleGroupCollapsed(group.id) ? '展开分组' : '折叠分组')
+      .onClick((): void => this.toggleRuleGroupCollapsed(group.id))
+    }
+    .width('100%')
+    .height(48)
+    .padding({ left: 16, right: 12 })
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder private rulesContent() {
+    ListItem() {
+      if (this.narrow) {
+        Column({ space: Tokens.space2 }) {
+          Row() {
+            this.ruleTabSegment()
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+          Row() {
+            this.ruleProbeActions()
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.End)
+        }
+        .width('100%')
+        .padding({ top: 4, bottom: 4 })
+      } else {
+        Row({ space: Tokens.space2 }) {
+          this.ruleTabSegment()
+          Blank()
+          this.ruleProbeActions()
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ top: 4, bottom: 4 })
+      }
+    }
+
+    ListItem() {
+      Row({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.magnifyingglass'))
+          .fontSize(16)
+          .fontColor([Tokens.textSecondary])
+        TextInput({ placeholder: '搜索数据源', text: this.ruleSearchQuery })
+          .layoutWeight(1)
+          .height(36)
+          .padding({ left: 0, right: 0 })
+          .fontSize(Tokens.fontBody)
+          .fontColor(Tokens.text)
+          .placeholderColor(Tokens.textSecondary)
+          .backgroundColor(Color.Transparent)
+          .onChange((value: string): void => { this.ruleSearchQuery = value; })
+        if (this.ruleSearchQuery.length > 0) {
+          Button({ type: ButtonType.Circle, stateEffect: false }) {
+            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+              .fontSize(16)
+              .fontColor([Tokens.textSecondary])
+          }
+          .width(26)
+          .height(26)
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .accessibilityText('清空搜索')
+          .onClick((): void => { this.ruleSearchQuery = ''; })
+        }
+      }
+      .width('100%')
+      .height(40)
+      .padding({ left: 12, right: 10 })
+      .margin({ top: 4, bottom: 2 })
+      .borderRadius(Tokens.radiusM)
+      .backgroundColor(Tokens.card)
+      .alignItems(VerticalAlign.Center)
+    }
+
     ListItem() {
       Scroll() {
         Row({ space: Tokens.space2 }) {
           ForEach(SOURCE_CATEGORY_FILTERS, (cat: string) => {
             Button(sourceCategoryLabel(cat), { type: ButtonType.Capsule, stateEffect: false })
               .attributeModifier(new TouchFeedback(this.getUIContext()))
-              .height(34)
+              .height(32)
               .padding({ left: 14, right: 14 })
               .fontSize(Tokens.fontCaption)
               .fontWeight(this.selectedCategory === cat ? FontWeight.Medium : FontWeight.Normal)
@@ -862,15 +1590,23 @@ export struct BtSettingsPage {
               .backgroundColor(this.selectedCategory === cat ? Tokens.accentFill : Tokens.card)
               .onClick((): void => { this.selectedCategory = cat; })
           }, (cat: string): string => cat + ':' + (this.selectedCategory === cat ? '1' : '0'))
+          Button('仅看已启用', { type: ButtonType.Capsule, stateEffect: false })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(this.enabledOnlyFilter ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.enabledOnlyFilter ? Color.White : Tokens.textSecondary)
+            .backgroundColor(this.enabledOnlyFilter ? Tokens.accentFill : Tokens.card)
+            .onClick((): void => { this.enabledOnlyFilter = !this.enabledOnlyFilter; })
         }
-        .padding({ top: 4, bottom: 4 })
+        .padding({ top: 4, bottom: 6 })
       }
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
     }
 
-    settingsGroupHeader('自定义数据源')
     ListItemGroup() {
       ListItem() {
         ListRow({
@@ -880,72 +1616,90 @@ export struct BtSettingsPage {
           onTap: (): void => this.addCustomSite()
         })
       }
-      ForEach(this.customSites, (site: BtSourceRule) => {
-        ListItem() {
-          ListRow({
-            title: site.name,
-            detail: site.searchUrl,
-            chevron: true,
-            isEnabled: !this.updatingSources,
-            onTap: (): void => this.editCustomSite(site)
-          })
-        }
-      }, (site: BtSourceRule): string =>
-        site.id + ':' + site.name + ':' + site.searchUrl + ':' + site.factoryId + ':' + (site.categories ?? []).join(','))
     }
-    .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
     .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
 
-    settingsGroupHeader('全部数据源')
-    ListItemGroup() {
-      if (this.rules.length === 0) {
-        ListItem() {
+    if (this.rules.length === 0) {
+      ListItem() {
+        Column() {
           Text('暂无可用数据源，请返回「订阅源管理」添加规范订阅源，或在上方手动添加数据源。')
             .fontSize(Tokens.fontCaption)
             .fontColor(Tokens.textSecondary)
             .width('100%')
             .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
-      } else if (this.filteredRules().length === 0) {
-        ListItem() {
-          Text('当前分类下暂无数据源')
+        .width('100%')
+        .margin({ top: 12 })
+        .borderRadius(Tokens.radiusL)
+        .backgroundColor(Tokens.card)
+      }
+    } else if (this.groupedFilteredRules().length === 0) {
+      ListItem() {
+        Column() {
+          Text('当前筛选条件下暂无数据源')
             .fontSize(Tokens.fontCaption)
             .fontColor(Tokens.textSecondary)
             .width('100%')
             .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
-      } else {
-        ForEach(this.filteredRules(), (rule: BtSourceRule) => {
-          ListItem() {
-            BtSourceRuleRow({
-              name: rule.name,
-              factoryId: rule.factoryId,
-              categories: effectiveBtSourceCategories(rule),
-              on: rule.enabled,
-              isEnabled: rule.supported && !this.updatingSources,
-              canEditCategory: !this.updatingSources,
-              detail: !rule.supported
-                ? (rule.factoryId === 'stremio'
-                  ? '需要合法 HTTPS 插件地址'
-                  : rule.factoryId === 'json' ? '需要合法 HTTPS 地址与适配器' : '需要 HTTPS RSS 地址')
-                : rule.nsfw ? '成人内容' : rule.description,
-              onEditCategories: (): void => this.editRuleCategories(rule),
-              onToggle: (enabled: boolean): void => {
-                void this.updateSources((): Promise<void> => this.sourceService().setRuleEnabled(rule.id, enabled));
-              }
-            })
-          }
-        }, (rule: BtSourceRule): string =>
-          rule.id + ':' + rule.enabled + ':' + effectiveBtSourceCategories(rule).join(','))
+        .width('100%')
+        .margin({ top: 12 })
+        .borderRadius(Tokens.radiusL)
+        .backgroundColor(Tokens.card)
       }
-      if (this.webSourceCount > 0) {
+    } else {
+      ForEach(this.groupedFilteredRules(), (group: SourceRuleGroup) => {
+        ListItemGroup() {
+          ListItem() {
+            this.ruleGroupCardHeader(group)
+          }
+          if (!this.isRuleGroupCollapsed(group.id)) {
+            ForEach(group.rules, (rule: BtSourceRule) => {
+              ListItem() {
+                BtSourceRuleRow({
+                  name: rule.name,
+                  factoryId: rule.factoryId,
+                  categories: effectiveBtSourceCategories(rule),
+                  on: group.subscriptionEnabled && rule.enabled,
+                  isEnabled: rule.supported && group.subscriptionEnabled && !this.updatingSources,
+                  canEditCategory: !this.updatingSources,
+                  isCustom: group.isCustom,
+                  probing: this.isProbing(rule.id),
+                  probeLabel: this.probeResults[rule.id]?.statusLabel ?? '',
+                  probeDetailCode: this.probeResults[rule.id]?.detailCode ?? '',
+                  detail: this.ruleDetailText(rule),
+                  onEdit: (): void => this.editCustomSite(rule),
+                  onProbe: (): void => { void this.probeSingleRule(rule); },
+                  onEditCategories: (): void => this.editRuleCategories(rule),
+                  onToggle: (enabled: boolean): void => {
+                    void this.updateSources((): Promise<void> => this.sourceService().setRuleEnabled(rule.id, enabled));
+                  }
+                })
+              }
+            }, (rule: BtSourceRule): string =>
+              rule.id + ':' + rule.name + ':' + (rule.description ?? '') + ':' +
+              (group.subscriptionEnabled ? '1' : '0') + ':' + rule.enabled + ':' +
+              effectiveBtSourceCategories(rule).join(',') + ':' +
+              (this.isProbing(rule.id) ? '1' : '0') + ':' +
+              (this.probeResults[rule.id]?.statusLabel ?? '') + ':' +
+              (this.probeResults[rule.id]?.detailCode ?? ''))
+          }
+        }
+        .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
+        .margin({ top: 12 })
+        .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
+      }, (group: SourceRuleGroup): string => this.groupKey(group))
+    }
+
+    if (this.ruleTab === 'online' && this.webSourceCount > 0) {
+      ListItemGroup() {
         ListItem() {
           ListRow({ title: '网页直链源暂未启用', trailing: this.webSourceCount + ' 个', interactive: false })
         }
       }
+      .margin({ top: 12 })
+      .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
     }
-    .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
-    .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
   }
 
   @Builder private trackersContent() {
@@ -991,7 +1745,7 @@ export struct BtSettingsPage {
     }
     .divider({ strokeWidth: 1, color: Tokens.separator, startMargin: 16, endMargin: 16 })
     .borderRadius(Tokens.radiusL).backgroundColor(Tokens.card).clip(true)
-    this.footerCaption('默认 Tracker 列表来源于 XIU2/TrackersListCollection（github.com/XIU2/TrackersListCollection），多个已启用列表将在刷新时自动合并去重。')
+    this.footerCaption('默认列表来自 XIU2/TrackersListCollection，多列表自动合并去重。')
   }
 
   build() {

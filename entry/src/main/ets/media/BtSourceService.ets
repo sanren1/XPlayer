@@ -1,10 +1,11 @@
 import { BtJsonQueryContext, BtJsonSourceClient } from './BtJsonSourceClient';
 import { filterBtItemsByRelevance, filterBtQualityBaseline } from './BtQualityModel';
 import { BtResourceItem, BtSiteFilter, BtSiteId, filterBtItems } from './BtRssModel';
-import { BtStremioClient } from './BtStremioClient';
+import { BtStremioClient, StremioQueryBundle } from './BtStremioClient';
 import { GenericRssClient } from './GenericRssClient';
 import { BtSourceCategory, BtSourceRule } from './BtSubscriptionModel';
 import { BtSubscriptionService } from './BtSubscriptionService';
+import { VodStreamCandidate } from './VodModel';
 
 export interface BtEndpoints {
   readonly mikanBaseUrl: string;
@@ -26,23 +27,87 @@ export interface BtSearchResult {
   readonly sources: Array<BtSourceRule>;
 }
 
+export interface StremioVodQueryResult {
+  readonly streams: Array<VodStreamCandidate>;
+  readonly failedSites: Array<BtSiteId>;
+  readonly sources: Array<BtSourceRule>;
+}
+
 interface BtSiteResult {
   readonly site: BtSiteId;
   readonly items: Array<BtResourceItem> | undefined;
 }
 
-interface StremioEpisodeCacheEntry {
+interface StremioCombinedResult {
+  readonly items: Array<BtResourceItem>;
+  readonly vodStreams: Array<VodStreamCandidate>;
+  readonly failedSites: Array<BtSiteId>;
+  readonly sources: Array<BtSourceRule>;
+}
+
+interface StremioCombinedCacheEntry {
   readonly expiresMs: number;
-  readonly result: BtSearchResult;
+  readonly result: StremioCombinedResult;
 }
 
 const STREMIO_EPISODE_CACHE_TTL_MS: number = 5 * 60 * 1000;
+const MAX_CACHE_ENTRIES: number = 64;
+
+function resolutionRank(resolution: string | undefined): number {
+  if (resolution === '2160p') return 4;
+  if (resolution === '1080p') return 3;
+  if (resolution === '720p') return 2;
+  if (resolution === '480p') return 1;
+  return 0;
+}
+
+function dedupeAndSortVodStreams(raw: ReadonlyArray<VodStreamCandidate>): Array<VodStreamCandidate> {
+  const seen: Set<string> = new Set<string>();
+  const list: Array<VodStreamCandidate> = [];
+  for (let i: number = 0; i < raw.length; i++) {
+    const item: VodStreamCandidate = raw[i];
+    const key: string = item.streamUrl ?? item.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(item);
+  }
+  list.sort((a: VodStreamCandidate, b: VodStreamCandidate): number => {
+    const diff: number = resolutionRank(b.resolution) - resolutionRank(a.resolution);
+    if (diff !== 0) return diff;
+    const srcDiff: number = a.sourceName.localeCompare(b.sourceName);
+    if (srcDiff !== 0) return srcDiff;
+    return a.id.localeCompare(b.id);
+  });
+  return list;
+}
 
 export class BtSourceService {
-  private static readonly stremioEpisodeCache: Map<string, StremioEpisodeCacheEntry> =
-    new Map<string, StremioEpisodeCacheEntry>();
-  private static readonly stremioEpisodeInFlight: Map<string, Promise<BtSearchResult>> =
-    new Map<string, Promise<BtSearchResult>>();
+  private static readonly stremioCache: Map<string, StremioCombinedCacheEntry> =
+    new Map<string, StremioCombinedCacheEntry>();
+  private static readonly stremioInFlight: Map<string, Promise<StremioCombinedResult>> =
+    new Map<string, Promise<StremioCombinedResult>>();
+
+  private static setStremioCacheEntry(key: string, value: StremioCombinedCacheEntry): void {
+    const now: number = Date.now();
+    const keys: Array<string> = Array.from(BtSourceService.stremioCache.keys());
+    for (let i: number = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      const existing: StremioCombinedCacheEntry | undefined = BtSourceService.stremioCache.get(k);
+      if (existing !== undefined && existing.expiresMs <= now) {
+        BtSourceService.stremioCache.delete(k);
+      }
+    }
+    if (BtSourceService.stremioCache.has(key)) {
+      BtSourceService.stremioCache.delete(key);
+    }
+    while (BtSourceService.stremioCache.size >= MAX_CACHE_ENTRIES) {
+      const oldest: string | undefined = BtSourceService.stremioCache.keys().next().value;
+      if (oldest === undefined) break;
+      BtSourceService.stremioCache.delete(oldest);
+    }
+    BtSourceService.stremioCache.set(key, value);
+  }
+
   static async query(keyword: string, site: BtSiteFilter, _endpoints: BtEndpoints, cacheDir: string,
     onBatch?: (result: BtSearchResult, completed: number, total: number) => boolean,
     context?: BtSearchContext): Promise<BtSearchResult> {
@@ -79,47 +144,140 @@ export class BtSourceService {
     cacheDir: string,
     forceRefresh: boolean = false
   ): Promise<BtSearchResult> {
+    const combined: StremioCombinedResult = await BtSourceService.queryStremioCombined(
+      'series',
+      imdbId,
+      cacheDir,
+      forceRefresh,
+      season,
+      episode
+    );
+    return {
+      items: combined.items.slice(),
+      failedSites: combined.failedSites.slice(),
+      sources: combined.sources.slice()
+    };
+  }
+
+  static async queryStremioMovieStreams(
+    imdbId: string,
+    cacheDir: string,
+    forceRefresh: boolean = false
+  ): Promise<StremioVodQueryResult> {
+    const combined: StremioCombinedResult = await BtSourceService.queryStremioCombined(
+      'movie',
+      imdbId,
+      cacheDir,
+      forceRefresh,
+      undefined,
+      undefined,
+      true
+    );
+    return {
+      streams: combined.vodStreams.slice(),
+      failedSites: combined.failedSites.slice(),
+      sources: combined.sources.slice()
+    };
+  }
+
+  static async queryStremioEpisodeStreams(
+    imdbId: string,
+    season: number,
+    episode: number,
+    cacheDir: string,
+    forceRefresh: boolean = false
+  ): Promise<StremioVodQueryResult> {
+    const combined: StremioCombinedResult = await BtSourceService.queryStremioCombined(
+      'series',
+      imdbId,
+      cacheDir,
+      forceRefresh,
+      season,
+      episode,
+      true
+    );
+    return {
+      streams: combined.vodStreams.slice(),
+      failedSites: combined.failedSites.slice(),
+      sources: combined.sources.slice()
+    };
+  }
+
+  private static async queryStremioCombined(
+    mediaType: 'movie' | 'series',
+    imdbId: string,
+    cacheDir: string,
+    forceRefresh: boolean,
+    season?: number,
+    episode?: number,
+    vodOnly: boolean = false
+  ): Promise<StremioCombinedResult> {
     const id: string = imdbId.trim();
-    const sources: Array<BtSourceRule> = await BtSubscriptionService.forCache(cacheDir).activeStremioRules('tv');
-    if (id.length === 0 || season <= 0 || episode <= 0 || sources.length === 0) {
-      return { items: [], failedSites: [], sources };
+    const category: BtSourceCategory = mediaType === 'movie' ? 'movie' : 'tv';
+    const subService: BtSubscriptionService = BtSubscriptionService.forCache(cacheDir);
+    const sources: Array<BtSourceRule> = vodOnly
+      ? await subService.activeVodStremioRules(category)
+      : await subService.activeStremioRules(category);
+    if (id.length === 0 || sources.length === 0) {
+      return { items: [], vodStreams: [], failedSites: [], sources };
     }
-    const cacheKey: string = `${id.toLowerCase()}:${season}:${episode}`;
+    if (mediaType === 'series' && (season === undefined || episode === undefined || season <= 0 || episode <= 0)) {
+      return { items: [], vodStreams: [], failedSites: [], sources };
+    }
+    const sourceSig: string = sources
+      .map((s: BtSourceRule): string => `${s.id}@${s.searchUrl}`)
+      .sort()
+      .join('|');
+    const cacheKey: string = mediaType === 'movie'
+      ? `movie:${id.toLowerCase()}|${sourceSig}`
+      : `series:${id.toLowerCase()}:${season}:${episode}|${sourceSig}`;
     if (!forceRefresh) {
-      const cached: StremioEpisodeCacheEntry | undefined = BtSourceService.stremioEpisodeCache.get(cacheKey);
+      const cached: StremioCombinedCacheEntry | undefined = BtSourceService.stremioCache.get(cacheKey);
       if (cached !== undefined && cached.expiresMs > Date.now()) {
         return {
           items: cached.result.items.slice(),
+          vodStreams: cached.result.vodStreams.slice(),
           failedSites: cached.result.failedSites.slice(),
           sources: cached.result.sources.slice()
         };
       }
-      const pending: Promise<BtSearchResult> | undefined = BtSourceService.stremioEpisodeInFlight.get(cacheKey);
+      const pending: Promise<StremioCombinedResult> | undefined = BtSourceService.stremioInFlight.get(cacheKey);
       if (pending !== undefined) {
         return pending;
       }
     }
-    const task: Promise<BtSearchResult> = BtSourceService.fetchStremioEpisode(id, season, episode, sources, cacheKey);
+    const task: Promise<StremioCombinedResult> = BtSourceService.fetchStremioCombined(
+      mediaType,
+      id,
+      sources,
+      cacheKey,
+      forceRefresh,
+      season,
+      episode
+    );
     if (!forceRefresh) {
-      BtSourceService.stremioEpisodeInFlight.set(cacheKey, task);
+      BtSourceService.stremioInFlight.set(cacheKey, task);
     }
     try {
       return await task;
     } finally {
-      if (BtSourceService.stremioEpisodeInFlight.get(cacheKey) === task) {
-        BtSourceService.stremioEpisodeInFlight.delete(cacheKey);
+      if (BtSourceService.stremioInFlight.get(cacheKey) === task) {
+        BtSourceService.stremioInFlight.delete(cacheKey);
       }
     }
   }
 
-  private static async fetchStremioEpisode(
+  private static async fetchStremioCombined(
+    mediaType: 'movie' | 'series',
     id: string,
-    season: number,
-    episode: number,
     sources: Array<BtSourceRule>,
-    cacheKey: string
-  ): Promise<BtSearchResult> {
+    cacheKey: string,
+    forceRefresh: boolean,
+    season?: number,
+    episode?: number
+  ): Promise<StremioCombinedResult> {
     const items: Array<BtResourceItem> = [];
+    const vodStreams: Array<VodStreamCandidate> = [];
     const failedSites: Array<BtSiteId> = [];
     let nextIndex: number = 0;
     const workerCount: number = Math.min(4, sources.length);
@@ -130,8 +288,11 @@ export class BtSourceService {
         nextIndex += 1;
         const rule: BtSourceRule = sources[idx];
         try {
-          const rows: Array<BtResourceItem> = await BtStremioClient.queryEpisode(rule, id, season, episode);
-          items.push(...rows);
+          const bundle: StremioQueryBundle = mediaType === 'movie'
+            ? await BtStremioClient.queryMovieBundle(rule, id, forceRefresh)
+            : await BtStremioClient.queryEpisodeBundle(rule, id, season ?? 1, episode ?? 1, forceRefresh);
+          items.push(...bundle.btItems);
+          vodStreams.push(...bundle.vodStreams);
         } catch (_) {
           failedSites.push(rule.id);
         }
@@ -142,12 +303,18 @@ export class BtSourceService {
       workers.push(runWorker());
     }
     await Promise.all(workers);
-    const result: BtSearchResult = { items: filterBtItems(items, 'all', '', ''), failedSites, sources };
-    if (failedSites.length === 0 || result.items.length > 0) {
-      BtSourceService.stremioEpisodeCache.set(cacheKey, {
+    const result: StremioCombinedResult = {
+      items: filterBtItems(items, 'all', '', ''),
+      vodStreams: dedupeAndSortVodStreams(vodStreams),
+      failedSites,
+      sources
+    };
+    if (failedSites.length === 0 || result.items.length > 0 || result.vodStreams.length > 0) {
+      BtSourceService.setStremioCacheEntry(cacheKey, {
         expiresMs: Date.now() + STREMIO_EPISODE_CACHE_TTL_MS,
         result: {
           items: result.items.slice(),
+          vodStreams: result.vodStreams.slice(),
           failedSites: result.failedSites.slice(),
           sources: result.sources.slice()
         }

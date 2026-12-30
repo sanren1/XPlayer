@@ -1,4 +1,8 @@
 import { sanitizeBtTrackerUrl } from './TrackerListModel.ts';
+import type { MacCmsParsedSubscription } from './MacCmsModel.ts';
+import { macCmsCanonicalKey, normalizeMacCmsApiUrl, parseMacCmsSubscriptionJson } from './MacCmsModel.ts';
+import type { WebSelectorRuleConfig } from './WebSelectorModel.ts';
+import { normalizeWebSelectorRule } from './WebSelectorModel.ts';
 
 export const DEFAULT_XPLAYER_SUBSCRIPTION_URL: string =
   'https://raw.githubusercontent.com/sanren1/XPlayer-Sources/main/dist/sources.json';
@@ -7,7 +11,37 @@ export const XPLAYER_SUBSCRIPTION_MIRRORS: ReadonlyArray<string> = [
 ];
 export const DEFAULT_XPLAYER_SUBSCRIPTION_NAME: string = 'XPlayer 官方订阅源';
 export const CUSTOM_SITE_SUBSCRIPTION_ID: string = '__custom_sites__';
+export const LOCAL_SUBSCRIPTION_URL_PREFIX: string = 'local://import/';
 export const MAX_BT_SUBSCRIPTION_BYTES: number = 1024 * 1024;
+
+export function utf8ByteLength(raw: string): number {
+  let bytes: number = 0;
+  for (let i: number = 0; i < raw.length; i++) {
+    const code: number = raw.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < raw.length) {
+        const next: number = raw.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function isLocalSubscriptionUrl(url: string): boolean {
+  return url.startsWith(LOCAL_SUBSCRIPTION_URL_PREFIX);
+}
 
 export const MOVIE_TV_JSON_SEED_VERSION: number = 6;
 
@@ -212,6 +246,7 @@ export const DEFAULT_MOVIE_TV_JSON_RULES: ReadonlyArray<BtSourceRule> = [
 export interface ParsedBtSubscription {
   readonly name?: string;
   readonly rules: Array<BtSourceRule>;
+  readonly notice?: string;
 }
 
 export interface CustomRssSiteUrls {
@@ -226,6 +261,13 @@ export interface BtSubscriptionRecord {
   readonly updatedMs: number;
   readonly rssCount: number;
   readonly webCount: number;
+  readonly onlineCount?: number;
+  readonly btCount?: number;
+  readonly enabled?: boolean;
+}
+
+export function isSubscriptionEnabled(record?: BtSubscriptionRecord): boolean {
+  return record === undefined || record.enabled !== false;
 }
 
 export type BtSourceCategory = 'anime' | 'tv' | 'movie' | 'other';
@@ -239,6 +281,22 @@ export function isBtSourceCategory(value: string | undefined): boolean {
 
 export function isBtJsonAdapterKind(value: string | undefined): boolean {
   return value === 'generic' || value === 'yts' || value === 'eztv' || value === 'knaben' || value === 'apibay';
+}
+
+export function isStremioHttpCapableRule(rule: BtSourceRule): boolean {
+  if (rule.factoryId !== 'stremio') return false;
+  if (rule.id === 'preset:torrentio') return false;
+  const base: string = rule.searchUrl
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/manifest\.json$/i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  return base !== 'https://torrentio.strem.fun';
+}
+
+export function isOnlineVodRule(rule: BtSourceRule): boolean {
+  return rule.factoryId === 'web-selector' || rule.factoryId === 'maccms' || isStremioHttpCapableRule(rule);
 }
 
 export function inferDefaultBtSourceCategories(id: string, name: string): Array<BtSourceCategory> {
@@ -305,9 +363,10 @@ export function ruleMatchesCategory(
 }
 
 export interface CustomBtSiteOptions {
-  readonly factoryId?: 'rss' | 'json' | 'stremio';
+  readonly factoryId?: 'rss' | 'json' | 'stremio' | 'web-selector' | 'maccms';
   readonly jsonAdapter?: BtJsonAdapterKind;
   readonly jsonMapping?: BtJsonMapping;
+  readonly webRule?: WebSelectorRuleConfig;
   readonly categories?: Array<BtSourceCategory>;
 }
 
@@ -316,16 +375,18 @@ export interface BtSourceRule {
   readonly subscriptionId: string;
   readonly name: string;
   readonly description: string;
-  readonly factoryId: 'rss' | 'json' | 'stremio' | 'web-selector';
+  readonly factoryId: 'rss' | 'json' | 'stremio' | 'web-selector' | 'maccms';
   readonly searchUrl: string;
   readonly latestUrl?: string;
   readonly tier: number;
   readonly nsfw: boolean;
   readonly enabled: boolean;
   readonly supported: boolean;
+  readonly deprecated?: boolean;
   readonly categories?: Array<BtSourceCategory>;
   readonly jsonAdapter?: BtJsonAdapterKind;
   readonly jsonMapping?: BtJsonMapping;
+  readonly webRule?: WebSelectorRuleConfig;
 }
 
 export interface BtSubscriptionState {
@@ -356,11 +417,13 @@ function normalizeRule(rule: BtSourceRule): BtSourceRule {
   if (rule.factoryId === 'json' && jsonAdapter === undefined && jsonMapping !== undefined) {
     jsonAdapter = 'generic';
   }
+  const webRule: WebSelectorRuleConfig | undefined = rule.factoryId === 'web-selector'
+    ? normalizeWebSelectorRule(rule.webRule as Object | undefined) : undefined;
   const searchUrl: string = rule.factoryId === 'stremio'
     ? (cleanStremioBaseUrl(rule.searchUrl) || rule.searchUrl)
     : rule.searchUrl;
   if (categories.length === 0 && jsonAdapter === rule.jsonAdapter &&
-    jsonMapping === rule.jsonMapping && searchUrl === rule.searchUrl) {
+    jsonMapping === rule.jsonMapping && webRule === rule.webRule && searchUrl === rule.searchUrl) {
     return rule;
   }
   const result: BtSourceRule = {
@@ -375,9 +438,11 @@ function normalizeRule(rule: BtSourceRule): BtSourceRule {
     nsfw: rule.nsfw,
     enabled: rule.enabled,
     supported: rule.supported,
+    deprecated: rule.deprecated === true ? true : undefined,
     categories: categories.length > 0 ? categories : undefined,
     jsonAdapter,
-    jsonMapping
+    jsonMapping,
+    webRule
   };
   return result;
 }
@@ -413,8 +478,12 @@ export function decodeBtSubscriptionState(text: string): BtSubscriptionState {
   if (Array.isArray(stored?.subscriptions)) {
     state.subscriptions = stored.subscriptions.filter((record: BtSubscriptionRecord): boolean =>
       typeof record?.id === 'string' && typeof record.name === 'string' && typeof record.url === 'string' &&
-      sanitizeBtTrackerUrl(record.url, '').length > 0 && Number.isFinite(record.updatedMs) &&
-      Number.isSafeInteger(record.rssCount) && Number.isSafeInteger(record.webCount));
+      (sanitizeBtTrackerUrl(record.url, '').length > 0 || isLocalSubscriptionUrl(record.url)) &&
+      Number.isFinite(record.updatedMs) &&
+      Number.isSafeInteger(record.rssCount) && Number.isSafeInteger(record.webCount) &&
+      (record.onlineCount === undefined || (Number.isSafeInteger(record.onlineCount) && record.onlineCount >= 0)) &&
+      (record.btCount === undefined || (Number.isSafeInteger(record.btCount) && record.btCount >= 0)) &&
+      (record.enabled === undefined || typeof record.enabled === 'boolean'));
   }
   if (Array.isArray(stored?.rules)) {
     const ids: Set<string> = new Set(state.subscriptions.map((record: BtSubscriptionRecord): string => record.id));
@@ -424,7 +493,7 @@ export function decodeBtSubscriptionState(text: string): BtSubscriptionState {
         typeof rule.name !== 'string' ||
         typeof rule.description !== 'string' ||
         (rule.factoryId !== 'rss' && rule.factoryId !== 'json' &&
-          rule.factoryId !== 'stremio' && rule.factoryId !== 'web-selector') ||
+          rule.factoryId !== 'stremio' && rule.factoryId !== 'web-selector' && rule.factoryId !== 'maccms') ||
         typeof rule.searchUrl !== 'string' ||
         (rule.latestUrl !== undefined && typeof rule.latestUrl !== 'string') ||
         !Number.isSafeInteger(rule.tier) ||
@@ -436,6 +505,8 @@ export function decodeBtSubscriptionState(text: string): BtSubscriptionState {
       if (!rule.supported) return true;
       if (rule.factoryId === 'rss') return buildRssSearchUrl(rule.searchUrl, '') !== undefined;
       if (rule.factoryId === 'stremio') return cleanStremioBaseUrl(rule.searchUrl).length > 0;
+      if (rule.factoryId === 'web-selector') return normalizeWebSelectorRule(rule.webRule as Object | undefined) !== undefined;
+      if (rule.factoryId === 'maccms') return normalizeMacCmsApiUrl(rule.searchUrl) !== undefined;
       if (rule.factoryId === 'json') {
         if (buildRssSearchUrl(rule.searchUrl, '') === undefined) return false;
         const mapping: BtJsonMapping | undefined = normalizeBtJsonMapping(rule.jsonMapping as Object | undefined);
@@ -494,11 +565,13 @@ interface XPlayerSourceItem {
   readonly type?: string;
   readonly adapter?: string;
   readonly mapping?: Object;
+  readonly webRule?: Object;
   readonly categories?: Array<string>;
   readonly searchUrl?: string;
   readonly latestUrl?: string;
   readonly tier?: number;
   readonly nsfw?: boolean;
+  readonly deprecated?: boolean;
   readonly enabledByDefault?: boolean;
 }
 
@@ -556,8 +629,16 @@ function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId:
     const isRss: boolean = source.type === 'rss';
     const isJson: boolean = source.type === 'json';
     const isStremio: boolean = source.type === 'stremio';
-    const factoryId: 'rss' | 'json' | 'stremio' | 'web-selector' = isRss
-      ? 'rss' : isJson ? 'json' : isStremio ? 'stremio' : 'web-selector';
+    const isMacCms: boolean = source.type === 'maccms';
+    const hasExplicitWebType: boolean = source.type === 'web-selector';
+    const hasMissingType: boolean = source.type === undefined ||
+      (typeof source.type === 'string' && source.type.trim().length === 0);
+    const candidateWebRule: WebSelectorRuleConfig | undefined = (hasExplicitWebType || hasMissingType)
+      ? normalizeWebSelectorRule(source as Object) : undefined;
+    const isWebSelector: boolean = hasExplicitWebType || (hasMissingType && candidateWebRule !== undefined);
+    if (!isRss && !isJson && !isStremio && !isWebSelector && !isMacCms) continue;
+    const factoryId: 'rss' | 'json' | 'stremio' | 'web-selector' | 'maccms' = isRss
+      ? 'rss' : isJson ? 'json' : isStremio ? 'stremio' : isMacCms ? 'maccms' : 'web-selector';
     const rawAdapter: string | undefined = typeof source.adapter === 'string' ? source.adapter.trim().toLowerCase() : undefined;
     const jsonMapping: BtJsonMapping | undefined = isJson ? normalizeBtJsonMapping(source.mapping) : undefined;
     let jsonAdapter: BtJsonAdapterKind | undefined = isJson && isBtJsonAdapterKind(rawAdapter)
@@ -565,11 +646,19 @@ function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId:
     if (isJson && jsonAdapter === undefined && jsonMapping !== undefined) {
       jsonAdapter = 'generic';
     }
+    const webRule: WebSelectorRuleConfig | undefined = isWebSelector ? candidateWebRule : undefined;
     const rawSearchUrl: string = typeof source.searchUrl === 'string' ? source.searchUrl.trim() : '';
     const cleanedStremioUrl: string = isStremio ? cleanStremioBaseUrl(rawSearchUrl) : '';
-    const searchUrl: string = isStremio && cleanedStremioUrl.length > 0 ? cleanedStremioUrl : rawSearchUrl;
+    const normalizedMacCmsUrl: string | undefined = isMacCms ? normalizeMacCmsApiUrl(rawSearchUrl) : undefined;
+    const searchUrl: string = isStremio && cleanedStremioUrl.length > 0
+      ? cleanedStremioUrl
+      : isMacCms && normalizedMacCmsUrl !== undefined
+        ? normalizedMacCmsUrl
+        : (isWebSelector && webRule !== undefined && rawSearchUrl.length === 0 ? webRule.searchUrl : rawSearchUrl);
     const rawLatest: string | undefined = source.latestUrl;
-    const latestUrl: string | undefined = typeof rawLatest === 'string' ? buildRssSearchUrl(rawLatest.trim(), '') : undefined;
+    const latestUrl: string | undefined = isMacCms
+      ? normalizedMacCmsUrl
+      : (typeof rawLatest === 'string' ? buildRssSearchUrl(rawLatest.trim(), '') : undefined);
     const tier: number = typeof source.tier === 'number' && Number.isSafeInteger(source.tier) ? source.tier : 0;
     const nsfw: boolean = typeof source.nsfw === 'boolean' ? source.nsfw :
       /nsfw|里站|里番|sukebei|nyaa\[h\]/i.test(name + ' ' + description + ' ' + searchUrl);
@@ -578,18 +667,24 @@ function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId:
       ? urlValid
       : isStremio
         ? cleanedStremioUrl.length > 0
-        : isJson
-          ? (urlValid && jsonAdapter !== undefined && (jsonAdapter !== 'generic' || jsonMapping !== undefined))
-          : false;
-    const enabled: boolean = supported && (typeof source.enabledByDefault === 'boolean' ? source.enabledByDefault : !nsfw);
+        : isMacCms
+          ? normalizedMacCmsUrl !== undefined
+          : isJson
+            ? (urlValid && jsonAdapter !== undefined && (jsonAdapter !== 'generic' || jsonMapping !== undefined))
+            : webRule !== undefined;
+    const deprecated: boolean = source.deprecated === true;
+    const enabled: boolean = supported && !deprecated &&
+      (typeof source.enabledByDefault === 'boolean' ? source.enabledByDefault : !nsfw);
     const parsedCategories: Array<BtSourceCategory> = normalizeBtSourceCategories(source.categories);
     const rawId: string = typeof source.id === 'string' ? source.id.trim() : '';
-    const id: string = rawId.length > 0 ?
-      subscriptionId + ':' + rawId :
-      JSON.stringify([subscriptionId, factoryId, name, searchUrl]);
+    const id: string = rawId.length > 0
+      ? subscriptionId + ':' + rawId
+      : (isMacCms && normalizedMacCmsUrl !== undefined
+        ? subscriptionId + ':maccms:' + macCmsCanonicalKey(normalizedMacCmsUrl)
+        : JSON.stringify([subscriptionId, factoryId, name, searchUrl]));
     const categories: Array<BtSourceCategory> = parsedCategories.length > 0
       ? parsedCategories
-      : inferDefaultBtSourceCategories(rawId, name);
+      : (isMacCms ? ['anime', 'tv', 'movie'] : inferDefaultBtSourceCategories(rawId, name));
     const rule: BtSourceRule = {
       id,
       subscriptionId,
@@ -602,9 +697,11 @@ function parseXPlayerSourcesV1(manifest: XPlayerSourcesManifest, subscriptionId:
       nsfw,
       supported,
       enabled,
+      deprecated: deprecated ? true : undefined,
       categories,
       jsonAdapter,
-      jsonMapping
+      jsonMapping,
+      webRule
     };
     rules.set(id, rule);
   }
@@ -637,21 +734,402 @@ function parseAnimekoRules(raw: AnimekoExport | Array<AnimekoSource> | null, sub
   return Array.from(rules.values());
 }
 
-export function parseBtSubscription(rawText: string, subscriptionId: string): ParsedBtSubscription {
-  if (rawText.length > MAX_BT_SUBSCRIPTION_BYTES) return { rules: [] };
-  try {
-    const parsed: XPlayerSourcesManifest | AnimekoExport | Array<AnimekoSource> | null =
-      JSON.parse(rawText) as XPlayerSourcesManifest | AnimekoExport | Array<AnimekoSource> | null;
-    if (parsed !== null && !Array.isArray(parsed)) {
-      const manifest: XPlayerSourcesManifest = parsed as XPlayerSourcesManifest;
-      if (manifest.schemaVersion === 1 && Array.isArray(manifest.sources)) {
-        return parseXPlayerSourcesV1(manifest, subscriptionId);
+export interface KazumiIndexEntry {
+  readonly name: string;
+  readonly ruleUrl: string;
+  readonly version?: string;
+  readonly author?: string;
+  readonly type?: string;
+  readonly description?: string;
+  readonly baseUrl?: string;
+}
+
+const GITHUB_SEGMENT_RE: RegExp = /^[A-Za-z0-9._\-]+$/;
+
+function pushUniqueUrl(list: Array<string>, url: string): void {
+  if (url.length > 0 && list.indexOf(url) < 0) {
+    list.push(url);
+  }
+}
+
+function safeSubPath(raw: string): string | undefined {
+  const trimmed: string = raw.replace(/^\/+|\/+$/g, '');
+  if (trimmed.length === 0) return '';
+  const parts: Array<string> = trimmed.split('/');
+  const encoded: Array<string> = [];
+  for (const part of parts) {
+    if (part.length === 0 || part === '.' || part === '..' || /[\\\x00-\x1f\x7f]/.test(part)) {
+      return undefined;
+    }
+    encoded.push(part);
+  }
+  return encoded.join('/');
+}
+
+export function normalizeKazumiRepoSubscriptionUrls(rawUrl: string): Array<string> {
+  const clean: string = sanitizeBtTrackerUrl(rawUrl, '');
+  if (clean.length === 0) return [];
+  const rawNoQuery: string = rawUrl.trim().split(/[?#]/)[0];
+  const hadTrailingSlash: boolean = rawNoQuery.endsWith('/');
+  const noQuery: string = clean.split(/[?#]/)[0];
+  const candidates: Array<string> = [];
+
+  const ghBlobMatch: RegExpExecArray | null =
+    /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(?:(.+)\/)?index\.json$/i.exec(noQuery);
+  if (ghBlobMatch !== null) {
+    const owner: string = ghBlobMatch[1];
+    const repo: string = ghBlobMatch[2].replace(/\.git$/i, '');
+    const branch: string = ghBlobMatch[3];
+    const sub: string | undefined = ghBlobMatch[4] !== undefined ? safeSubPath(ghBlobMatch[4]) : '';
+    if (GITHUB_SEGMENT_RE.test(owner) && GITHUB_SEGMENT_RE.test(repo) &&
+      GITHUB_SEGMENT_RE.test(branch) && sub !== undefined) {
+      const prefix: string = sub.length > 0 ? sub + '/' : '';
+      pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${prefix}index.json`);
+      pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${prefix}index.json`);
+      return candidates;
+    }
+  }
+
+  const ghTreeMatch: RegExpExecArray | null =
+    /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/tree\/([^/]+)(?:\/(.*))?$/i.exec(noQuery);
+  if (ghTreeMatch !== null) {
+    const owner: string = ghTreeMatch[1];
+    const repo: string = ghTreeMatch[2].replace(/\.git$/i, '');
+    const branch: string = ghTreeMatch[3];
+    const sub: string | undefined = ghTreeMatch[4] !== undefined ? safeSubPath(ghTreeMatch[4]) : '';
+    if (GITHUB_SEGMENT_RE.test(owner) && GITHUB_SEGMENT_RE.test(repo) &&
+      GITHUB_SEGMENT_RE.test(branch) && sub !== undefined) {
+      const prefix: string = sub.length > 0 ? sub + '/' : '';
+      pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${prefix}index.json`);
+      pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${prefix}index.json`);
+      return candidates;
+    }
+  }
+
+  const ghRepoMatch: RegExpExecArray | null =
+    /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(noQuery);
+  if (ghRepoMatch !== null) {
+    const owner: string = ghRepoMatch[1];
+    const repo: string = ghRepoMatch[2];
+    if (GITHUB_SEGMENT_RE.test(owner) && GITHUB_SEGMENT_RE.test(repo)) {
+      pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/main/index.json`);
+      pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@main/index.json`);
+      pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/master/index.json`);
+      pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@master/index.json`);
+      return candidates;
+    }
+  }
+
+  const ghRawMatch: RegExpExecArray | null =
+    /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(noQuery);
+  if (ghRawMatch !== null) {
+    const owner: string = ghRawMatch[1];
+    const repo: string = ghRawMatch[2];
+    const branch: string = ghRawMatch[3];
+    const rest: string = (ghRawMatch[4] ?? '').replace(/^\/+/, '');
+    if (GITHUB_SEGMENT_RE.test(owner) && GITHUB_SEGMENT_RE.test(repo) && GITHUB_SEGMENT_RE.test(branch)) {
+      const isIndex: boolean = /(?:^|\/)index\.json$/i.test(rest);
+      const isDir: boolean = rest.length === 0 || rest.endsWith('/');
+      if (isIndex || isDir) {
+        const rawDir: string = isIndex ? rest.replace(/(?:^|\/)index\.json$/i, '') : rest;
+        const sub: string | undefined = safeSubPath(rawDir);
+        if (sub !== undefined) {
+          const prefix: string = sub.length > 0 ? sub + '/' : '';
+          pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${prefix}index.json`);
+          pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${prefix}index.json`);
+          return candidates;
+        }
       }
     }
-    return { rules: parseAnimekoRules(parsed as AnimekoExport | Array<AnimekoSource> | null, subscriptionId) };
+  }
+
+  if (/\/index\.json$/i.test(noQuery)) {
+    pushUniqueUrl(candidates, clean);
+    return candidates;
+  }
+
+  if ((noQuery.endsWith('/') || hadTrailingSlash) && !clean.includes('?') && !clean.includes('#')) {
+    pushUniqueUrl(candidates, noQuery.replace(/\/+$/, '') + '/index.json');
+    return candidates;
+  }
+
+  return [];
+}
+
+export function normalizeGithubJsonSubscriptionUrls(rawUrl: string): Array<string> {
+  const clean: string = sanitizeBtTrackerUrl(rawUrl, '');
+  if (clean.length === 0) return [];
+  const noQuery: string = clean.split(/[?#]/)[0];
+  const candidates: Array<string> = [];
+
+  const ghBlobMatch: RegExpExecArray | null =
+    /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+\.json)$/i.exec(noQuery);
+  if (ghBlobMatch !== null) {
+    const owner: string = ghBlobMatch[1];
+    const repo: string = ghBlobMatch[2].replace(/\.git$/i, '');
+    const branch: string = ghBlobMatch[3];
+    const sub: string | undefined = safeSubPath(ghBlobMatch[4]);
+    if (GITHUB_SEGMENT_RE.test(owner) && GITHUB_SEGMENT_RE.test(repo) &&
+      GITHUB_SEGMENT_RE.test(branch) && sub !== undefined && sub.length > 0) {
+      pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${sub}`);
+      pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${sub}`);
+      return candidates;
+    }
+  }
+
+  const ghRawMatch: RegExpExecArray | null =
+    /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+\.json)$/i.exec(noQuery);
+  if (ghRawMatch !== null) {
+    const owner: string = ghRawMatch[1];
+    const repo: string = ghRawMatch[2];
+    const branch: string = ghRawMatch[3];
+    const sub: string | undefined = safeSubPath(ghRawMatch[4]);
+    if (GITHUB_SEGMENT_RE.test(owner) && GITHUB_SEGMENT_RE.test(repo) &&
+      GITHUB_SEGMENT_RE.test(branch) && sub !== undefined && sub.length > 0) {
+      pushUniqueUrl(candidates, `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${sub}`);
+      pushUniqueUrl(candidates, `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${sub}`);
+      return candidates;
+    }
+  }
+
+  return [];
+}
+
+function resolveKazumiIndexRuleUrl(rec: Record<string, Object>, name: string, baseDir: string): string | undefined {
+  const rawUrl: Object | undefined = rec['url'];
+  if (typeof rawUrl === 'string' && rawUrl.trim().length > 0) {
+    const cleanUrl: string = sanitizeBtTrackerUrl(rawUrl.trim(), '');
+    if (cleanUrl.length > 0) return cleanUrl;
+  }
+  const relKeys: ReadonlyArray<string> = ['fileName', 'file', 'path'];
+  for (const key of relKeys) {
+    const rawRel: Object | undefined = rec[key];
+    if (typeof rawRel === 'string' && rawRel.trim().length > 0) {
+      let rel: string = rawRel.trim();
+      if (rel.startsWith('/') || rel.includes('\\') || /[\x00-\x1f\x7f]/.test(rel)) {
+        return undefined;
+      }
+      if (rel.startsWith('./')) rel = rel.slice(2);
+      const segments: Array<string> = rel.split('/');
+      const encoded: Array<string> = [];
+      for (const seg of segments) {
+        if (seg.length === 0 || seg === '.') continue;
+        if (seg === '..') return undefined;
+        encoded.push(encodeURIComponent(seg));
+      }
+      if (encoded.length === 0) return undefined;
+      const candidate: string = baseDir + encoded.join('/');
+      return sanitizeBtTrackerUrl(candidate, '').length > 0 ? candidate : undefined;
+    }
+  }
+  const fallback: string = baseDir + encodeURIComponent(name) + '.json';
+  return sanitizeBtTrackerUrl(fallback, '').length > 0 ? fallback : undefined;
+}
+
+export function parseKazumiIndexManifest(rawText: string, indexUrl: string): Array<KazumiIndexEntry> {
+  if (utf8ByteLength(rawText) > MAX_BT_SUBSCRIPTION_BYTES) return [];
+  const cleanIndexUrl: string = sanitizeBtTrackerUrl(indexUrl, '');
+  if (cleanIndexUrl.length === 0) return [];
+  const noQuery: string = cleanIndexUrl.split(/[?#]/)[0];
+  const lastSlash: number = noQuery.lastIndexOf('/');
+  if (lastSlash < 0) return [];
+  const baseDir: string = noQuery.slice(0, lastSlash + 1);
+  if (!/^https:\/\/[^/?#]+\//i.test(baseDir)) return [];
+
+  let parsed: Object | null = null;
+  try {
+    parsed = JSON.parse(rawText) as Object | null;
+  } catch (_) {
+    return [];
+  }
+  if (parsed === null || parsed === undefined) return [];
+
+  let rawItems: Array<Object> | undefined = undefined;
+  if (Array.isArray(parsed)) {
+    rawItems = parsed as Array<Object>;
+  } else if (typeof parsed === 'object') {
+    const rec: Record<string, Object> = parsed as Record<string, Object>;
+    if (rec['schemaVersion'] === 1 && Array.isArray(rec['sources'])) {
+      return [];
+    }
+    if (Array.isArray(rec['rules'])) {
+      rawItems = rec['rules'] as Array<Object>;
+    } else if (Array.isArray(rec['plugins'])) {
+      rawItems = rec['plugins'] as Array<Object>;
+    } else if (Array.isArray(rec['items'])) {
+      rawItems = rec['items'] as Array<Object>;
+    }
+  }
+  if (rawItems === undefined || rawItems.length === 0) return [];
+
+  const result: Array<KazumiIndexEntry> = [];
+  const seenUrls: Set<string> = new Set<string>();
+  for (const entry of rawItems) {
+    if (entry === null || entry === undefined || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const item: Record<string, Object> = entry as Record<string, Object>;
+    const rawName: Object | undefined = item['name'];
+    if (typeof rawName !== 'string' || rawName.trim().length === 0) continue;
+    const hasInlineSearchList: boolean = typeof item['searchList'] === 'string' && item['searchList'].trim().length > 0;
+    const hasInlineChapterRoads: boolean = typeof item['chapterRoads'] === 'string' && item['chapterRoads'].trim().length > 0;
+    if (hasInlineSearchList || hasInlineChapterRoads) continue;
+    const name: string = rawName.trim();
+    const ruleUrl: string | undefined = resolveKazumiIndexRuleUrl(item, name, baseDir);
+    if (ruleUrl === undefined) continue;
+    const dedupeKey: string = ruleUrl.toLowerCase();
+    if (seenUrls.has(dedupeKey)) continue;
+    seenUrls.add(dedupeKey);
+    const version: string | undefined = typeof item['version'] === 'string' && item['version'].trim().length > 0
+      ? item['version'].trim()
+      : (typeof item['api'] === 'string' && item['api'].trim().length > 0 ? item['api'].trim() : undefined);
+    const author: string | undefined = typeof item['author'] === 'string' && item['author'].trim().length > 0
+      ? item['author'].trim() : undefined;
+    const type: string | undefined = typeof item['type'] === 'string' && item['type'].trim().length > 0
+      ? item['type'].trim() : undefined;
+    const description: string | undefined = typeof item['description'] === 'string' && item['description'].trim().length > 0
+      ? item['description'].trim() : undefined;
+    const rawBaseUrl: Object | undefined = item['baseUrl'] ?? item['baseURL'];
+    const baseUrl: string | undefined = typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length > 0
+      ? rawBaseUrl.trim() : undefined;
+    result.push({ name, ruleUrl, version, author, type, description, baseUrl });
+  }
+  return result;
+}
+
+export function parseKazumiRuleObject(raw: Object, subscriptionId: string, indexMeta?: KazumiIndexEntry): BtSourceRule | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec: Record<string, Object> = raw as Record<string, Object>;
+  const rawSearchMode: Object | undefined = rec['searchMode'];
+  const rawChapterMode: Object | undefined = rec['chapterMode'];
+  if (typeof rawSearchMode === 'string' && rawSearchMode.trim().length > 0 && rawSearchMode.trim().toLowerCase() !== 'xpath') {
+    return undefined;
+  }
+  if (typeof rawChapterMode === 'string' && rawChapterMode.trim().length > 0 && rawChapterMode.trim().toLowerCase() !== 'xpath') {
+    return undefined;
+  }
+  const webRule: WebSelectorRuleConfig | undefined = normalizeWebSelectorRule(raw);
+  if (webRule === undefined) return undefined;
+  const rawName: Object | undefined = rec['name'];
+  const name: string = typeof rawName === 'string' && rawName.trim().length > 0
+    ? rawName.trim()
+    : (indexMeta !== undefined && indexMeta.name.trim().length > 0
+      ? indexMeta.name.trim()
+      : (webRule.baseUrl.match(/^https?:\/\/([^/?#:]+)/i)?.[1] ?? '网页规则源'));
+  const rawDesc: Object | undefined = rec['description'];
+  const description: string = typeof rawDesc === 'string' && rawDesc.trim().length > 0
+    ? rawDesc.trim()
+    : (indexMeta?.description !== undefined && indexMeta.description.trim().length > 0
+      ? indexMeta.description.trim()
+      : 'Kazumi 兼容网页规则');
+  const rawCategories: Object | undefined = rec['categories'];
+  const parsedCategories: Array<BtSourceCategory> = Array.isArray(rawCategories)
+    ? normalizeBtSourceCategories(rawCategories as Array<string>)
+    : [];
+  const rawType: string = typeof rec['type'] === 'string' && rec['type'].trim().length > 0
+    ? rec['type'].trim().toLowerCase()
+    : (indexMeta?.type !== undefined ? indexMeta.type.trim().toLowerCase() : '');
+  const typeCategories: Array<BtSourceCategory> = rawType === 'anime'
+    ? ['anime']
+    : rawType === 'movie'
+      ? ['movie']
+      : rawType === 'tv' ? ['tv'] : [];
+  const inferred: Array<BtSourceCategory> = inferDefaultBtSourceCategories('', name);
+  const categories: Array<BtSourceCategory> = parsedCategories.length > 0
+    ? parsedCategories
+    : (typeCategories.length > 0
+      ? typeCategories
+      : (inferred.length > 0 && !(inferred.length === 1 && inferred[0] === 'other') ? inferred : ['anime']));
+  const rawNsfw: Object | undefined = rec['nsfw'];
+  const nsfw: boolean = typeof rawNsfw === 'boolean'
+    ? rawNsfw
+    : /nsfw|里站|里番|sukebei|nyaa\[h\]/i.test(name + ' ' + description + ' ' + webRule.baseUrl);
+  const deprecated: boolean = rec['deprecated'] === true;
+  const id: string = JSON.stringify([subscriptionId, 'web-selector', name, webRule.searchUrl]);
+  return {
+    id,
+    subscriptionId,
+    name,
+    description,
+    factoryId: 'web-selector',
+    searchUrl: webRule.searchUrl,
+    tier: 0,
+    nsfw,
+    enabled: !nsfw && !deprecated,
+    supported: true,
+    deprecated: deprecated ? true : undefined,
+    categories,
+    webRule
+  };
+}
+
+export function parseImportedSubscriptionPayload(
+  rawText: string,
+  subscriptionId: string,
+  fallbackName?: string
+): ParsedBtSubscription {
+  if (utf8ByteLength(rawText) > MAX_BT_SUBSCRIPTION_BYTES) return { rules: [] };
+  let parsed: Object | null = null;
+  try {
+    parsed = JSON.parse(rawText) as Object | null;
   } catch (_) {
     return { rules: [] };
   }
+  if (parsed === null || parsed === undefined) return { rules: [] };
+
+  if (!Array.isArray(parsed) && typeof parsed === 'object') {
+    const manifest: XPlayerSourcesManifest = parsed as XPlayerSourcesManifest;
+    if (manifest.schemaVersion === 1 && Array.isArray(manifest.sources)) {
+      const result: ParsedBtSubscription = parseXPlayerSourcesV1(manifest, subscriptionId);
+      return { name: result.name ?? fallbackName, rules: result.rules };
+    }
+    const rec: Record<string, Object> = parsed as Record<string, Object>;
+    const wrappedRules: Object | undefined = rec['rules'];
+    if (Array.isArray(wrappedRules)) {
+      const kazumiRules: Array<BtSourceRule> = [];
+      for (const entry of wrappedRules as Array<Object>) {
+        const rule: BtSourceRule | undefined = parseKazumiRuleObject(entry, subscriptionId);
+        if (rule !== undefined) kazumiRules.push(rule);
+      }
+      if (kazumiRules.length > 0) {
+        const rawListName: Object | undefined = rec['name'];
+        const listName: string | undefined = typeof rawListName === 'string' && rawListName.trim().length > 0
+          ? rawListName.trim() : fallbackName;
+        return { name: listName, rules: kazumiRules };
+      }
+    }
+    const singleRule: BtSourceRule | undefined = parseKazumiRuleObject(parsed, subscriptionId);
+    if (singleRule !== undefined) {
+      return { name: fallbackName ?? singleRule.name, rules: [singleRule] };
+    }
+    const macCms: MacCmsParsedSubscription = parseMacCmsSubscriptionJson(parsed, subscriptionId, fallbackName);
+    if (macCms.rules.length > 0) {
+      return { name: macCms.name ?? fallbackName, rules: macCms.rules, notice: macCms.notice };
+    }
+    return {
+      name: fallbackName,
+      rules: parseAnimekoRules(parsed as AnimekoExport, subscriptionId)
+    };
+  }
+
+  if (Array.isArray(parsed)) {
+    const kazumiRules: Array<BtSourceRule> = [];
+    for (const entry of parsed as Array<Object>) {
+      const rule: BtSourceRule | undefined = parseKazumiRuleObject(entry, subscriptionId);
+      if (rule !== undefined) kazumiRules.push(rule);
+    }
+    if (kazumiRules.length > 0) {
+      return { name: fallbackName ?? 'Kazumi 规则导入', rules: kazumiRules };
+    }
+    return {
+      name: fallbackName,
+      rules: parseAnimekoRules(parsed as Array<AnimekoSource>, subscriptionId)
+    };
+  }
+
+  return { rules: [] };
+}
+
+export function parseBtSubscription(rawText: string, subscriptionId: string): ParsedBtSubscription {
+  return parseImportedSubscriptionPayload(rawText, subscriptionId);
 }
 
 export function parseAnimekoSubscription(rawJson: string, subscriptionId: string): Array<BtSourceRule> {

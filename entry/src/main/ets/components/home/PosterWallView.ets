@@ -42,6 +42,8 @@ export class PosterWallDataSource implements IDataSource {
   private snapshot: PosterLayoutSnapshot | undefined = undefined;
   private readonly changedArtwork: Set<string> = new Set<string>();
   private rawGroups: Array<PosterGroup> = [];
+  private aggregatingScope: string = '';
+  private hasLiveGroups: boolean = false;
   private lastSearching: boolean = false;
   private groupTransform: ((groups: ReadonlyArray<PosterGroup>) => Array<PosterGroup>) | undefined = undefined;
   private onGroupsApplied: (() => void) | undefined = undefined;
@@ -60,8 +62,15 @@ export class PosterWallDataSource implements IDataSource {
   }
 
   hydrateFromSnapshot(scope: string, snapshot: PosterLayoutSnapshot): void {
-    this.aggregator.cancel();
+    if (this.scope === scope && (this.hasLiveGroups || this.aggregatingScope === scope)) {
+      return;
+    }
+    if (this.scope !== scope) {
+      this.aggregator.cancel();
+      this.aggregatingScope = '';
+    }
     this.scope = scope;
+    this.hasLiveGroups = false;
     this.resetArtwork();
     for (const key of Object.keys(snapshot.posters)) {
       this.posters.set(key, snapshot.posters[key]);
@@ -132,9 +141,44 @@ export class PosterWallDataSource implements IDataSource {
     return currentGroups !== expectedGroups;
   }
 
+  private tilesPending: boolean = false;
+  private reapplyPending: boolean = false;
+  private reapplyDueAt: number = 0;
+
+  private ensureFrame(): void {
+    if (this.frame >= 0) return;
+    this.frame = setTimeout((): void => {
+      this.frame = -1;
+      if (this.tilesPending) {
+        this.tilesPending = false;
+        this.rows.forEach((row: PosterWallRow): void => this.updateProgress(row));
+      }
+      if (this.reapplyPending) {
+        if (Date.now() >= this.reapplyDueAt) {
+          this.reapplyPending = false;
+          this.reapplyDueAt = 0;
+          if (this.rawGroups.length > 0) this.apply(this.rawGroups, this.lastSearching);
+        } else {
+          this.ensureFrame();
+        }
+      }
+    }, 16);
+  }
+
   reapplyGroups(): void {
+    this.reapplyPending = false;
+    this.reapplyDueAt = 0;
     if (this.rawGroups.length === 0) return;
     this.apply(this.rawGroups, this.lastSearching);
+  }
+
+  scheduleReapplyGroups(delayMs: number = 180): void {
+    if (this.rawGroups.length === 0) return;
+    if (!this.reapplyPending) {
+      this.reapplyPending = true;
+      this.reapplyDueAt = Date.now() + Math.max(0, delayMs);
+    }
+    this.ensureFrame();
   }
 
   update(kind: 'local' | 'server', root: string, path: string, view: FolderView,
@@ -143,12 +187,26 @@ export class PosterWallDataSource implements IDataSource {
     if (scope !== this.scope) {
       this.scope = scope;
       this.rawGroups = [];
+      this.hasLiveGroups = false;
       this.lastSearching = false;
       this.resetArtwork();
+      this.reapplyPending = false;
+      this.reapplyDueAt = 0;
+      this.tilesPending = false;
+      clearTimeout(this.frame);
+      this.frame = -1;
+      this.rows = [];
+      this.index.clear();
+      this.rowsByMatch.clear();
+      this.visible.clear();
+      this.listeners.forEach((listener: DataChangeListener): void => listener.onDataReloaded());
     }
+    this.aggregatingScope = scope;
     this.aggregator.submit({ kind, root, path, view, children }, (groups: Array<PosterGroup>): void => {
+      if (this.aggregatingScope === scope) this.aggregatingScope = '';
       if (scope === this.scope) {
         this.rawGroups = groups;
+        this.hasLiveGroups = groups.length > 0;
         this.lastSearching = searching;
         this.apply(groups, searching); // a result for a directory already left is dropped
         if (!searching) this.onGroupsApplied?.();
@@ -163,8 +221,11 @@ export class PosterWallDataSource implements IDataSource {
     const folders: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-folder');
     const videos: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-video');
     // Applying the latest tile map here supersedes any pending progress refresh.
-    clearTimeout(this.frame);
-    this.frame = -1;
+    this.tilesPending = false;
+    if (!this.reapplyPending) {
+      clearTimeout(this.frame);
+      this.frame = -1;
+    }
     this.rowsByMatch.clear();
     const reuse = (id: string): PosterWallRow => {
       const at: number | undefined = this.index.get(id);
@@ -232,11 +293,8 @@ export class PosterWallDataSource implements IDataSource {
 
   setTiles(tiles: ReadonlyMap<string, VideoTileInfo>): void {
     this.tiles = tiles;
-    if (this.frame >= 0) return;
-    this.frame = setTimeout((): void => {
-      this.frame = -1;
-      this.rows.forEach((row: PosterWallRow): void => this.updateProgress(row));
-    }, 16);
+    this.tilesPending = true;
+    this.ensureFrame();
   }
 
   titleOf(key: string): string | undefined {
@@ -268,10 +326,17 @@ export class PosterWallDataSource implements IDataSource {
 
   /** A grouping still in flight belongs to a directory that is gone. */
   cancelAggregation(): void {
+    this.aggregatingScope = '';
+    this.reapplyPending = false;
+    this.reapplyDueAt = 0;
     this.aggregator.cancel();
   }
 
   cancelFrame(): void {
+    this.aggregatingScope = '';
+    this.reapplyPending = false;
+    this.reapplyDueAt = 0;
+    this.tilesPending = false;
     this.aggregator.cancel();
     clearTimeout(this.frame);
     this.frame = -1;
@@ -406,7 +471,7 @@ struct PosterWallCard {
       PosterTile({
         title: this.row.title ?? this.row.group.title, episode: this.row.watchBadge, folder: this.row.group.folder !== undefined && this.row.group.video === undefined,
         groupId: this.row.group.id, posterFile: this.row.posterFile, thumbPath: this.row.info.thumbPath,
-        onVisible: () => { if (this.row.group !== undefined) this.onVisible(this.row.group); },
+        onVisible: (): void => {},
         onTap: () => { if (this.row.group !== undefined) this.onDetail(this.row.group, this.row.posterFile); }
       })
         .bindContextMenuByResponseType(this.menu(this.row.group), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })

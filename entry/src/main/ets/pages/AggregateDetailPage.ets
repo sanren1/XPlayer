@@ -1,8 +1,9 @@
 import { UIUtils } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
-import { fileUri } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import torrentNapi from 'libxplayer_torrent.so';
 import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
+import { TouchFeedback } from '../components/TouchFeedback';
 import { ImmersivePressSurface, immersiveMenuMaterial, TouchLightButton } from '../components/GlassSurface';
 import { InteractiveSegmentBar, SegmentBarItem } from '../components/common/InteractiveSegmentBar';
 import { SheetDialog } from '../components/SheetDialog';
@@ -16,12 +17,15 @@ import {
   playOwnedEpisodeFile,
   releaseAggregateDetailPayload
 } from '../components/bt/AggregateDetailBridge';
-import { pushBtPlayback } from '../components/home/HomePlayback';
+import { PlayerRouteParams, pushBtPlayback, pushPlayer } from '../components/home/HomePlayback';
 import { DEFAULT_PREFERENCES, AppPreferences } from '../data/PreferencesModel';
+import { isUnfinishedProgress } from '../data/ContinueWatchingModel';
 import { SavedLocalFolder } from '../data/LocalFolderModel';
 import { formatSize } from '../data/MediaInfoModel';
 import { loadTmdbKey, peekTmdbKey } from '../data/TmdbKey';
-import { ensureWatchMarksLoaded, peekWatchMark, toggleWatchMark } from '../data/WatchMarkStore';
+import { VodProgressRecord } from '../data/UnifiedContinueModel';
+import { VodProgressStore } from '../data/VodProgressStore';
+import { ensureWatchMarksLoaded, peekWatchMark, peekWatchMarkRecord, toggleWatchMark } from '../data/WatchMarkStore';
 import {
   AggregateEpisodeCardModel,
   AggregateMetaEpisode,
@@ -37,8 +41,19 @@ import {
 } from '../media/AggregateDiscoveryModel';
 import { OwnedLibrarySnapshot, loadOwnedEpisodeFiles, matchWorkDetailed } from '../media/AggregateLibraryMatcher';
 import { AnitomyElements, parseAnitomy } from '../media/AnitomyParser';
-import { fetchBangumiEpisodes, fetchBangumiPoster, fetchBangumiSubjectDetail } from '../media/BangumiClient';
-import { BangumiEpisodeItem, BangumiSubjectDetail } from '../media/BangumiModel';
+import {
+  fetchBangumiEpisodes,
+  fetchBangumiPoster,
+  fetchBangumiSubjectDetail,
+  lookupCachedBangumiCalendarEntry,
+  searchBangumiBridge
+} from '../media/BangumiClient';
+import {
+  BangumiCalendarEntry,
+  BangumiEpisodeItem,
+  BangumiSubjectDetail,
+  BangumiSubjectResult
+} from '../media/BangumiModel';
 import { BtDownloadManager } from '../media/BtDownloadManager';
 import {
   BtSortMode,
@@ -56,18 +71,62 @@ import {
   btResourceLocations,
   mergeCrossSiteItems
 } from '../media/BtRssModel';
-import { BtEndpoints, BtSearchContext, BtSearchResult, BtSourceService } from '../media/BtSourceService';
+import { BtEndpoints, BtSearchContext, BtSearchResult, BtSourceService, StremioVodQueryResult } from '../media/BtSourceService';
 import { BtSourceRule } from '../media/BtSubscriptionModel';
+import { BtSubscriptionService } from '../media/BtSubscriptionService';
+import {
+  OnlineEpisodeCardModel,
+  OnlineEpisodeSourceOption,
+  OnlineMetaEpisodeRef,
+  VodEpisodeEntry,
+  VodPlayRoute,
+  VodStreamCandidate,
+  VodWorkCandidate,
+  buildOnlineEpisodeCards,
+  classifySniffedMediaUrl,
+  groupOnlineMovieSources,
+  isPrivateOrLoopbackHost,
+  sanitizeVodHeaders,
+  sanitizeVodStreamUrl
+} from '../media/VodModel';
+import {
+  VodActiveSniffResult,
+  VodLeaseEpisode,
+  VodLeaseHandle,
+  VodPlaybackLeaseRegistry
+} from '../media/VodPlaybackLease';
+import {
+  VodSourceService,
+  VodWebSearchResult,
+  VodWebSourceMatchGroup,
+  isOnlineRuleHttpPlaintext,
+  isWebRuleHttpPlaintext,
+  withDefaultReferer
+} from '../media/VodSourceService';
+import { ArkWebVideoSniffer, VodSniffRequest, VodSniffResult } from '../components/vod/ArkWebVideoSniffer';
 import { BtSourceInput, BtStreamPlayback, BtStreamSession, formatBtErrorMessage } from '../media/BtStreamSession';
 import { matchBtSelectedFiles, sanitizeTorrentFileName } from '../media/BtStreamModel';
 import { displayNameFromUri, LocalFolderRepository, PickedLocalFolder } from '../media/LocalFolderRepository';
 import { MikanClient } from '../media/MikanClient';
 import { setPlaybackSubtitleHint } from '../media/PlaybackSubtitleHints';
+import { MediaRatings, RatingEntry, buildRatingEntries } from '../media/RatingModel';
+import { RatingLookupInput, RatingService } from '../media/RatingService';
 import { TmdbClient, TmdbEndpoints } from '../media/TmdbClient';
 import { TmdbDetailInfo, TmdbEpisodeInfo } from '../media/TmdbDetailModel';
-import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE } from '../media/TmdbModel';
+import {
+  DEFAULT_TMDB_API_BASE,
+  DEFAULT_TMDB_IMAGE_BASE,
+  DiscoveryGenreOption,
+  PosterMatch,
+  PosterSource,
+  TMDB_MOVIE_GENRE_OPTIONS,
+  TMDB_TV_GENRE_OPTIONS,
+  TmdbKind,
+  matchSource
+} from '../media/TmdbModel';
 import { DEFAULT_DMHY_BASE_URL, DEFAULT_MIKAN_BASE_URL, DEFAULT_TRACKER_LIST_URL } from '../media/TrackerListModel';
-import { WATCH_MARK_STORAGE_VERSION_KEY, WatchMarkStatus } from '../media/WatchMarkModel';
+import { WATCH_MARK_STORAGE_VERSION_KEY, WatchMarkRecord, WatchMarkStatus } from '../media/WatchMarkModel';
+import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
 
 const DETAIL_BG: string = '#0B0F17';
@@ -77,6 +136,10 @@ const HERO_TEXT: string = '#F3F5F9';
 const HERO_TEXT_SECONDARY: string = '#A3AEC2';
 const HERO_CHIP_BG: string = '#26FFFFFF';
 const ACTION_PILL_HEIGHT: number = 36;
+const OVERVIEW_LINE_HEIGHT_VP: number = 22;
+const OVERVIEW_TOGGLE_HEIGHT_VP: number = 28;
+const OVERVIEW_TOGGLE_MARGIN_TOP_VP: number = 2;
+const OVERVIEW_GAP_VP: number = 12;
 const DMHY_BADGE_BG: string = '#26F59E0B';
 const DMHY_BADGE_TEXT: string = '#D97706';
 const DMHY_BADGE_DARK_TEXT: string = '#FBBF24';
@@ -331,6 +394,112 @@ struct KeywordPickerDialog {
   }
 }
 
+@Observed
+class BtMergedCardRow {
+  readonly key: string;
+  item: BtMergedResourceItem;
+  qualityChips: Array<string>;
+  compactMeta: string;
+  offerBadges: Array<BtResourceOffer>;
+  zeroSeeders: boolean;
+
+  constructor(item: BtMergedResourceItem) {
+    this.key = item.key;
+    this.item = item;
+    this.qualityChips = formatBtQualityTagChips(item.qualityTags);
+    this.compactMeta = formatBtCompactMeta(item);
+    this.offerBadges = uniqueOfferBadges(item.offers);
+    this.zeroSeeders = item.seeders === 0;
+  }
+
+  updateFrom(next: BtMergedResourceItem): boolean {
+    const prev: BtMergedResourceItem = this.item;
+    if (prev === next) return false;
+    const nextMeta: string = formatBtCompactMeta(next);
+    const nextBadges: Array<BtResourceOffer> = uniqueOfferBadges(next.offers);
+    const nextChips: Array<string> = formatBtQualityTagChips(next.qualityTags);
+    const nextZero: boolean = next.seeders === 0;
+    const changed: boolean =
+      prev.title !== next.title ||
+      prev.fileIdx !== next.fileIdx ||
+      prev.offers.length !== next.offers.length ||
+      this.compactMeta !== nextMeta ||
+      this.zeroSeeders !== nextZero ||
+      this.qualityChips.join('\u0001') !== nextChips.join('\u0001') ||
+      this.offerBadges.map((o: BtResourceOffer): string => `${o.sourceId}|${o.sourceName}`).join('\u0001') !==
+        nextBadges.map((o: BtResourceOffer): string => `${o.sourceId}|${o.sourceName}`).join('\u0001');
+    this.item = next;
+    if (!changed) return false;
+    this.qualityChips = nextChips;
+    this.compactMeta = nextMeta;
+    this.offerBadges = nextBadges;
+    this.zeroSeeders = nextZero;
+    return true;
+  }
+}
+
+class BtMergedItemDataSource implements IDataSource {
+  private rows: Array<BtMergedCardRow> = [];
+  private readonly rowByKey: Map<string, BtMergedCardRow> = new Map<string, BtMergedCardRow>();
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.rows.length; }
+  getData(index: number): BtMergedCardRow { return this.rows[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setItems(items: ReadonlyArray<BtMergedResourceItem>): void {
+    const sameOrder: boolean = this.rows.length === items.length &&
+      items.every((it: BtMergedResourceItem, idx: number): boolean => this.rows[idx].key === it.key);
+    if (sameOrder) {
+      for (let i: number = 0; i < items.length; i++) {
+        this.rows[i].updateFrom(items[i]);
+      }
+      return;
+    }
+    const nextRows: Array<BtMergedCardRow> = new Array<BtMergedCardRow>(items.length);
+    const nextMap: Map<string, BtMergedCardRow> = new Map<string, BtMergedCardRow>();
+    for (let i: number = 0; i < items.length; i++) {
+      const it: BtMergedResourceItem = items[i];
+      const existing: BtMergedCardRow | undefined = this.rowByKey.get(it.key);
+      if (existing !== undefined) {
+        existing.updateFrom(it);
+        nextRows[i] = existing;
+        nextMap.set(it.key, existing);
+      } else {
+        const created: BtMergedCardRow = new BtMergedCardRow(it);
+        nextRows[i] = created;
+        nextMap.set(it.key, created);
+      }
+    }
+    this.rows = nextRows;
+    this.rowByKey.clear();
+    nextMap.forEach((row: BtMergedCardRow, k: string): void => {
+      this.rowByKey.set(k, row);
+    });
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+}
+
+class BtGroupedSectionDataSource implements IDataSource {
+  private sections: Array<BtGroupedSection<BtMergedResourceItem>> = [];
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.sections.length; }
+  getData(index: number): BtGroupedSection<BtMergedResourceItem> { return this.sections[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setSections(next: ReadonlyArray<BtGroupedSection<BtMergedResourceItem>>): void {
+    this.sections = next.slice();
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+}
+
 @CustomDialog
 struct EpisodeSourcesSheet {
   controller: CustomDialogController = new CustomDialogController({ builder: undefined });
@@ -355,12 +524,17 @@ struct EpisodeSourcesSheet {
   @State private sortMode: BtSortMode = 'recommended';
   @State private groupBySubgroup: boolean = false;
   @State private displayBtItems: Array<BtMergedResourceItem> = [];
+  @State private filteredBtCount: number = 0;
   @State private stremioLoading: boolean = false;
   @State private stremioFailures: Array<string> = [];
   private alive: boolean = false;
+  private readonly btItemDataSource: BtMergedItemDataSource = new BtMergedItemDataSource();
+  private readonly btSectionDataSource: BtGroupedSectionDataSource = new BtGroupedSectionDataSource();
   private cachedFilteredRef: Array<BtMergedResourceItem> | undefined = undefined;
   private cachedFilteredKey: string = '';
   private cachedFilteredList: Array<BtMergedResourceItem> = [];
+  private cachedSectionsRef: Array<BtMergedResourceItem> | undefined = undefined;
+  private cachedSectionsList: Array<BtGroupedSection<BtMergedResourceItem>> = [];
   private cachedTagCountRef: Array<BtMergedResourceItem> | undefined = undefined;
   private cachedTagCountSeeded: boolean = false;
   private cachedTagCounts: Map<string, number> = new Map<string, number>();
@@ -369,6 +543,7 @@ struct EpisodeSourcesSheet {
     this.alive = true;
     this.sortMode = this.initialSortMode;
     this.displayBtItems = this.btItems.slice();
+    this.syncBtDataSources();
     if (this.loadEpisodeStremio !== undefined) {
       void this.fetchStremioEpisode(false);
     }
@@ -394,6 +569,7 @@ struct EpisodeSourcesSheet {
       if (res.items.length > 0) {
         const merged: Array<BtMergedResourceItem> = mergeEpisodeBtItems(this.displayBtItems, res.items);
         this.displayBtItems = filterBtQualityBaseline(merged, this.category);
+        this.syncBtDataSources();
         this.onStremioLoaded(res.items);
       }
     } catch (_) {
@@ -462,10 +638,28 @@ struct EpisodeSourcesSheet {
   private clearFilters(): void {
     this.tagFilter = 'all';
     this.onlySeeded = false;
+    this.syncBtDataSources();
   }
 
-  private subgroupSections(): Array<BtGroupedSection<BtMergedResourceItem>> {
-    return groupBtItemsByMode(this.filteredSortedItems(), 'subgroup');
+  private subgroupSections(items?: Array<BtMergedResourceItem>): Array<BtGroupedSection<BtMergedResourceItem>> {
+    const src: Array<BtMergedResourceItem> = items ?? this.filteredSortedItems();
+    if (this.cachedSectionsRef === src) {
+      return this.cachedSectionsList;
+    }
+    const grouped: Array<BtGroupedSection<BtMergedResourceItem>> = groupBtItemsByMode(src, 'subgroup');
+    this.cachedSectionsRef = src;
+    this.cachedSectionsList = grouped;
+    return grouped;
+  }
+
+  private syncBtDataSources(): void {
+    const filtered: Array<BtMergedResourceItem> = this.filteredSortedItems();
+    this.filteredBtCount = filtered.length;
+    if (this.isAnime() && this.groupBySubgroup) {
+      this.btSectionDataSource.setSections(this.subgroupSections(filtered));
+    } else {
+      this.btItemDataSource.setItems(filtered);
+    }
   }
 
   @Builder private sortMenu() {
@@ -476,6 +670,7 @@ struct EpisodeSourcesSheet {
           .selectIcon(true)
           .onClick((): void => {
             this.sortMode = opt.key;
+            this.syncBtDataSources();
           })
       }, (opt: BtSortOptionItem): string => opt.key)
     }
@@ -492,7 +687,10 @@ struct EpisodeSourcesSheet {
             .fontWeight(this.tagFilter === opt.key ? FontWeight.Medium : FontWeight.Normal)
             .fontColor(this.tagFilter === opt.key ? Color.White : Tokens.textSecondary)
             .backgroundColor(this.tagFilter === opt.key ? Tokens.accentFill : Tokens.card)
-            .onClick((): void => { this.tagFilter = parseTagFilter(opt.key); })
+            .onClick((): void => {
+              this.tagFilter = parseTagFilter(opt.key);
+              this.syncBtDataSources();
+            })
         }, (opt: BtOptionItem): string => `ef:${opt.key}:${this.tagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${this.tagCount(opt.key)}`)
         if (hasSeededAndDeadMix(this.displayBtItems)) {
           Button('仅看有种', { type: ButtonType.Capsule, stateEffect: false })
@@ -502,7 +700,10 @@ struct EpisodeSourcesSheet {
             .fontWeight(this.onlySeeded ? FontWeight.Medium : FontWeight.Normal)
             .fontColor(this.onlySeeded ? Tokens.accent : Tokens.textSecondary)
             .backgroundColor(this.onlySeeded ? Tokens.accentSoft : Tokens.card)
-            .onClick((): void => { this.onlySeeded = !this.onlySeeded; })
+            .onClick((): void => {
+              this.onlySeeded = !this.onlySeeded;
+              this.syncBtDataSources();
+            })
         }
         if (this.isAnime()) {
           Button('按字幕组', { type: ButtonType.Capsule, stateEffect: false })
@@ -512,7 +713,10 @@ struct EpisodeSourcesSheet {
             .fontWeight(this.groupBySubgroup ? FontWeight.Medium : FontWeight.Normal)
             .fontColor(this.groupBySubgroup ? Tokens.accent : Tokens.textSecondary)
             .backgroundColor(this.groupBySubgroup ? Tokens.accentSoft : Tokens.card)
-            .onClick((): void => { this.groupBySubgroup = !this.groupBySubgroup; })
+            .onClick((): void => {
+              this.groupBySubgroup = !this.groupBySubgroup;
+              this.syncBtDataSources();
+            })
         }
       }
     }
@@ -713,7 +917,7 @@ struct EpisodeSourcesSheet {
 
       Column({ space: Tokens.space2 }) {
         Row({ space: Tokens.space2 }) {
-          Text(this.displayBtItems.length > 0 ? `BT 资源 · ${this.filteredSortedItems().length}` : 'BT 资源')
+          Text(this.displayBtItems.length > 0 ? `BT 资源 · ${this.filteredBtCount}` : 'BT 资源')
             .fontSize(Tokens.fontCaption)
             .fontWeight(FontWeight.Medium)
             .fontColor(Tokens.textSecondary)
@@ -777,30 +981,56 @@ struct EpisodeSourcesSheet {
           .borderRadius(Tokens.radiusS)
         }
 
-        if (this.filteredSortedItems().length > 0) {
+        if (this.filteredBtCount > 0) {
           if (this.isAnime() && this.groupBySubgroup) {
-            ForEach(this.subgroupSections(), (section: BtGroupedSection<BtMergedResourceItem>) => {
-              Column({ space: Tokens.space2 }) {
-                Row({ space: Tokens.space1 }) {
-                  Text(section.label)
-                    .fontSize(Tokens.fontCaption)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(Tokens.text)
-                  Text(`${section.items.length}`)
-                    .fontSize(11)
-                    .fontColor(Tokens.textSecondary)
+            List({ space: Tokens.space2 }) {
+              LazyForEach(this.btSectionDataSource, (section: BtGroupedSection<BtMergedResourceItem>) => {
+                ListItem() {
+                  EpisodeBtSubgroupSection({
+                    label: section.label,
+                    items: section.items,
+                    onPlay: (item: BtMergedResourceItem): void => {
+                      this.controller.close();
+                      this.onPickBt(item, 'play');
+                    },
+                    onDownload: (item: BtMergedResourceItem): void => {
+                      this.controller.close();
+                      this.onPickBt(item, 'download');
+                    }
+                  })
                 }
-                .width('100%')
-                .padding({ left: 2, top: 4 })
-                ForEach(section.items, (item: BtMergedResourceItem) => {
-                  this.btItemRow(item)
-                }, (item: BtMergedResourceItem): string => `${item.key}:${item.offers.length}:${item.fileIdx ?? -1}`)
-              }.width('100%')
-            }, (section: BtGroupedSection<BtMergedResourceItem>): string => `${section.key}:${section.items.length}`)
+              }, (section: BtGroupedSection<BtMergedResourceItem>): string => section.key)
+            }
+            .width('100%')
+            .constraintSize({ maxHeight: 460 })
+            .cachedCount(4)
+            .scrollBar(BarState.Off)
+            .edgeEffect(EdgeEffect.None)
+            .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
           } else {
-            ForEach(this.filteredSortedItems(), (item: BtMergedResourceItem) => {
-              this.btItemRow(item)
-            }, (item: BtMergedResourceItem): string => `${item.key}:${item.offers.length}:${item.fileIdx ?? -1}`)
+            List({ space: Tokens.space2 }) {
+              LazyForEach(this.btItemDataSource, (row: BtMergedCardRow) => {
+                ListItem() {
+                  ObservedEpisodeBtItemRow({
+                    row: row,
+                    onPlay: (item: BtMergedResourceItem): void => {
+                      this.controller.close();
+                      this.onPickBt(item, 'play');
+                    },
+                    onDownload: (item: BtMergedResourceItem): void => {
+                      this.controller.close();
+                      this.onPickBt(item, 'download');
+                    }
+                  })
+                }
+              }, (row: BtMergedCardRow): string => row.key)
+            }
+            .width('100%')
+            .constraintSize({ maxHeight: 460 })
+            .cachedCount(4)
+            .scrollBar(BarState.Off)
+            .edgeEffect(EdgeEffect.None)
+            .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
           }
         } else if (!this.btLoading && !this.stremioLoading) {
           if (this.hasActiveFilter()) {
@@ -837,8 +1067,368 @@ struct EpisodeSourcesSheet {
     SheetDialog({
       title: this.sheetTitle,
       panelMotion: true,
+      compact: true,
       maxPanelWidth: 560,
       onClose: (): void => this.controller.close()
+    }) {
+      this.sheetBody()
+    }
+  }
+}
+
+const STREMIO_OPTION_ID: string = '__stremio__';
+
+interface SniffAttemptWinner {
+  readonly candidate: VodStreamCandidate;
+  readonly sniffed: VodSniffResult;
+  readonly failedCandidateIds: ReadonlySet<string>;
+}
+
+interface LocatedRouteEpisode {
+  readonly route: VodPlayRoute;
+  readonly epIndex: number;
+}
+
+function formatSniffFailureReason(code: string): string {
+  if (code === 'VOD_SNIFF_TIMEOUT') return '解析超时';
+  if (code === 'VOD_HTTP_CONFIRM_REQUIRED') return '需允许 HTTP 连接';
+  if (code === 'VOD_STREMIO_EMPTY') return '暂未找到直链';
+  if (code === 'VOD_STREMIO_ERROR') return '查询失败';
+  return '解析失败';
+}
+
+function appendUniqueStreamCandidates(
+  target: Array<VodStreamCandidate>,
+  seen: Set<string>,
+  items: ReadonlyArray<VodStreamCandidate>
+): void {
+  for (let i: number = 0; i < items.length; i++) {
+    const cand: VodStreamCandidate = items[i];
+    const rawKey: string = (cand.pageUrl !== undefined && cand.pageUrl.trim().length > 0)
+      ? cand.pageUrl.trim()
+      : (cand.streamUrl !== undefined ? cand.streamUrl.trim() : '');
+    const key: string = rawKey.length > 0 ? rawKey : `id:${cand.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    target.push(cand);
+  }
+}
+
+interface OnlineSourceBadgeMeta {
+  readonly resolution: string;
+  readonly hasDirectStream: boolean;
+}
+
+function inspectOnlineSourceBadges(option: OnlineEpisodeSourceOption): OnlineSourceBadgeMeta {
+  let resolution: string = '';
+  let hasDirectStream: boolean = false;
+  for (let i: number = 0; i < option.candidates.length; i++) {
+    const cand: VodStreamCandidate = option.candidates[i];
+    if (resolution.length === 0 && cand.resolution !== undefined && cand.resolution.trim().length > 0) {
+      resolution = cand.resolution.trim();
+    }
+    if (!hasDirectStream && cand.streamUrl !== undefined && cand.streamUrl.trim().length > 0) {
+      hasDirectStream = true;
+    }
+    if (resolution.length > 0 && hasDirectStream) break;
+  }
+  return { resolution, hasDirectStream };
+}
+
+@CustomDialog
+struct OnlineEpisodeSourcesSheet {
+  controller: CustomDialogController = new CustomDialogController({ builder: undefined });
+  sheetTitle: string = '';
+  workTitle: string = '';
+  sources: Array<OnlineEpisodeSourceOption> = [];
+  initialLoading: boolean = false;
+  initialProgressText: string = '';
+  registerUpdater: ((
+    updater: (sources: Array<OnlineEpisodeSourceOption>, loading: boolean, progressText: string) => void
+  ) => void) | undefined = undefined;
+  onResolveSource: (
+    option: OnlineEpisodeSourceOption,
+    onProgress: (text: string) => void,
+    onBeforeNavigate: () => void
+  ) => Promise<string | undefined> = async () => 'VOD_SNIFF_FAILED';
+  onCancelActive: () => void = () => {};
+  onDismissed: () => void = () => {};
+
+  @State private displaySources: Array<OnlineEpisodeSourceOption> = [];
+  @State private sheetLoading: boolean = false;
+  @State private sheetProgressText: string = '';
+  @State private resolvingSourceId: string = '';
+  @State private resolvingText: string = '解析中…';
+  @State private failedReasons: Record<string, string> = {};
+  @State private failedVersion: number = 0;
+  private alive: boolean = false;
+  private attemptSeq: number = 0;
+  private succeeded: boolean = false;
+
+  aboutToAppear(): void {
+    this.alive = true;
+    this.displaySources = this.sources.slice();
+    this.sheetLoading = this.initialLoading;
+    this.sheetProgressText = this.initialProgressText;
+    if (this.registerUpdater !== undefined) {
+      this.registerUpdater((sources: Array<OnlineEpisodeSourceOption>, loading: boolean, progressText: string): void => {
+        if (!this.alive) return;
+        this.displaySources = sources.slice();
+        this.sheetLoading = loading;
+        this.sheetProgressText = progressText;
+      });
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    this.attemptSeq += 1;
+    this.onDismissed();
+    if (!this.succeeded) {
+      this.onCancelActive();
+    }
+  }
+
+  private setSourceFailure(sourceId: string, reason: string | undefined): void {
+    const next: Record<string, string> = {};
+    const keys: Array<string> = Object.keys(this.failedReasons);
+    for (let i: number = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      if (k === sourceId) continue;
+      next[k] = this.failedReasons[k];
+    }
+    if (reason !== undefined && reason.length > 0) {
+      next[sourceId] = reason;
+    }
+    this.failedReasons = next;
+    this.failedVersion += 1;
+  }
+
+  private failedReasonOf(sourceId: string): string | undefined {
+    return this.failedReasons[sourceId];
+  }
+
+  private shouldShowWorkTitle(opt: OnlineEpisodeSourceOption): boolean {
+    const sub: string = opt.workTitle.trim();
+    if (sub.length === 0) return false;
+    const main: string = this.workTitle.trim();
+    if (main.length === 0) return true;
+    return sub.toLowerCase() !== main.toLowerCase();
+  }
+
+  private async startSource(opt: OnlineEpisodeSourceOption): Promise<void> {
+    if (this.resolvingSourceId === opt.sourceId) return;
+    const seq: number = ++this.attemptSeq;
+    this.onCancelActive();
+    this.setSourceFailure(opt.sourceId, undefined);
+    this.resolvingSourceId = opt.sourceId;
+    this.resolvingText = opt.candidates.length > 1 ? `解析中 1/${opt.candidates.length}` : '解析中…';
+    const failCode: string | undefined = await this.onResolveSource(
+      opt,
+      (text: string): void => {
+        if (this.alive && this.attemptSeq === seq) {
+          this.resolvingText = text;
+        }
+      },
+      (): void => {
+        if (this.alive && this.attemptSeq === seq) {
+          this.succeeded = true;
+          this.controller.close();
+        }
+      }
+    );
+    if (!this.alive || this.attemptSeq !== seq) return;
+    if (this.succeeded) return;
+    this.resolvingSourceId = '';
+    this.resolvingText = '解析中…';
+    if (failCode !== undefined && failCode !== 'VOD_SNIFF_CANCELLED') {
+      this.setSourceFailure(opt.sourceId, formatSniffFailureReason(failCode));
+    }
+  }
+
+  @Builder private sourceRow(opt: OnlineEpisodeSourceOption) {
+    Row({ space: Tokens.space3 }) {
+      Column({ space: 4 }) {
+        Row({ space: Tokens.space1 }) {
+          Text(opt.sourceName)
+            .fontSize(Tokens.fontBody)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          if (opt.sourceKind === 'stremio-http') {
+            Text('Stremio')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+              .backgroundColor(Tokens.accentSoft)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              .borderRadius(6)
+              .maxLines(1)
+              .flexShrink(0)
+          } else {
+            if (inspectOnlineSourceBadges(opt).resolution.length > 0) {
+              Text(inspectOnlineSourceBadges(opt).resolution)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accent)
+                .backgroundColor(Tokens.accentSoft)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(6)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+            if (inspectOnlineSourceBadges(opt).hasDirectStream) {
+              Text('直链')
+                .fontSize(11)
+                .fontColor(Tokens.textSecondary)
+                .backgroundColor(Tokens.surface)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(6)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+            if (opt.candidates.length > 1) {
+              Text(`${opt.candidates.length} 线路`)
+                .fontSize(11)
+                .fontColor(Tokens.textSecondary)
+                .backgroundColor(Tokens.surface)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(6)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.shouldShowWorkTitle(opt)) {
+          Text(opt.workTitle)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+
+        if (this.resolvingSourceId !== opt.sourceId && this.failedReasonOf(opt.sourceId) !== undefined) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+              .fontSize(12)
+              .fontColor([Tokens.danger])
+            Text(this.failedReasonOf(opt.sourceId) as string)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.danger)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%').alignItems(VerticalAlign.Center)
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      ImmersivePressSurface({
+        bgColor: this.failedReasonOf(opt.sourceId) !== undefined && this.resolvingSourceId !== opt.sourceId
+          ? Tokens.accentSoft
+          : Tokens.accentFill,
+        radius: 18,
+        fixedHeight: 36,
+        minWidth: 68,
+        minHeight: 36,
+        a11yLabel: this.failedReasonOf(opt.sourceId) !== undefined ? '重试' : '播放',
+        onTap: (): void => {
+          void this.startSource(opt);
+        }
+      }) {
+        Row({ space: 4 }) {
+          if (this.resolvingSourceId === opt.sourceId) {
+            LoadingProgress().width(12).height(12).color(Color.White)
+            Text(this.resolvingText)
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          } else if (this.failedReasonOf(opt.sourceId) !== undefined) {
+            Text('重试')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+          } else {
+            SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+            Text('播放')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }.padding({ left: 12, right: 12 })
+      }
+    }
+    .width('100%')
+    .padding({ left: 16, right: 12, top: 12, bottom: 12 })
+    .backgroundColor(Tokens.card)
+    .borderRadius(Tokens.radiusL)
+    .alignItems(VerticalAlign.Center)
+    .onClick((): void => {
+      void this.startSource(opt);
+    })
+  }
+
+  @Builder private sheetBody() {
+    Column({ space: Tokens.space2 }) {
+      if (this.sheetLoading) {
+        Row({ space: Tokens.space2 }) {
+          LoadingProgress().width(14).height(14).color(Tokens.accent)
+          Text(this.sheetProgressText.length > 0 ? `加载中 ${this.sheetProgressText}` : '正在加载更多在线源…')
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .padding({ left: Tokens.space1, right: Tokens.space1, bottom: 2 })
+        .alignItems(VerticalAlign.Center)
+      }
+      if (this.displaySources.length > 0) {
+        ForEach(this.displaySources, (opt: OnlineEpisodeSourceOption) => {
+          OnlineEpisodeSourceRow({
+            sourceName: opt.sourceName,
+            sourceKind: opt.sourceKind,
+            candidateCount: opt.candidates.length,
+            resolution: inspectOnlineSourceBadges(opt).resolution,
+            hasDirectStream: inspectOnlineSourceBadges(opt).hasDirectStream,
+            workTitle: opt.workTitle,
+            showWorkTitle: this.shouldShowWorkTitle(opt),
+            isResolving: this.resolvingSourceId === opt.sourceId,
+            resolvingText: this.resolvingText,
+            failedReason: this.failedVersion >= 0 ? (this.failedReasonOf(opt.sourceId) ?? '') : '',
+            onTap: (): void => { void this.startSource(opt); }
+          })
+        }, (opt: OnlineEpisodeSourceOption): string =>
+          `${opt.sourceId}:${opt.candidates.length}:${inspectOnlineSourceBadges(opt).resolution}:${inspectOnlineSourceBadges(opt).hasDirectStream ? '1' : '0'}`)
+      } else if (!this.sheetLoading) {
+        Text('当前分集暂无可用在线源')
+          .fontSize(Tokens.fontCaption)
+          .fontColor(Tokens.textSecondary)
+          .width('100%')
+          .textAlign(TextAlign.Center)
+          .padding({ top: Tokens.space4, bottom: Tokens.space4 })
+      }
+    }.width('100%')
+  }
+
+  build() {
+    SheetDialog({
+      title: this.sheetTitle,
+      panelMotion: true,
+      compact: true,
+      maxPanelWidth: 480,
+      onClose: (): void => {
+        if (!this.succeeded) {
+          this.onCancelActive();
+        }
+        this.controller.close();
+      }
     }) {
       this.sheetBody()
     }
@@ -857,6 +1447,13 @@ struct AggregateDetailPage {
   @State private watchStatus: WatchMarkStatus | undefined = undefined;
   @State private overviewText: string = '';
   @State private overviewExpanded: boolean = false;
+  @State private overviewWidth: number = 0;
+  @State private heroPosterHeightVp: number = 0;
+  @State private heroHeaderHeightVp: number = 0;
+  @State private ratings: MediaRatings | undefined = undefined;
+  @State private resolvedTmdbVote: number | undefined = undefined;
+  @State private resolvedGenres: Array<string> = [];
+  @State private resolvedYear: number | undefined = undefined;
   @State private posterFile: string = '';
 
   @State private ownedEpisodeFiles: Array<OwnedEpisodeFile> = [];
@@ -880,6 +1477,28 @@ struct AggregateDetailPage {
   @State private onlySeeded: boolean = false;
   @State private btSortMode: BtSortMode = 'recommended';
   @State private resolvedImdbId: string = '';
+  @State private hasOnlineVodSources: boolean = false;
+  @State private hasStremioSources: boolean = false;
+  @State private detailMode: 'online' | 'bt' = 'bt';
+  @State private vodMovieStreams: Array<VodStreamCandidate> = [];
+  @State private vodMovieLoading: boolean = false;
+  @State private vodMovieFailures: Array<string> = [];
+  @State private vodOpeningEpisodeKey: string = '';
+  @State private vodOpeningMovie: boolean = false;
+  @State private openingMovieSourceId: string = '';
+  @State private openingMovieProgressText: string = '';
+  @State private webGroups: Array<VodWebSourceMatchGroup> = [];
+  @State private webPendingHttpRules: Array<BtSourceRule> = [];
+  @State private webFailedSites: Array<string> = [];
+  @State private webSucceededCount: number = 0;
+  @State private webSearchLoading: boolean = false;
+  @State private webSearchProgressText: string = '';
+  @State private webRoutes: Array<VodPlayRoute> = [];
+  @State private webRoutesLoading: boolean = false;
+  @State private onlineEpisodeCards: Array<OnlineEpisodeCardModel> = [];
+  @State private onlineMovieSources: Array<OnlineEpisodeSourceOption> = [];
+  @State private onlineSheetOpen: boolean = false;
+  @State private activeSniffRequest: VodSniffRequest | undefined = undefined;
 
   @State private episodeCards: Array<AggregateEpisodeCardModel<BtMergedResourceItem>> = [];
 
@@ -887,14 +1506,28 @@ struct AggregateDetailPage {
   private payload: AggregateDetailPayload | undefined = undefined;
   private settings: AppPreferences = DEFAULT_PREFERENCES;
   private tmdbClient: TmdbClient | undefined = undefined;
+  private ratingService: RatingService | undefined = undefined;
+  private ratingSeq: number = 0;
+  private activeRatingCacheKey: string = '';
+  private tmdbMatchDetailFetched: Set<string> = new Set<string>();
   private alive: boolean = false;
   private queryId: number = 0;
   private metaQueryId: number = 0;
-  private resolvedYear: number | undefined = undefined;
   private resolvedOriginalTitle: string | undefined = undefined;
   private resolvedEnglishTitle: string = '';
   private userSelectedKeyword: boolean = false;
   private imdbRefetchDone: boolean = false;
+  private vodMovieLoadedImdbId: string = '';
+  private webSearchLoadedKey: string = '';
+  private allowedHttpRuleIds: Set<string> = VodSourceService.getSessionAllowedHttpRuleIds();
+  private webCandidateIndexBySource: Map<string, number> = new Map<string, number>();
+  private webRoutesBySource: Map<string, Array<VodPlayRoute>> = new Map<string, Array<VodPlayRoute>>();
+  private hasWebSources: boolean = false;
+  private webQuerySeq: number = 0;
+  private movieVodQuerySeq: number = 0;
+  private sniffSeq: number = 0;
+  private sniffResolve: ((res: VodSniffResult) => void) | undefined = undefined;
+  private sniffReject: ((err: Error) => void) | undefined = undefined;
   private episodeStremioCache: Map<string, Array<BtResourceItem>> = new Map<string, Array<BtResourceItem>>();
   private session: BtStreamSession | undefined = undefined;
   private source: BtSourceInput | undefined = undefined;
@@ -907,14 +1540,31 @@ struct AggregateDetailPage {
   private keepRootFolder: boolean = true;
   private pendingEpisodeHint: number | undefined = undefined;
   private episodeSheetDialog: CustomDialogController | undefined = undefined;
+  private onlineEpisodeSheetDialog: CustomDialogController | undefined = undefined;
+  private onlineSheetSeq: number = 0;
+  private activeOnlineSheetCardKey: string = '';
+  private onlineSheetUpdater: ((
+    sources: Array<OnlineEpisodeSourceOption>,
+    loading: boolean,
+    progressText: string
+  ) => void) | undefined = undefined;
   private keywordDialog: CustomDialogController | undefined = undefined;
+  private movieAttemptSeq: number = 0;
   private filesDialog: CustomDialogController | undefined = undefined;
   private bufferDialog: CustomDialogController | undefined = undefined;
   private targetDialog: CustomDialogController | undefined = undefined;
   private initSessionTimer: number = -1;
+  private staggerInitTimer: number = -1;
+  private heroMeasureTimer: number = -1;
+  private pendingHeroPosterHeightVp: number = -1;
+  private pendingHeroHeaderHeightVp: number = -1;
+  private pendingOverviewWidth: number = -1;
+  private touchFeedback?: TouchFeedback;
   private batchFlushTimer: number = -1;
   private pendingBatchResult: BtSearchResult | undefined = undefined;
   private pendingBatchDone: boolean = false;
+  @State private movieFilteredBtCount: number = 0;
+  private readonly movieBtDataSource: BtMergedItemDataSource = new BtMergedItemDataSource();
   private cachedMovieRef: Array<BtMergedResourceItem> | undefined = undefined;
   private cachedMovieKey: string = '';
   private cachedMovieList: Array<BtMergedResourceItem> = [];
@@ -923,8 +1573,37 @@ struct AggregateDetailPage {
   private cachedTagCounts: Map<string, number> = new Map<string, number>();
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
 
+  private scheduleHeroMeasureCommit(): void {
+    if (this.heroMeasureTimer >= 0) return;
+    this.heroMeasureTimer = setTimeout((): void => {
+      this.heroMeasureTimer = -1;
+      if (!this.alive) return;
+      if (this.pendingHeroPosterHeightVp > 0 && Math.abs(this.pendingHeroPosterHeightVp - this.heroPosterHeightVp) >= 1) {
+        this.heroPosterHeightVp = this.pendingHeroPosterHeightVp;
+      }
+      if (this.pendingHeroHeaderHeightVp > 0 && Math.abs(this.pendingHeroHeaderHeightVp - this.heroHeaderHeightVp) >= 1) {
+        this.heroHeaderHeightVp = this.pendingHeroHeaderHeightVp;
+      }
+      const w: number = this.pendingOverviewWidth;
+      if (w > 0 && Math.abs(w - this.overviewWidth) >= 1) {
+        this.overviewWidth = w;
+      }
+      this.pendingHeroPosterHeightVp = -1;
+      this.pendingHeroHeaderHeightVp = -1;
+      this.pendingOverviewWidth = -1;
+    }, 0);
+  }
+
   aboutToAppear(): void {
     this.alive = true;
+    this.allowedHttpRuleIds = VodSourceService.getSessionAllowedHttpRuleIds();
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+    const narrow: boolean = this.isNarrow();
+    const posterW: number = narrow ? 108 : 160;
+    this.heroPosterHeightVp = Math.round(posterW * 1.5);
+    this.overviewWidth = narrow
+      ? Math.max(200, this.pageWidthVp - 32)
+      : Math.min(920, Math.max(200, this.pageWidthVp - posterW - 64));
     const rawParams: Object = this.getUIContext().getRouter().getParams() as Object;
     const params: AggregateDetailRouteParams | undefined = rawParams as AggregateDetailRouteParams | undefined;
     if (params === undefined || typeof params.token !== 'string') return;
@@ -939,6 +1618,9 @@ struct AggregateDetailPage {
       ? loaded.work.imdbId.trim() : '';
     this.resolvedYear = loaded.work.year;
     this.resolvedOriginalTitle = loaded.work.originalTitle;
+    if (loaded.initialSeason !== undefined && loaded.initialSeason > 0) {
+      this.selectedSeason = loaded.initialSeason;
+    }
     this.btSortMode = defaultBtSortMode(loaded.work.category);
     this.watchStatus = peekWatchMark(loaded.work.key);
     this.hasPayload = true;
@@ -956,11 +1638,26 @@ struct AggregateDetailPage {
     const builtKeywords: Array<string> = buildBtSearchKeywords(loaded.work);
     this.keywords = builtKeywords;
     this.activeKeyword = pickDefaultBtSearchKeyword(loaded.work, builtKeywords);
+    if (loaded.initialDetailMode === 'online') {
+      this.detailMode = 'online';
+    }
 
-    void this.resolvePosterIfNeeded(loaded.work);
+    void this.resolvePosterIfNeeded(loaded.work, loaded.initialPosterFile);
     void this.loadOwnedSources(loaded.work, loaded.snapshot);
     void this.loadMetadataAndEpisodes(loaded.work);
-    void this.queryBt();
+    this.staggerInitTimer = setTimeout((): void => {
+      this.staggerInitTimer = -1;
+      if (!this.alive) return;
+      void this.queryBt();
+      void this.checkOnlineVodSources();
+      if (loaded.initialDetailMode === 'online') {
+        void this.loadOnlineWebSources();
+      }
+    }, 160);
+  }
+
+  onPageHide(): void {
+    this.cancelActiveSniff();
   }
 
   aboutToDisappear(): void {
@@ -969,14 +1666,27 @@ struct AggregateDetailPage {
       clearTimeout(this.initSessionTimer);
       this.initSessionTimer = -1;
     }
+    if (this.staggerInitTimer >= 0) {
+      clearTimeout(this.staggerInitTimer);
+      this.staggerInitTimer = -1;
+    }
+    if (this.heroMeasureTimer >= 0) {
+      clearTimeout(this.heroMeasureTimer);
+      this.heroMeasureTimer = -1;
+    }
     this.clearPendingBatch();
     this.queryId += 1;
     this.metaQueryId += 1;
     this.episodeSheetDialog?.close();
+    this.onlineEpisodeSheetDialog?.close();
+    this.onlineSheetOpen = false;
+    this.activeOnlineSheetCardKey = '';
+    this.onlineSheetUpdater = undefined;
     this.keywordDialog?.close();
     this.filesDialog?.close();
     this.bufferDialog?.close();
     this.targetDialog?.close();
+    this.cancelActiveSniff();
     this.cancelBt();
     if (this.token.length > 0) {
       releaseAggregateDetailPayload(this.token);
@@ -1033,10 +1743,196 @@ struct AggregateDetailPage {
     return out;
   }
 
+  private ensureRatingService(): RatingService | undefined {
+    if (this.ratingService !== undefined) return this.ratingService;
+    try {
+      this.ratingService = new RatingService(this.context().cacheDir);
+    } catch (_) {
+      return undefined;
+    }
+    return this.ratingService;
+  }
+
+  private ratingCacheKey(info?: TmdbDetailInfo, match?: PosterMatch): string {
+    if (info !== undefined && info.id > 0) return `tmdb_${info.kind}_${info.id}`;
+    if (match !== undefined && match.id > 0) return `${matchSource(match)}_${match.kind}_${match.id}`;
+    if (this.work.tmdbId !== undefined && this.work.tmdbId > 0) {
+      const kind: TmdbKind = this.work.category === 'movie' ? 'movie' : 'tv';
+      return `tmdb_${kind}_${this.work.tmdbId}`;
+    }
+    if (this.work.bangumiId !== undefined && this.work.bangumiId > 0) {
+      return `bgm_${this.work.bangumiId}`;
+    }
+    return `agg_${this.work.key}`;
+  }
+
+  private async loadAggregateRatings(info?: TmdbDetailInfo, match?: PosterMatch): Promise<void> {
+    const svc: RatingService | undefined = this.ensureRatingService();
+    if (svc === undefined) return;
+    const seq: number = ++this.ratingSeq;
+    const cacheKey: string = this.ratingCacheKey(info, match);
+    this.activeRatingCacheKey = cacheKey;
+    const kind: TmdbKind = info !== undefined
+      ? info.kind
+      : (match !== undefined ? match.kind : (this.work.category === 'movie' ? 'movie' : 'tv'));
+    const source: PosterSource = info !== undefined
+      ? 'tmdb'
+      : (match !== undefined
+        ? matchSource(match)
+        : (this.work.tmdbId !== undefined
+          ? 'tmdb'
+          : (this.work.bangumiId !== undefined
+            ? 'bangumi'
+            : (this.work.category === 'anime' ? 'bangumi' : 'tmdb'))));
+    const id: number = info !== undefined && info.id > 0
+      ? info.id
+      : (match !== undefined && match.id > 0
+        ? match.id
+        : (this.work.tmdbId ?? this.work.bangumiId ?? 0));
+    const titles: Array<string> = [];
+    const addTitle = (raw: string | undefined): void => {
+      if (raw === undefined) return;
+      const t: string = raw.trim();
+      if (t.length > 0 && titles.indexOf(t) < 0) titles.push(t);
+    };
+    addTitle(info?.originalTitle);
+    addTitle(info?.title);
+    addTitle(this.resolvedOriginalTitle);
+    addTitle(this.work.originalTitle);
+    addTitle(this.work.title);
+    addTitle(this.resolvedEnglishTitle);
+    const imdbId: string | undefined = info?.imdbId ?? (isValidImdbId(this.resolvedImdbId) ? this.resolvedImdbId : undefined);
+    const isAnimation: boolean = info?.isAnimation === true || this.work.category === 'anime';
+    const input: RatingLookupInput = {
+      cacheKey,
+      kind,
+      source,
+      id,
+      titles,
+      year: info?.year ?? this.resolvedYear ?? this.work.year,
+      imdbId,
+      isAnimation,
+      originCountries: info?.originCountries
+    };
+    const res: MediaRatings | undefined = await svc.loadRatings(input).catch((): undefined => undefined);
+    if (!this.alive || seq !== this.ratingSeq) return;
+    if (res !== undefined) {
+      this.ratings = res;
+      if (this.resolvedImdbId.length === 0 && res.imdbId !== undefined && isValidImdbId(res.imdbId)) {
+        this.resolvedImdbId = res.imdbId.trim();
+        this.rebuildOnlineModels();
+      }
+      if ((this.work.category === 'tv' || this.work.category === 'anime') &&
+        (res.imdbId !== undefined || isValidImdbId(this.resolvedImdbId))) {
+        void this.loadSeasonImdbRating(this.selectedSeason);
+      }
+    }
+  }
+
+  private async loadSeasonImdbRating(seasonNumber: number): Promise<void> {
+    if (this.work.category !== 'tv' && this.work.category !== 'anime') return;
+    const imdbId: string | undefined = this.ratings?.imdbId ?? (isValidImdbId(this.resolvedImdbId) ? this.resolvedImdbId : undefined);
+    if (imdbId === undefined) return;
+    const svc: RatingService | undefined = this.ensureRatingService();
+    if (svc === undefined) return;
+    const cacheKey: string = this.activeRatingCacheKey.length > 0 ? this.activeRatingCacheKey : this.ratingCacheKey();
+    const seq: number = this.ratingSeq;
+    const updated: MediaRatings | undefined = await svc.loadImdbSeasonRating(cacheKey, imdbId, seasonNumber)
+      .catch((): undefined => undefined);
+    if (!this.alive || seq !== this.ratingSeq || updated === undefined) return;
+    this.ratings = updated;
+  }
+
+  private ratingEntries(): Array<RatingEntry> {
+    const tmdbScore: number | undefined = this.resolvedTmdbVote !== undefined
+      ? this.resolvedTmdbVote
+      : (this.work.tmdbId !== undefined ? this.work.rating : undefined);
+    let mergedRatings: MediaRatings | undefined = this.ratings;
+    if ((mergedRatings === undefined || mergedRatings.bangumi === undefined) &&
+      this.work.bangumiId !== undefined && this.work.rating !== undefined && this.work.rating > 0) {
+      mergedRatings = {
+        imdbId: mergedRatings?.imdbId,
+        imdb: mergedRatings?.imdb,
+        imdbSeasons: mergedRatings?.imdbSeasons,
+        bangumiId: mergedRatings?.bangumiId ?? this.work.bangumiId,
+        bangumi: this.work.rating,
+        anilistId: mergedRatings?.anilistId,
+        anilist: mergedRatings?.anilist
+      };
+    }
+    const activeSeason: number | undefined = this.work.category === 'tv' && this.availableSeasons.length > 0
+      ? this.selectedSeason
+      : undefined;
+    return buildRatingEntries(tmdbScore, undefined, mergedRatings, activeSeason);
+  }
+
+  private heroYearText(): string {
+    const year: number | undefined = this.resolvedYear ?? this.work.year;
+    return year !== undefined ? String(year) : '';
+  }
+
+  private heroGenreText(): string {
+    if (this.resolvedGenres.length > 0) {
+      return this.resolvedGenres.slice(0, 3).join(' / ');
+    }
+    const ids: ReadonlyArray<number> | undefined = this.work.genreIds;
+    if (ids !== undefined && ids.length > 0) {
+      const options: ReadonlyArray<DiscoveryGenreOption> =
+        this.work.category === 'movie' ? TMDB_MOVIE_GENRE_OPTIONS : TMDB_TV_GENRE_OPTIONS;
+      const mapped: Array<string> = [];
+      for (let i: number = 0; i < ids.length && mapped.length < 3; i++) {
+        const hit: DiscoveryGenreOption | undefined = options.find(
+          (opt: DiscoveryGenreOption): boolean => opt.id === ids[i]
+        );
+        if (hit !== undefined && mapped.indexOf(hit.label) < 0) {
+          mapped.push(hit.label);
+        }
+      }
+      if (mapped.length > 0) return mapped.join(' / ');
+    }
+    return this.payload?.vodCategory === 'other' ? '其他' : categoryLabel(this.work.category);
+  }
+
+  private measureOverviewHeightVp(text: string): number {
+    if (this.overviewWidth <= 0) return 0;
+    const context = this.getUIContext();
+    const size = context.getMeasureUtils().measureTextSize({
+      textContent: text, fontSize: Tokens.fontBody, lineHeight: OVERVIEW_LINE_HEIGHT_VP, constraintWidth: this.overviewWidth
+    });
+    return context.px2vp(Number(size.height));
+  }
+
+  private overviewCollapsedLines(text: string): number {
+    if (this.isNarrow()) return 3;
+    const posterH: number = this.heroPosterHeightVp > 0 ? this.heroPosterHeightVp : 240;
+    const headerH: number = this.heroHeaderHeightVp > 0 ? this.heroHeaderHeightVp : 96;
+    const availableVp: number = posterH - headerH - OVERVIEW_GAP_VP;
+    const fitLines: number = Math.max(2, Math.floor(availableVp / OVERVIEW_LINE_HEIGHT_VP));
+    if (this.overviewWidth <= 0) {
+      return fitLines;
+    }
+    if (this.measureOverviewHeightVp(text) <= fitLines * OVERVIEW_LINE_HEIGHT_VP + 0.5) {
+      return fitLines;
+    }
+    return Math.max(2, Math.floor((availableVp - OVERVIEW_TOGGLE_HEIGHT_VP - OVERVIEW_TOGGLE_MARGIN_TOP_VP) / OVERVIEW_LINE_HEIGHT_VP));
+  }
+
+  private overviewOverflows(text: string): boolean {
+    if (this.overviewWidth <= 0) return false;
+    const maxLines: number = this.overviewCollapsedLines(text);
+    return this.measureOverviewHeightVp(text) > maxLines * OVERVIEW_LINE_HEIGHT_VP + 0.5;
+  }
+
   private applyResolvedTmdbDetail(detail: TmdbDetailInfo, reqId: number): boolean {
     if (!this.alive || this.metaQueryId !== reqId) return false;
-    if (this.overviewText.length === 0 && detail.overview.length > 0) {
-      this.overviewText = detail.overview;
+    if (this.overviewText.length === 0 && detail.overview.trim().length > 0) {
+      this.overviewText = detail.overview.trim();
+    }
+    if (this.resolvedGenres.length === 0 && detail.genres.length > 0) {
+      this.resolvedGenres = detail.genres.slice();
+    }
+    if (detail.voteAverage !== undefined && detail.voteAverage > 0) {
+      this.resolvedTmdbVote = detail.voteAverage;
     }
     if (this.resolvedYear === undefined && detail.year !== undefined) {
       this.resolvedYear = detail.year;
@@ -1045,14 +1941,78 @@ struct AggregateDetailPage {
       detail.originalTitle !== undefined && detail.originalTitle.trim().length > 0) {
       this.resolvedOriginalTitle = detail.originalTitle.trim();
     }
+    const posterPath: string | undefined = (detail.posterPath !== undefined && detail.posterPath.length > 0)
+      ? detail.posterPath
+      : (detail.backdropPath !== undefined && detail.backdropPath.length > 0 ? detail.backdropPath : undefined);
+    if (this.posterFile.length === 0 && posterPath !== undefined) {
+      void this.fetchTmdbPosterIfMissing(posterPath);
+    }
+    const nextRating: number | undefined = (this.work.rating === undefined && detail.voteAverage !== undefined && detail.voteAverage > 0)
+      ? detail.voteAverage : undefined;
+    const nextPosterPath: string | undefined = (this.work.tmdbPosterPath === undefined && detail.posterPath !== undefined && detail.posterPath.length > 0)
+      ? detail.posterPath : undefined;
+    if (nextRating !== undefined || nextPosterPath !== undefined) {
+      this.work = {
+        key: this.work.key,
+        category: this.work.category,
+        title: this.work.title,
+        originalTitle: this.work.originalTitle,
+        aliases: this.work.aliases,
+        year: this.work.year,
+        posterUrl: this.work.posterUrl,
+        tmdbPosterPath: nextPosterPath ?? this.work.tmdbPosterPath,
+        rating: nextRating ?? this.work.rating,
+        overview: this.overviewText.length > 0 ? this.overviewText : this.work.overview,
+        tmdbId: this.work.tmdbId,
+        imdbId: this.work.imdbId,
+        bangumiId: this.work.bangumiId,
+        weekday: this.work.weekday,
+        genreIds: this.work.genreIds
+      };
+    }
     if (this.resolvedImdbId.length === 0 && detail.imdbId !== undefined && isValidImdbId(detail.imdbId)) {
       this.resolvedImdbId = detail.imdbId.trim();
+      this.rebuildOnlineModels();
+      if (this.detailMode === 'online' && this.work.category === 'movie') {
+        void this.loadMovieVodStreams();
+      }
       if (!this.imdbRefetchDone) {
         this.imdbRefetchDone = true;
         return true;
       }
     }
     return false;
+  }
+
+  private async enrichFromTmdbMatch(client: TmdbClient, match: PosterMatch): Promise<void> {
+    if (!this.alive) return;
+    if (matchSource(match) !== 'tmdb') {
+      if (this.ratingSeq === 0) {
+        void this.loadAggregateRatings(undefined, match);
+      }
+      return;
+    }
+    const key: string = `${match.kind}_${match.id}`;
+    if (this.tmdbMatchDetailFetched.has(key)) return;
+    this.tmdbMatchDetailFetched.add(key);
+    const needsDetail: boolean = this.overviewText.length === 0 ||
+      this.resolvedGenres.length === 0 ||
+      this.resolvedTmdbVote === undefined;
+    if (!needsDetail) {
+      if (this.ratingSeq === 0) {
+        void this.loadAggregateRatings(undefined, match);
+      }
+      return;
+    }
+    const detail: TmdbDetailInfo | undefined = await client.detail(match.kind, match.id)
+      .catch((): undefined => undefined);
+    if (!this.alive) return;
+    if (detail !== undefined) {
+      this.applyResolvedTmdbDetail(detail, this.metaQueryId);
+      void this.loadAggregateRatings(detail, match);
+    } else if (this.ratingSeq === 0) {
+      void this.loadAggregateRatings(undefined, match);
+    }
   }
 
   private applyEnglishTitle(rawTitle: string, category: string): boolean {
@@ -1101,22 +2061,179 @@ struct AggregateDetailPage {
     return this.tmdbClient;
   }
 
-  private async resolvePosterIfNeeded(work: DiscoveryWorkItem): Promise<void> {
-    if (work.posterUrl !== undefined && work.posterUrl.length > 0) {
-      const path: string | undefined = await fetchBangumiPoster(work.posterUrl, this.context().cacheDir)
-        .catch((): undefined => undefined);
-      if (this.alive && path !== undefined && path.length > 0) {
-        this.posterFile = path;
-      }
-      return;
-    }
-    if (work.tmdbPosterPath === undefined || work.tmdbPosterPath.length === 0) return;
+  private async fetchTmdbPosterIfMissing(imagePath: string): Promise<void> {
+    if (this.posterFile.length > 0 || imagePath.length === 0) return;
     const client: TmdbClient | undefined = await this.ensureTmdbClient();
-    if (client === undefined || !this.alive) return;
-    const path: string | undefined = await client.poster(work.tmdbPosterPath).catch((): undefined => undefined);
-    if (this.alive && path !== undefined && path.length > 0) {
+    if (client === undefined || !this.alive || this.posterFile.length > 0) return;
+    const path: string | undefined = await client.poster(imagePath).catch((): undefined => undefined);
+    if (this.alive && path !== undefined && path.length > 0 && this.posterFile.length === 0) {
       this.posterFile = path;
     }
+  }
+
+  private isSafeCachedPosterPath(raw: string | undefined): boolean {
+    if (raw === undefined) return false;
+    const trimmed: string = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 512) return false;
+    if (/[\u0000-\u001F\u007F]/.test(trimmed) || trimmed.includes('..') || trimmed.includes('\\')) return false;
+    const normCache: string = this.context().cacheDir.replace(/\/+$/, '');
+    return normCache.length > 0 && trimmed.startsWith(`${normCache}/`);
+  }
+
+  private enrichWorkPosterMeta(
+    posterUrl?: string,
+    tmdbPosterPath?: string,
+    rating?: number,
+    year?: number
+  ): void {
+    const nextPosterUrl: string | undefined = (this.work.posterUrl === undefined || this.work.posterUrl.length === 0) &&
+      posterUrl !== undefined && posterUrl.length > 0 ? posterUrl : undefined;
+    const nextTmdbPosterPath: string | undefined = (this.work.tmdbPosterPath === undefined || this.work.tmdbPosterPath.length === 0) &&
+      tmdbPosterPath !== undefined && tmdbPosterPath.length > 0 ? tmdbPosterPath : undefined;
+    const nextRating: number | undefined = this.work.rating === undefined && rating !== undefined && rating > 0
+      ? rating : undefined;
+    const nextYear: number | undefined = this.work.year === undefined && year !== undefined &&
+      Number.isInteger(year) && year >= 1880 && year <= 2200 ? year : undefined;
+    if (nextYear !== undefined && this.resolvedYear === undefined) {
+      this.resolvedYear = nextYear;
+    }
+    if (nextPosterUrl === undefined && nextTmdbPosterPath === undefined &&
+      nextRating === undefined && nextYear === undefined) {
+      return;
+    }
+    this.work = {
+      key: this.work.key,
+      category: this.work.category,
+      title: this.work.title,
+      originalTitle: this.work.originalTitle,
+      aliases: this.work.aliases,
+      year: nextYear ?? this.work.year,
+      posterUrl: nextPosterUrl ?? this.work.posterUrl,
+      tmdbPosterPath: nextTmdbPosterPath ?? this.work.tmdbPosterPath,
+      rating: nextRating ?? this.work.rating,
+      overview: this.overviewText.length > 0 ? this.overviewText : this.work.overview,
+      tmdbId: this.work.tmdbId,
+      imdbId: this.work.imdbId,
+      bangumiId: this.work.bangumiId,
+      weekday: this.work.weekday,
+      genreIds: this.work.genreIds
+    };
+  }
+
+  private async loadBangumiPosterIfMissing(posterUrl: string): Promise<boolean> {
+    if (!this.alive || this.posterFile.length > 0 || posterUrl.length === 0) return this.posterFile.length > 0;
+    const path: string | undefined = await fetchBangumiPoster(posterUrl, this.context().cacheDir)
+      .catch((): undefined => undefined);
+    if (this.alive && path !== undefined && path.length > 0 && this.posterFile.length === 0) {
+      this.posterFile = path;
+      return true;
+    }
+    return this.posterFile.length > 0;
+  }
+
+  private async resolvePosterIfNeeded(work: DiscoveryWorkItem, initialPosterFile?: string): Promise<void> {
+    if (this.posterFile.length > 0) return;
+    const cacheDir: string = this.context().cacheDir;
+
+    if (this.isSafeCachedPosterPath(initialPosterFile)) {
+      const candidate: string = (initialPosterFile as string).trim();
+      try {
+        if (await fs.access(candidate)) {
+          if (this.alive && this.posterFile.length === 0) {
+            this.posterFile = candidate;
+            return;
+          }
+        }
+      } catch (_) {
+        // cached file missing or evicted; continue fallback chain
+      }
+    }
+
+    if (!this.alive || this.posterFile.length > 0) return;
+
+    if (work.posterUrl !== undefined && work.posterUrl.length > 0) {
+      await this.loadBangumiPosterIfMissing(work.posterUrl);
+      if (this.posterFile.length > 0) return;
+    }
+    if (work.tmdbPosterPath !== undefined && work.tmdbPosterPath.length > 0) {
+      await this.fetchTmdbPosterIfMissing(work.tmdbPosterPath);
+      if (this.posterFile.length > 0) return;
+    }
+
+    if (!this.alive || this.posterFile.length > 0) return;
+
+    await ensureWatchMarksLoaded(this.context()).catch((): number => 0);
+    if (!this.alive || this.posterFile.length > 0) return;
+    const watchRecord: WatchMarkRecord | undefined = peekWatchMarkRecord(work.key);
+    if (watchRecord !== undefined) {
+      this.enrichWorkPosterMeta(watchRecord.posterUrl, watchRecord.tmdbPosterPath, watchRecord.rating, watchRecord.year);
+      if (watchRecord.posterUrl !== undefined && watchRecord.posterUrl.length > 0) {
+        await this.loadBangumiPosterIfMissing(watchRecord.posterUrl);
+        if (this.posterFile.length > 0) return;
+      }
+      if (watchRecord.tmdbPosterPath !== undefined && watchRecord.tmdbPosterPath.length > 0) {
+        await this.fetchTmdbPosterIfMissing(watchRecord.tmdbPosterPath);
+        if (this.posterFile.length > 0) return;
+      }
+    }
+
+    if (!this.alive || this.posterFile.length > 0) return;
+
+    if (work.category === 'anime') {
+      const cachedEntry: BangumiCalendarEntry | undefined = await lookupCachedBangumiCalendarEntry(
+        cacheDir,
+        work.bangumiId,
+        work.title
+      ).catch((): undefined => undefined);
+      if (!this.alive || this.posterFile.length > 0) return;
+      if (cachedEntry !== undefined) {
+        const parsedYear: number | undefined = /^\d{4}/.test(cachedEntry.airDate)
+          ? Number(cachedEntry.airDate.slice(0, 4))
+          : undefined;
+        this.enrichWorkPosterMeta(cachedEntry.posterUrl, undefined, cachedEntry.rating, parsedYear);
+        if (cachedEntry.posterUrl !== undefined && cachedEntry.posterUrl.length > 0) {
+          await this.loadBangumiPosterIfMissing(cachedEntry.posterUrl);
+          if (this.posterFile.length > 0) return;
+        }
+      }
+    }
+
+    const queryTitle: string = work.title.trim();
+    if (!this.alive || this.posterFile.length > 0 || queryTitle.length === 0) return;
+
+    if (work.category === 'anime') {
+      const hit: BangumiSubjectResult | undefined = await searchBangumiBridge(queryTitle, this.resolvedYear ?? work.year)
+        .catch((): undefined => undefined);
+      if (!this.alive || this.posterFile.length > 0) return;
+      if (hit !== undefined && hit.posterUrl !== undefined && hit.posterUrl.length > 0) {
+        this.enrichWorkPosterMeta(hit.posterUrl, undefined, hit.score, hit.year);
+        await this.loadBangumiPosterIfMissing(hit.posterUrl);
+        if (this.posterFile.length > 0) return;
+      }
+    }
+
+    if (!this.alive || this.posterFile.length > 0) return;
+    const client: TmdbClient | undefined = await this.ensureTmdbClient();
+    if (client === undefined || !this.alive || this.posterFile.length > 0) return;
+    const match: PosterMatch | undefined = await client.match({
+      query: queryTitle,
+      year: this.resolvedYear ?? work.year,
+      isEpisode: work.category !== 'movie',
+      hints: work.category === 'anime' ? { isAnime: true } : undefined
+    }).catch((): undefined => undefined);
+    if (match === undefined || !this.alive) return;
+    if (this.posterFile.length === 0) {
+      const path: string | undefined = await client.posterForMatch(match).catch((): undefined => undefined);
+      if (this.alive && path !== undefined && path.length > 0 && this.posterFile.length === 0) {
+        this.posterFile = path;
+        if ((match.source === undefined || match.source === 'tmdb') && match.posterPath.startsWith('/')) {
+          this.enrichWorkPosterMeta(undefined, match.posterPath, undefined, match.year);
+        } else if (match.externalPosterUrl !== undefined && match.externalPosterUrl.length > 0) {
+          this.enrichWorkPosterMeta(match.externalPosterUrl, undefined, undefined, match.year);
+        }
+      }
+    }
+    void this.enrichFromTmdbMatch(client, match);
   }
 
   private async loadOwnedSources(work: DiscoveryWorkItem, snapshot: OwnedLibrarySnapshot | undefined): Promise<void> {
@@ -1139,6 +2256,7 @@ struct AggregateDetailPage {
       const reqId: number = ++this.metaQueryId;
       this.metaLoading = true;
       void this.loadAnimeDetail(work);
+      void this.loadAggregateRatings();
       try {
         const eps: Array<BangumiEpisodeItem> = await fetchBangumiEpisodes(work.bangumiId);
         if (!this.alive || this.metaQueryId !== reqId) return;
@@ -1170,12 +2288,18 @@ struct AggregateDetailPage {
       this.metaLoading = true;
       try {
         const client: TmdbClient | undefined = await this.ensureTmdbClient();
-        if (client === undefined || !this.alive || this.metaQueryId !== reqId) return;
+        if (client === undefined || !this.alive || this.metaQueryId !== reqId) {
+          if (this.alive && this.ratingSeq === 0) void this.loadAggregateRatings();
+          return;
+        }
         const detail: TmdbDetailInfo | undefined = await client.detail('movie', work.tmdbId);
         if (!this.alive || this.metaQueryId !== reqId) return;
         let needRefetch: boolean = false;
         if (detail !== undefined) {
           needRefetch = this.applyResolvedTmdbDetail(detail, reqId);
+          void this.loadAggregateRatings(detail);
+        } else if (this.ratingSeq === 0) {
+          void this.loadAggregateRatings();
         }
         const baseTitle: string = (this.resolvedOriginalTitle ?? work.originalTitle ?? work.title).trim();
         if (NON_LATIN_TITLE_RE.test(baseTitle)) {
@@ -1190,24 +2314,28 @@ struct AggregateDetailPage {
           void this.queryBt();
         }
       } catch (_) {
-        // Silent degradation when TMDB detail lookup fails.
+        if (this.alive && this.ratingSeq === 0) void this.loadAggregateRatings();
       } finally {
         if (this.alive && this.metaQueryId === reqId) this.metaLoading = false;
       }
       return;
     }
 
-    if (work.category === 'tv' && work.tmdbId !== undefined) {
+    if ((work.category === 'tv' || work.category === 'anime') && work.tmdbId !== undefined) {
       const reqId: number = ++this.metaQueryId;
       this.metaLoading = true;
       try {
         const client: TmdbClient | undefined = await this.ensureTmdbClient();
-        if (client === undefined || !this.alive || this.metaQueryId !== reqId) return;
+        if (client === undefined || !this.alive || this.metaQueryId !== reqId) {
+          if (this.alive && this.ratingSeq === 0) void this.loadAggregateRatings();
+          return;
+        }
         const detail: TmdbDetailInfo | undefined = await client.detail('tv', work.tmdbId);
         if (!this.alive || this.metaQueryId !== reqId) return;
         let needRefetch: boolean = false;
         if (detail !== undefined) {
           needRefetch = this.applyResolvedTmdbDetail(detail, reqId);
+          void this.loadAggregateRatings(detail);
           const totalSeasons: number = detail.numberOfSeasons !== undefined && detail.numberOfSeasons > 0
             ? Math.min(detail.numberOfSeasons, MAX_SEASON_TABS)
             : 1;
@@ -1218,6 +2346,7 @@ struct AggregateDetailPage {
         } else {
           this.availableSeasons = [1];
           this.selectedSeason = 1;
+          if (this.ratingSeq === 0) void this.loadAggregateRatings();
         }
         const baseTitle: string = (this.resolvedOriginalTitle ?? work.originalTitle ?? work.title).trim();
         if (NON_LATIN_TITLE_RE.test(baseTitle)) {
@@ -1233,10 +2362,36 @@ struct AggregateDetailPage {
         }
         await this.loadTmdbSeasonEpisodes(client, work.tmdbId, this.selectedSeason, reqId);
       } catch (_) {
-        // leave metaEpisodes empty
+        if (this.alive && this.ratingSeq === 0) void this.loadAggregateRatings();
       } finally {
         if (this.alive && this.metaQueryId === reqId) this.metaLoading = false;
       }
+      return;
+    }
+
+    // No tmdbId or bangumiId: try TMDB match for overview/genres/rating, and load multi-source ratings.
+    void this.enrichMissingMetaWithoutIds(work);
+  }
+
+  private async enrichMissingMetaWithoutIds(work: DiscoveryWorkItem): Promise<void> {
+    const queryTitle: string = work.title.trim();
+    if (queryTitle.length > 0 && (this.overviewText.length === 0 || this.resolvedGenres.length === 0 || this.resolvedTmdbVote === undefined)) {
+      const client: TmdbClient | undefined = await this.ensureTmdbClient();
+      if (client !== undefined && this.alive) {
+        const match: PosterMatch | undefined = await client.match({
+          query: queryTitle,
+          year: this.resolvedYear ?? work.year,
+          isEpisode: work.category !== 'movie',
+          hints: work.category === 'anime' ? { isAnime: true } : undefined
+        }).catch((): undefined => undefined);
+        if (match !== undefined && this.alive) {
+          await this.enrichFromTmdbMatch(client, match);
+          return;
+        }
+      }
+    }
+    if (this.alive && this.ratingSeq === 0) {
+      void this.loadAggregateRatings();
     }
   }
 
@@ -1269,6 +2424,12 @@ struct AggregateDetailPage {
     if (seasonNum === this.selectedSeason || this.work.tmdbId === undefined) return;
     this.selectedSeason = seasonNum;
     this.rebuildEpisodeCards();
+    if (isValidImdbId(this.resolvedImdbId) || this.ratings?.imdbId !== undefined) {
+      void this.loadSeasonImdbRating(seasonNum);
+    }
+    if (this.detailMode === 'online' && this.hasWebSources) {
+      void this.loadOnlineWebSources(false);
+    }
     const reqId: number = ++this.metaQueryId;
     this.metaLoading = true;
     try {
@@ -1285,29 +2446,63 @@ struct AggregateDetailPage {
   private async loadAnimeDetail(work: DiscoveryWorkItem): Promise<void> {
     if (work.bangumiId === undefined) return;
     try {
-      const detail: BangumiSubjectDetail | undefined = await fetchBangumiSubjectDetail(work.bangumiId);
-      if (!this.alive || detail === undefined) return;
+      let detail: BangumiSubjectDetail | undefined = await fetchBangumiSubjectDetail(work.bangumiId);
+      if (!this.alive) return;
+      if (detail === undefined || detail.summary.trim().length === 0) {
+        const queryTitle: string = work.title.trim();
+        if (queryTitle.length > 0) {
+          const hit: BangumiSubjectResult | undefined = await searchBangumiBridge(queryTitle, this.resolvedYear ?? work.year)
+            .catch((): undefined => undefined);
+          if (!this.alive) return;
+          if (hit !== undefined && hit.id > 0 && hit.id !== work.bangumiId) {
+            const bridgeDetail: BangumiSubjectDetail | undefined = await fetchBangumiSubjectDetail(hit.id)
+              .catch((): undefined => undefined);
+            if (!this.alive) return;
+            if (bridgeDetail !== undefined && (detail === undefined || bridgeDetail.summary.trim().length > 0)) {
+              detail = bridgeDetail;
+            }
+          }
+        }
+      }
+      if (detail === undefined) return;
       if (this.overviewText.length === 0 && detail.summary.trim().length > 0) {
         this.overviewText = detail.summary.trim();
       }
-      if (detail.aliases.length > 0) {
+      if (this.posterFile.length === 0 && detail.posterUrl !== undefined && detail.posterUrl.length > 0) {
+        void fetchBangumiPoster(detail.posterUrl, this.context().cacheDir)
+          .then((path: string | undefined): void => {
+            if (this.alive && path !== undefined && path.length > 0 && this.posterFile.length === 0) {
+              this.posterFile = path;
+            }
+          })
+          .catch((): void => {});
+      }
+      const hasNewPosterUrl: boolean = this.work.posterUrl === undefined &&
+        detail.posterUrl !== undefined && detail.posterUrl.length > 0;
+      const hasNewRating: boolean = this.work.rating === undefined &&
+        detail.rating !== undefined && detail.rating > 0;
+      if (detail.aliases.length > 0 || hasNewPosterUrl || hasNewRating) {
         const enriched: DiscoveryWorkItem = {
-          key: work.key,
-          category: work.category,
-          title: work.title,
-          originalTitle: work.originalTitle,
-          aliases: detail.aliases,
-          year: work.year,
-          posterUrl: work.posterUrl,
-          tmdbPosterPath: work.tmdbPosterPath,
-          rating: work.rating ?? detail.rating,
-          overview: this.overviewText.length > 0 ? this.overviewText : work.overview,
-          tmdbId: work.tmdbId,
-          bangumiId: work.bangumiId,
-          weekday: work.weekday
+          key: this.work.key,
+          category: this.work.category,
+          title: this.work.title,
+          originalTitle: this.work.originalTitle,
+          aliases: detail.aliases.length > 0 ? detail.aliases : this.work.aliases,
+          year: this.work.year,
+          posterUrl: this.work.posterUrl ?? detail.posterUrl,
+          tmdbPosterPath: this.work.tmdbPosterPath,
+          rating: this.work.rating ?? detail.rating,
+          overview: this.overviewText.length > 0 ? this.overviewText : this.work.overview,
+          tmdbId: this.work.tmdbId,
+          imdbId: this.work.imdbId,
+          bangumiId: this.work.bangumiId,
+          weekday: this.work.weekday,
+          genreIds: this.work.genreIds
         };
         this.work = enriched;
-        this.keywords = buildBtSearchKeywords(enriched);
+        if (detail.aliases.length > 0) {
+          this.keywords = buildBtSearchKeywords(enriched);
+        }
       }
     } catch (_) {
       // best-effort enrichment
@@ -1341,6 +2536,48 @@ struct AggregateDetailPage {
     return filterBtQualityBaseline(merged, this.work.category);
   }
 
+  private rebuildOnlineModels(): void {
+    const metaRefs: Array<OnlineMetaEpisodeRef> = [];
+    for (let i: number = 0; i < this.metaEpisodes.length; i++) {
+      const m: AggregateMetaEpisode = this.metaEpisodes[i];
+      if (m.episodeNumber > 0 && Number.isInteger(m.episodeNumber)) {
+        metaRefs.push({ episodeNumber: m.episodeNumber, title: m.title });
+      }
+    }
+    const stremioOption: OnlineEpisodeSourceOption | undefined =
+      this.hasStremioSources && isValidImdbId(this.resolvedImdbId)
+        ? {
+            sourceId: STREMIO_OPTION_ID,
+            sourceName: 'Stremio',
+            sourceKind: 'stremio-http',
+            workTitle: '在线直链',
+            candidates: []
+          }
+        : undefined;
+    this.onlineEpisodeCards = buildOnlineEpisodeCards(metaRefs, this.webRoutes, stremioOption);
+    this.onlineMovieSources = groupOnlineMovieSources(this.webRoutes);
+    this.pushOnlineSheetUpdate();
+  }
+
+  private findOnlineEpisodeCard(cardKey: string): OnlineEpisodeCardModel | undefined {
+    for (let i: number = 0; i < this.onlineEpisodeCards.length; i++) {
+      if (this.onlineEpisodeCards[i].key === cardKey) {
+        return this.onlineEpisodeCards[i];
+      }
+    }
+    return undefined;
+  }
+
+  private pushOnlineSheetUpdate(): void {
+    if (!this.onlineSheetOpen || this.onlineSheetUpdater === undefined || this.activeOnlineSheetCardKey.length === 0) {
+      return;
+    }
+    const latest: OnlineEpisodeCardModel | undefined = this.findOnlineEpisodeCard(this.activeOnlineSheetCardKey);
+    if (latest === undefined) return;
+    const loading: boolean = this.webSearchLoading || this.webRoutesLoading;
+    this.onlineSheetUpdater(latest.sources.slice(), loading, this.webSearchProgressText);
+  }
+
   private rebuildEpisodeCards(): void {
     if (this.work.category === 'movie') return;
     const activeSeason: number | undefined = this.work.category === 'tv' ? this.selectedSeason : undefined;
@@ -1351,6 +2588,7 @@ struct AggregateDetailPage {
       mergedWithSeasonStremio,
       activeSeason
     );
+    this.rebuildOnlineModels();
   }
 
   private clearPendingBatch(): void {
@@ -1368,6 +2606,7 @@ struct AggregateDetailPage {
     this.btLoading = true;
     this.items = [];
     this.mergedBtItems = [];
+    this.syncMovieBtDataSource();
     this.failures = [];
     this.btProgress = '正在检索资源…';
     this.rebuildEpisodeCards();
@@ -1410,6 +2649,7 @@ struct AggregateDetailPage {
     this.items = result.items;
     this.sources = result.sources;
     this.mergedBtItems = mergeCrossSiteItems(result.items);
+    this.syncMovieBtDataSource();
     this.failures = result.failedSites.map((site: string): string =>
       result.sources.find((rule: BtSourceRule): boolean => rule.id === site)?.name ?? '数据源');
     this.rebuildEpisodeCards();
@@ -1441,9 +2681,24 @@ struct AggregateDetailPage {
     if (!this.keywords.includes(cleaned)) {
       this.keywords = this.keywords.concat([cleaned]);
     }
-    if (cleaned === this.activeKeyword && !this.btLoading && this.failures.length === 0) return;
+    const sameKeyword: boolean = cleaned === this.activeKeyword;
     this.activeKeyword = cleaned;
-    void this.queryBt();
+    if (!sameKeyword) {
+      this.webCandidateIndexBySource.clear();
+      this.webRoutesBySource.clear();
+      this.webGroups = [];
+      this.webRoutes = [];
+      this.webFailedSites = [];
+      this.webSucceededCount = 0;
+      this.rebuildOnlineModels();
+    }
+    this.webSearchLoadedKey = '';
+    if (!sameKeyword || this.btLoading || this.failures.length > 0) {
+      void this.queryBt();
+    }
+    if (this.detailMode === 'online') {
+      void this.loadOnlineWebSources(true);
+    }
   }
 
   private openKeywordDialog(): void {
@@ -1832,9 +3087,17 @@ struct AggregateDetailPage {
     return this.mergedBtItems.length > 0 && (this.btTagFilter !== 'all' || this.onlySeeded);
   }
 
+  private syncMovieBtDataSource(): void {
+    if (this.work.category !== 'movie') return;
+    const filtered: Array<BtMergedResourceItem> = this.movieFilteredSortedItems();
+    this.movieFilteredBtCount = filtered.length;
+    this.movieBtDataSource.setItems(filtered);
+  }
+
   private clearMovieFilters(): void {
     this.btTagFilter = 'all';
     this.onlySeeded = false;
+    this.syncMovieBtDataSource();
   }
 
   @Builder private movieSortMenu() {
@@ -1845,6 +3108,7 @@ struct AggregateDetailPage {
           .selectIcon(true)
           .onClick((): void => {
             this.btSortMode = opt.key;
+            this.syncMovieBtDataSource();
           })
       }, (opt: BtSortOptionItem): string => opt.key)
     }
@@ -1893,6 +3157,7 @@ struct AggregateDetailPage {
     .width('100%')
     .height('100%')
     .clip(true)
+    .renderGroup(true)
     .hitTestBehavior(HitTestMode.None)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
@@ -1924,6 +3189,120 @@ struct AggregateDetailPage {
     .padding({ left: Tokens.space6, right: Tokens.space6 })
     .alignItems(HorizontalAlign.Center)
     .justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  private heroMetaChip(label: string) {
+    Text(label)
+      .fontSize(Tokens.fontCaption)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(HERO_TEXT)
+      .maxLines(1)
+      .padding({ left: Tokens.space3, right: Tokens.space3, top: 4, bottom: 4 })
+      .backgroundColor(HERO_CHIP_BG)
+      .borderRadius(Tokens.radiusL)
+      .margin({ right: Tokens.space2, bottom: Tokens.space2 })
+  }
+
+  @Builder
+  private heroMetaRow() {
+    Flex({ wrap: FlexWrap.Wrap }) {
+      if (this.heroYearText().length > 0) {
+        this.heroMetaChip(this.heroYearText())
+      }
+      if (this.heroGenreText().length > 0) {
+        this.heroMetaChip(this.heroGenreText())
+      }
+      ForEach(this.ratingEntries(), (entry: RatingEntry) => {
+        Row({ space: Tokens.space1 }) {
+          SymbolGlyph($r('sys.symbol.star_fill'))
+            .fontSize(14)
+            .fontColor([entry.color])
+          Text(`${entry.label} ${entry.display}`)
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(HERO_TEXT)
+        }
+        .padding({ left: Tokens.space3, right: Tokens.space3, top: 4, bottom: 4 })
+        .backgroundColor(HERO_CHIP_BG)
+        .borderRadius(Tokens.radiusL)
+        .margin({ right: Tokens.space2, bottom: Tokens.space2 })
+      }, (entry: RatingEntry): string => `${entry.source}:${entry.display}`)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private heroPoster() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.posterImageSource() !== undefined) {
+        Image(this.posterImageSource() as string)
+          .sourceSize({ width: 500, height: 750 })
+          .draggable(false)
+          .interpolation(ImageInterpolation.High)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .borderRadius(Tokens.radiusM)
+          .clip(true)
+      } else {
+        SymbolGlyph($r('sys.symbol.video_fill')).fontSize(32).fontColor([HERO_TEXT_SECONDARY])
+      }
+    }
+    .width(this.isNarrow() ? 108 : 160)
+    .aspectRatio(2 / 3)
+    .backgroundColor('#1A2232')
+    .borderRadius(Tokens.radiusM)
+    .clip(true)
+    .flexShrink(0)
+    .onAreaChange((_old: Area, area: Area): void => {
+      const h: number = Number(area.height);
+      if (Number.isFinite(h) && h > 0 && Math.abs(h - this.heroPosterHeightVp) >= 1) {
+        this.pendingHeroPosterHeightVp = h;
+        this.scheduleHeroMeasureCommit();
+      }
+    })
+  }
+
+  @Builder
+  private heroOverview() {
+    if (this.overviewText.length > 0) {
+      Column({ space: 0 }) {
+        Text(this.overviewText)
+          .fontSize(Tokens.fontBody)
+          .fontColor(HERO_TEXT_SECONDARY)
+          .lineHeight(OVERVIEW_LINE_HEIGHT_VP)
+          .maxLines(this.overviewExpanded ? 999 : this.overviewCollapsedLines(this.overviewText))
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .constraintSize({ maxWidth: 920 })
+          .margin({ top: Tokens.space1 })
+          .onAreaChange((_old: Area, area: Area): void => {
+            const w: number = Number(area.width);
+            if (Number.isFinite(w) && w > 0 && Math.abs(w - this.overviewWidth) >= 1) {
+              this.pendingOverviewWidth = w;
+              this.scheduleHeroMeasureCommit();
+            }
+          })
+        if (this.overviewExpanded || this.overviewOverflows(this.overviewText)) {
+          Button(this.overviewExpanded ? '收起' : '展开')
+            .attributeModifier(this.touchFeedback)
+            .height(OVERVIEW_TOGGLE_HEIGHT_VP)
+            .padding({ left: 0, right: Tokens.space3, top: 2, bottom: 2 })
+            .margin({ top: OVERVIEW_TOGGLE_MARGIN_TOP_VP })
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.accentFill)
+            .backgroundColor(Color.Transparent)
+            .onClick((): void => {
+              this.getUIContext().animateTo({ curve: Motion.springList }, (): void => {
+                this.overviewExpanded = !this.overviewExpanded;
+              });
+            })
+        }
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
   }
 
   @Builder private heroSection() {
@@ -1980,75 +3359,74 @@ struct AggregateDetailPage {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Row({ space: Tokens.space4 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          if (this.posterImageSource() !== undefined) {
-            Image(this.posterImageSource() as string)
-              .sourceSize({ width: 500, height: 750 })
-              .draggable(false)
-              .interpolation(ImageInterpolation.High)
-              .width('100%')
-              .height('100%')
-              .objectFit(ImageFit.Cover)
-              .borderRadius(Tokens.radiusM)
-              .clip(true)
-          } else {
-            SymbolGlyph($r('sys.symbol.video_fill')).fontSize(32).fontColor([HERO_TEXT_SECONDARY])
-          }
-        }
-        .width(this.isNarrow() ? 104 : 132)
-        .aspectRatio(2 / 3)
-        .backgroundColor('#1A2232')
-        .borderRadius(Tokens.radiusM)
-        .clip(true)
-        .flexShrink(0)
-
-        Column({ space: Tokens.space2 }) {
-          Text(this.work.title)
-            .fontSize(this.isNarrow() ? 20 : 24)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(HERO_TEXT)
-            .maxLines(3)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.work.originalTitle !== undefined && this.work.originalTitle !== this.work.title) {
-            Text(this.work.originalTitle)
-              .fontSize(Tokens.fontBody)
-              .fontColor(HERO_TEXT_SECONDARY)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          Flex({ wrap: FlexWrap.Wrap }) {
-            Text(categoryLabel(this.work.category))
-              .fontSize(Tokens.fontCaption).fontColor(HERO_TEXT).padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .backgroundColor(HERO_CHIP_BG).borderRadius(Tokens.radiusS).margin({ right: Tokens.space2, bottom: Tokens.space1 })
-            if (this.work.year !== undefined) {
-              Text(`${this.work.year}`)
-                .fontSize(Tokens.fontCaption).fontColor(HERO_TEXT).padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(HERO_CHIP_BG).borderRadius(Tokens.radiusS).margin({ right: Tokens.space2, bottom: Tokens.space1 })
+      if (this.isNarrow()) {
+        Column({ space: Tokens.space3 }) {
+          Row({ space: Tokens.space4 }) {
+            this.heroPoster()
+            Column({ space: Tokens.space2 }) {
+              Text(this.work.title)
+                .fontSize(24)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(HERO_TEXT)
+                .maxLines(3)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.work.originalTitle !== undefined && this.work.originalTitle !== this.work.title) {
+                Text(this.work.originalTitle)
+                  .fontSize(Tokens.fontBody)
+                  .fontColor(HERO_TEXT_SECONDARY)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              this.heroMetaRow()
             }
-            if (this.work.rating !== undefined && this.work.rating > 0) {
-              Text(`${this.work.rating.toFixed(1)} 分`)
-                .fontSize(Tokens.fontCaption).fontColor('#FFD166').fontWeight(FontWeight.Medium)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor('#2EFFD166').borderRadius(Tokens.radiusS).margin({ right: Tokens.space2, bottom: Tokens.space1 })
-            }
-          }.width('100%')
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Bottom)
-
-      if (this.overviewText.length > 0) {
-        Text(this.overviewText)
-          .fontSize(Tokens.fontBody)
-          .fontColor(HERO_TEXT_SECONDARY)
-          .lineHeight(21)
-          .maxLines(this.overviewExpanded ? 40 : 3)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+          }
           .width('100%')
-          .onClick((): void => { this.overviewExpanded = !this.overviewExpanded; })
+          .alignItems(VerticalAlign.Bottom)
+
+          this.heroOverview()
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      } else {
+        Row({ space: Tokens.space5 }) {
+          this.heroPoster()
+          Column({ space: Tokens.space2 }) {
+            Column({ space: Tokens.space2 }) {
+              Text(this.work.title)
+                .fontSize(30)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(HERO_TEXT)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+              if (this.work.originalTitle !== undefined && this.work.originalTitle !== this.work.title) {
+                Text(this.work.originalTitle)
+                  .fontSize(Tokens.fontBody)
+                  .fontColor(HERO_TEXT_SECONDARY)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              this.heroMetaRow()
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .onAreaChange((_old: Area, area: Area): void => {
+              const h: number = Number(area.height);
+              if (Number.isFinite(h) && h > 0 && Math.abs(h - this.heroHeaderHeightVp) >= 1) {
+                this.pendingHeroHeaderHeightVp = h;
+                this.scheduleHeroMeasureCommit();
+              }
+            })
+            this.heroOverview()
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Top)
       }
     }
     .width('100%')
@@ -2250,10 +3628,15 @@ struct AggregateDetailPage {
         List({ space: Tokens.space2 }) {
           ForEach(this.episodeCards, (card: AggregateEpisodeCardModel<BtMergedResourceItem>) => {
             ListItem() {
-              this.episodeCard(card)
+              AggregateEpisodeCardView({
+                label: card.label,
+                title: card.title,
+                ownedCount: card.ownedFiles.length,
+                btCount: card.btItems.length,
+                onTap: (): void => this.openEpisodeSheet(card)
+              })
             }
-          }, (card: AggregateEpisodeCardModel<BtMergedResourceItem>): string =>
-            `${card.key}:${card.ownedFiles.length}:${card.btItems.length}:${this.selectedSeason}`)
+          }, (card: AggregateEpisodeCardModel<BtMergedResourceItem>): string => card.key)
         }
         .listDirection(Axis.Horizontal)
         .scrollBar(BarState.Off)
@@ -2394,7 +3777,7 @@ struct AggregateDetailPage {
       this.movieOwnedBar()
 
       Row({ space: Tokens.space2 }) {
-        Text(this.mergedBtItems.length > 0 ? `BT 资源 · ${this.movieFilteredSortedItems().length}` : 'BT 资源')
+        Text(this.mergedBtItems.length > 0 ? `BT 资源 · ${this.movieFilteredBtCount}` : 'BT 资源')
           .fontSize(Tokens.fontTitle)
           .fontWeight(FontWeight.Bold)
           .fontColor(HERO_TEXT)
@@ -2437,7 +3820,10 @@ struct AggregateDetailPage {
               .fontWeight(this.btTagFilter === opt.key ? FontWeight.Medium : FontWeight.Normal)
               .fontColor(this.btTagFilter === opt.key ? Color.White : HERO_TEXT_SECONDARY)
               .backgroundColor(this.btTagFilter === opt.key ? Tokens.accentFill : DETAIL_CARD_BG)
-              .onClick((): void => { this.btTagFilter = parseTagFilter(opt.key); })
+              .onClick((): void => {
+                this.btTagFilter = parseTagFilter(opt.key);
+                this.syncMovieBtDataSource();
+              })
           }, (opt: BtOptionItem): string => `mf:${opt.key}:${this.btTagFilter === opt.key ? '1' : '0'}:${this.onlySeeded ? '1' : '0'}:${this.movieTagCount(opt.key)}`)
           if (hasSeededAndDeadMix(this.mergedBtItems)) {
             Button('仅看有种', { type: ButtonType.Capsule, stateEffect: false })
@@ -2447,7 +3833,10 @@ struct AggregateDetailPage {
               .fontWeight(this.onlySeeded ? FontWeight.Medium : FontWeight.Normal)
               .fontColor(this.onlySeeded ? Tokens.accentOnDark : HERO_TEXT_SECONDARY)
               .backgroundColor(this.onlySeeded ? DETAIL_ACCENT_SOFT : DETAIL_CARD_BG)
-              .onClick((): void => { this.onlySeeded = !this.onlySeeded; })
+              .onClick((): void => {
+                this.onlySeeded = !this.onlySeeded;
+                this.syncMovieBtDataSource();
+              })
           }
         }
       }
@@ -2472,10 +3861,24 @@ struct AggregateDetailPage {
         .borderRadius(Tokens.radiusS)
       }
 
-      if (this.movieFilteredSortedItems().length > 0) {
-        ForEach(this.movieFilteredSortedItems(), (item: BtMergedResourceItem) => {
-          this.movieBtCard(item)
-        }, (item: BtMergedResourceItem): string => `${item.key}:${item.offers.length}:${item.fileIdx ?? -1}`)
+      if (this.movieFilteredBtCount > 0) {
+        List({ space: Tokens.space2 }) {
+          LazyForEach(this.movieBtDataSource, (row: BtMergedCardRow) => {
+            ListItem() {
+              MovieBtItemCard({
+                row: row,
+                onPlay: (item: BtMergedResourceItem): void => this.pickBt(item, 'play'),
+                onDownload: (item: BtMergedResourceItem): void => this.pickBt(item, 'download')
+              })
+            }
+          }, (row: BtMergedCardRow): string => row.key)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 620 })
+        .cachedCount(4)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
       } else if (this.btLoading) {
         Row({ space: Tokens.space2 }) {
           LoadingProgress().width(20).height(20).color(Tokens.accentOnDark)
@@ -2509,6 +3912,1624 @@ struct AggregateDetailPage {
     })
   }
 
+  private async checkOnlineVodSources(): Promise<void> {
+    try {
+      const cacheDir: string = this.context().cacheDir;
+      const service: BtSubscriptionService = BtSubscriptionService.forCache(cacheDir);
+      const stremioRules: Array<BtSourceRule> = await service.activeVodStremioRules(this.work.category);
+      const hasWeb: boolean = await service.hasEnabledOnlineVodSources(this.work.category) ||
+        (this.payload?.vodCategory === 'other' && await service.hasEnabledOnlineVodSources('other'));
+      const hasAny: boolean = stremioRules.length > 0 || hasWeb;
+      if (!this.alive) return;
+      this.hasStremioSources = stremioRules.length > 0;
+      this.hasWebSources = hasWeb;
+      this.hasOnlineVodSources = hasAny;
+      this.rebuildOnlineModels();
+      if (this.detailMode === 'online' && this.work.category === 'movie' &&
+        this.hasStremioSources && this.vodMovieStreams.length === 0 && !this.vodMovieLoading) {
+        void this.loadMovieVodStreams();
+      }
+    } catch (_) {
+      if (this.alive) {
+        this.hasStremioSources = false;
+        this.hasWebSources = false;
+        this.hasOnlineVodSources = false;
+      }
+    }
+  }
+
+  private switchDetailMode(mode: 'online' | 'bt'): void {
+    if (this.detailMode === mode) return;
+    const prevMode: 'online' | 'bt' = this.detailMode;
+    this.detailMode = mode;
+    if (prevMode === 'online' && mode === 'bt') {
+      this.cancelActiveSniff();
+      this.movieAttemptSeq += 1;
+      this.openingMovieSourceId = '';
+      this.openingMovieProgressText = '';
+    }
+    if (mode === 'online') {
+      if (this.work.category === 'movie' && this.hasStremioSources) {
+        void this.loadMovieVodStreams();
+      }
+      void this.loadOnlineWebSources();
+    }
+  }
+
+  private webRuleById(sourceId: string): BtSourceRule | undefined {
+    for (let i: number = 0; i < this.webGroups.length; i++) {
+      if (this.webGroups[i].rule.id === sourceId) return this.webGroups[i].rule;
+    }
+    return undefined;
+  }
+
+  private selectedWebCandidate(group: VodWebSourceMatchGroup): VodWorkCandidate | undefined {
+    if (group.candidates.length === 0) return undefined;
+    const rawIdx: number = this.webCandidateIndexBySource.get(group.rule.id) ?? 0;
+    const idx: number = rawIdx >= 0 && rawIdx < group.candidates.length ? rawIdx : 0;
+    return group.candidates[idx];
+  }
+
+  private syncWebRoutesList(): void {
+    const merged: Array<VodPlayRoute> = [];
+    for (let i: number = 0; i < this.webGroups.length; i++) {
+      const srcRoutes: Array<VodPlayRoute> | undefined = this.webRoutesBySource.get(this.webGroups[i].rule.id);
+      if (srcRoutes !== undefined) {
+        for (let j: number = 0; j < srcRoutes.length; j++) {
+          merged.push(srcRoutes[j]);
+        }
+      }
+    }
+    this.webRoutes = merged;
+    this.rebuildOnlineModels();
+  }
+
+  private extractRuleOrigin(rule: BtSourceRule): string {
+    const raw: string = (rule.webRule?.referer ?? rule.webRule?.baseUrl ?? rule.searchUrl).trim();
+    const match: RegExpExecArray | null = /^(https?:\/\/[^/?#]+)/i.exec(raw);
+    return match !== null ? match[1] : '';
+  }
+
+  private orderWebGroupsForTarget(groups: ReadonlyArray<VodWebSourceMatchGroup>): Array<VodWebSourceMatchGroup> {
+    let orderedGroups: Array<VodWebSourceMatchGroup> = groups.slice();
+    const targetSourceId: string = (this.payload?.initialWebSourceId ?? '').trim();
+    const targetDetailUrl: string = (this.payload?.initialWebDetailUrl ?? '').trim();
+    if (targetSourceId.length > 0) {
+      const targetIdx: number = orderedGroups.findIndex(
+        (g: VodWebSourceMatchGroup): boolean => g.rule.id === targetSourceId
+      );
+      if (targetIdx >= 0) {
+        const targetGroup: VodWebSourceMatchGroup = orderedGroups[targetIdx];
+        if (targetDetailUrl.length > 0) {
+          const candIdx: number = targetGroup.candidates.findIndex(
+            (c: VodWorkCandidate): boolean => c.detailUrl.trim() === targetDetailUrl
+          );
+          if (candIdx >= 0) {
+            this.webCandidateIndexBySource.set(targetSourceId, candIdx);
+          }
+        }
+        if (targetIdx > 0) {
+          orderedGroups = [targetGroup].concat(
+            orderedGroups.slice(0, targetIdx),
+            orderedGroups.slice(targetIdx + 1)
+          );
+        }
+      }
+    }
+    return orderedGroups;
+  }
+
+  private async loadOnlineWebSources(forceRefresh: boolean = false): Promise<void> {
+    const keyword: string = (this.userSelectedKeyword && this.activeKeyword.trim().length > 0)
+      ? this.activeKeyword.trim()
+      : (this.work.title.trim().length > 0 ? this.work.title.trim() : this.activeKeyword.trim());
+    if (keyword.length === 0) return;
+    const vodCategory = this.payload?.vodCategory ?? this.work.category;
+    const seasonHint: number | undefined = this.work.category === 'tv' && vodCategory !== 'other'
+      ? this.selectedSeason : undefined;
+    const queryKey: string = `${keyword}|${vodCategory}|${seasonHint ?? 0}|${this.allowedHttpRuleIds.size}`;
+    if (!forceRefresh && this.webSearchLoadedKey === queryKey &&
+      (this.webGroups.length > 0 || this.webPendingHttpRules.length > 0 || this.webSucceededCount > 0)) {
+      return;
+    }
+    const seq: number = ++this.webQuerySeq;
+    this.webSearchLoading = true;
+    this.webSearchProgressText = '';
+    this.webFailedSites = [];
+    this.webSucceededCount = 0;
+    this.webRoutesBySource.clear();
+    const progressiveGroups: Array<VodWebSourceMatchGroup> = [];
+    const seenSourceIds: Set<string> = new Set<string>();
+    const progressiveRouteTasks: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+    try {
+      const result: VodWebSearchResult = await VodSourceService.searchWebWorks(
+        keyword,
+        vodCategory,
+        this.context().cacheDir,
+        this.collectExpectedTitles(),
+        seasonHint,
+        this.allowedHttpRuleIds,
+        forceRefresh,
+        (group: VodWebSourceMatchGroup): void => {
+          if (!this.alive || this.webQuerySeq !== seq) return;
+          if (seenSourceIds.has(group.rule.id)) return;
+          seenSourceIds.add(group.rule.id);
+          progressiveGroups.push(group);
+          this.webGroups = this.orderWebGroupsForTarget(progressiveGroups);
+          this.webSucceededCount = progressiveGroups.length;
+          const candidate: VodWorkCandidate | undefined = this.selectedWebCandidate(group);
+          if (candidate !== undefined) {
+            const allowHttp: boolean = this.allowedHttpRuleIds.has(group.rule.id);
+            const routeForceRefresh: boolean = group.rule.factoryId === 'maccms' ? false : forceRefresh;
+            const task: Promise<void> = VodSourceService.loadWebWorkRoutes(
+              group.rule,
+              candidate,
+              allowHttp,
+              routeForceRefresh
+            )
+              .then((routes: Array<VodPlayRoute>): void => {
+                if (!this.alive || this.webQuerySeq !== seq) return;
+                this.webRoutesBySource.set(group.rule.id, routes);
+                this.syncWebRoutesList();
+              })
+              .catch((): void => {
+                if (!this.alive || this.webQuerySeq !== seq) return;
+                this.webRoutesBySource.set(group.rule.id, []);
+                this.syncWebRoutesList();
+              });
+            progressiveRouteTasks.set(group.rule.id, task);
+          }
+        },
+        (): boolean => !this.alive || this.webQuerySeq !== seq,
+        (completed: number, total: number): void => {
+          if (!this.alive || this.webQuerySeq !== seq) return;
+          this.webSearchProgressText = total > 0 ? `${completed}/${total}` : '';
+          this.pushOnlineSheetUpdate();
+        }
+      );
+      if (!this.alive || this.webQuerySeq !== seq) return;
+      const orderedGroups: Array<VodWebSourceMatchGroup> = this.orderWebGroupsForTarget(result.groups);
+      this.webGroups = orderedGroups;
+      this.webFailedSites = result.failedSites;
+      this.webSucceededCount = result.succeededCount;
+      this.webPendingHttpRules = result.pendingHttpRules;
+      this.webSearchLoadedKey = queryKey;
+      await this.loadRoutesForGroups(orderedGroups, seq, forceRefresh, progressiveRouteTasks);
+    } catch (_) {
+      if (this.alive && this.webQuerySeq === seq) {
+        this.webFailedSites = ['在线源'];
+      }
+    } finally {
+      if (this.alive && this.webQuerySeq === seq) {
+        this.webSearchLoading = false;
+        this.webSearchProgressText = '';
+        this.pushOnlineSheetUpdate();
+      }
+    }
+  }
+
+  private async loadRoutesForGroups(
+    groups: ReadonlyArray<VodWebSourceMatchGroup>,
+    seq: number,
+    forceRefresh: boolean = false,
+    existingTasks?: ReadonlyMap<string, Promise<void>>
+  ): Promise<void> {
+    if (groups.length === 0) {
+      this.webRoutesBySource.clear();
+      this.syncWebRoutesList();
+      return;
+    }
+    this.webRoutesLoading = true;
+    try {
+      const tasks: Array<Promise<void>> = [];
+      for (let i: number = 0; i < groups.length; i++) {
+        const group: VodWebSourceMatchGroup = groups[i];
+        const existing: Promise<void> | undefined = existingTasks?.get(group.rule.id);
+        if (existing !== undefined) {
+          tasks.push(existing);
+          continue;
+        }
+        const candidate: VodWorkCandidate | undefined = this.selectedWebCandidate(group);
+        if (candidate === undefined) continue;
+        const allowHttp: boolean = this.allowedHttpRuleIds.has(group.rule.id);
+        const routeForceRefresh: boolean = group.rule.factoryId === 'maccms' ? false : forceRefresh;
+        tasks.push(
+          VodSourceService.loadWebWorkRoutes(group.rule, candidate, allowHttp, routeForceRefresh)
+            .then((routes: Array<VodPlayRoute>): void => {
+              if (!this.alive || this.webQuerySeq !== seq) return;
+              this.webRoutesBySource.set(group.rule.id, routes);
+              this.syncWebRoutesList();
+            })
+            .catch((): void => {
+              if (!this.alive || this.webQuerySeq !== seq) return;
+              this.webRoutesBySource.set(group.rule.id, []);
+              this.syncWebRoutesList();
+            })
+        );
+      }
+      await Promise.all(tasks);
+      if (!this.alive || this.webQuerySeq !== seq) return;
+      this.syncWebRoutesList();
+    } finally {
+      if (this.alive && this.webQuerySeq === seq) {
+        this.webRoutesLoading = false;
+        this.pushOnlineSheetUpdate();
+      }
+    }
+  }
+
+  private confirmPlainHttpRule(rule: BtSourceRule, forcePrompt: boolean = false): Promise<boolean> {
+    if (this.allowedHttpRuleIds.has(rule.id)) {
+      return Promise.resolve(true);
+    }
+    if (!forcePrompt && !isWebRuleHttpPlaintext(rule)) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve: (ok: boolean) => void): void => {
+      let settled: boolean = false;
+      const done = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      this.getUIContext().showAlertDialog({
+        title: 'HTTP 明文连接确认',
+        message: `数据源「${rule.name}」使用未加密的 HTTP 连接，是否允许本次会话访问？`,
+        primaryButton: {
+          value: '取消',
+          action: (): void => done(false)
+        },
+        secondaryButton: {
+          value: '允许',
+          fontColor: Tokens.accent,
+          action: (): void => {
+            this.allowedHttpRuleIds.add(rule.id);
+            VodSourceService.allowSessionHttpRuleId(rule.id);
+            done(true);
+          }
+        },
+        cancel: (): void => done(false)
+      });
+    });
+  }
+
+  private async activateAllPendingHttpRules(): Promise<void> {
+    const pending: Array<BtSourceRule> = this.webPendingHttpRules.slice();
+    if (pending.length === 0) return;
+    const total: number = pending.length;
+    const message: string = total === 1
+      ? `数据源「${pending[0].name}」使用未加密的 HTTP 连接，是否允许本次运行期间访问？`
+      : `${pending.slice(0, 4).map((r: BtSourceRule): string => r.name).join('、')}等 ${total} 个数据源使用未加密的 HTTP 连接，是否允许本次运行期间访问？`;
+    const confirmed: boolean = await new Promise<boolean>((resolve: (ok: boolean) => void): void => {
+      let settled: boolean = false;
+      const done = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      this.getUIContext().showAlertDialog({
+        title: 'HTTP 明文连接确认',
+        message,
+        primaryButton: {
+          value: '取消',
+          action: (): void => done(false)
+        },
+        secondaryButton: {
+          value: total === 1 ? '允许' : '全部允许',
+          fontColor: Tokens.accent,
+          action: (): void => done(true)
+        },
+        cancel: (): void => done(false)
+      });
+    });
+    if (!confirmed || !this.alive) return;
+    const ids: Array<string> = [];
+    for (let i: number = 0; i < pending.length; i++) {
+      const id: string = pending[i].id;
+      this.allowedHttpRuleIds.add(id);
+      ids.push(id);
+    }
+    VodSourceService.allowSessionHttpRuleIds(ids);
+    this.webPendingHttpRules = [];
+    const keyword: string = (this.userSelectedKeyword && this.activeKeyword.trim().length > 0)
+      ? this.activeKeyword.trim()
+      : (this.work.title.trim().length > 0 ? this.work.title.trim() : this.activeKeyword.trim());
+    if (keyword.length === 0) return;
+    const vodCategory = this.payload?.vodCategory ?? this.work.category;
+    const seasonHint: number | undefined = this.work.category === 'tv' && vodCategory !== 'other'
+      ? this.selectedSeason : undefined;
+    this.webSearchLoadedKey = `${keyword}|${vodCategory}|${seasonHint ?? 0}|${this.allowedHttpRuleIds.size}`;
+    const baseSeq: number = this.webQuerySeq;
+    const progressiveRouteTasks: Array<Promise<void>> = [];
+    this.webSearchLoading = true;
+    this.webSearchProgressText = '';
+    try {
+      const result: VodWebSearchResult = await VodSourceService.searchSpecificOnlineRules(
+        pending,
+        keyword,
+        this.collectExpectedTitles(),
+        seasonHint,
+        this.allowedHttpRuleIds,
+        false,
+        (group: VodWebSourceMatchGroup): void => {
+          if (!this.alive || this.webQuerySeq !== baseSeq) return;
+          const mergedGroups: Array<VodWebSourceMatchGroup> = this.webGroups.slice();
+          const existingIdx: number = mergedGroups.findIndex(
+            (g: VodWebSourceMatchGroup): boolean => g.rule.id === group.rule.id
+          );
+          if (existingIdx >= 0) {
+            mergedGroups[existingIdx] = group;
+          } else {
+            mergedGroups.push(group);
+            this.webSucceededCount += 1;
+          }
+          this.webGroups = this.orderWebGroupsForTarget(mergedGroups);
+          const candidate: VodWorkCandidate | undefined = this.selectedWebCandidate(group);
+          if (candidate !== undefined) {
+            const task: Promise<void> = VodSourceService.loadWebWorkRoutes(
+              group.rule,
+              candidate,
+              true,
+              false
+            )
+              .then((routes: Array<VodPlayRoute>): void => {
+                if (!this.alive || this.webQuerySeq !== baseSeq) return;
+                this.webRoutesBySource.set(group.rule.id, routes);
+                this.syncWebRoutesList();
+              })
+              .catch((): void => {
+                if (!this.alive || this.webQuerySeq !== baseSeq) return;
+                this.webRoutesBySource.set(group.rule.id, []);
+                this.syncWebRoutesList();
+              });
+            progressiveRouteTasks.push(task);
+          }
+        },
+        (): boolean => !this.alive || this.webQuerySeq !== baseSeq,
+        (completed: number, total: number): void => {
+          if (!this.alive || this.webQuerySeq !== baseSeq) return;
+          this.webSearchProgressText = total > 0 ? `${completed}/${total}` : '';
+          this.pushOnlineSheetUpdate();
+        }
+      );
+      if (!this.alive || this.webQuerySeq !== baseSeq) return;
+      if (result.failedSites.length > 0) {
+        const nextFailed: Array<string> = this.webFailedSites.slice();
+        const seenFailed: Set<string> = new Set<string>(nextFailed);
+        for (let i: number = 0; i < result.failedSites.length; i++) {
+          const name: string = result.failedSites[i];
+          if (!seenFailed.has(name)) {
+            seenFailed.add(name);
+            nextFailed.push(name);
+          }
+        }
+        this.webFailedSites = nextFailed;
+      }
+      if (progressiveRouteTasks.length > 0) {
+        await Promise.all(progressiveRouteTasks);
+      }
+    } catch (_) {
+      if (this.alive && this.webQuerySeq === baseSeq) {
+        if (!this.webFailedSites.includes('HTTP 在线源')) {
+          this.webFailedSites = this.webFailedSites.concat(['HTTP 在线源']);
+        }
+      }
+    } finally {
+      if (this.alive && this.webQuerySeq === baseSeq) {
+        this.webSearchLoading = false;
+        this.webSearchProgressText = '';
+        this.pushOnlineSheetUpdate();
+      }
+    }
+  }
+
+  private startSniff(
+    pageUrl: string,
+    rule: BtSourceRule,
+    allowHttp: boolean,
+    timeoutMs: number = 15000,
+    useLegacyParser?: boolean
+  ): Promise<VodSniffResult> {
+    this.cancelActiveSniff();
+    const id: string = `sniff-${++this.sniffSeq}`;
+    const allowPrivateHost: boolean = allowHttp && isPrivateOrLoopbackHost(pageUrl);
+    const req: VodSniffRequest = {
+      id,
+      pageUrl,
+      userAgent: rule.webRule?.userAgent,
+      referer: rule.webRule?.referer ?? rule.webRule?.baseUrl,
+      allowHttp,
+      allowPrivateHost,
+      timeoutMs,
+      useLegacyParser
+    };
+    return new Promise<VodSniffResult>((resolve: (res: VodSniffResult) => void, reject: (err: Error) => void): void => {
+      this.sniffResolve = resolve;
+      this.sniffReject = reject;
+      this.activeSniffRequest = req;
+    });
+  }
+
+  private cancelActiveSniff(): void {
+    const reject: ((err: Error) => void) | undefined = this.sniffReject;
+    this.sniffResolve = undefined;
+    this.sniffReject = undefined;
+    this.activeSniffRequest = undefined;
+    if (reject !== undefined) {
+      reject(new Error('VOD_SNIFF_CANCELLED'));
+    }
+  }
+
+  private handleSniffResolved(requestId: string, result: VodSniffResult): void {
+    if (this.activeSniffRequest?.id !== requestId) return;
+    const resolve: ((res: VodSniffResult) => void) | undefined = this.sniffResolve;
+    this.sniffResolve = undefined;
+    this.sniffReject = undefined;
+    this.activeSniffRequest = undefined;
+    if (resolve !== undefined) {
+      resolve(result);
+    }
+  }
+
+  private handleSniffError(requestId: string, code: string): void {
+    if (this.activeSniffRequest?.id !== requestId) return;
+    const reject: ((err: Error) => void) | undefined = this.sniffReject;
+    this.sniffResolve = undefined;
+    this.sniffReject = undefined;
+    this.activeSniffRequest = undefined;
+    if (reject !== undefined) {
+      reject(new Error(code));
+    }
+  }
+
+  private async resolveCandidatesWithRetry(
+    candidates: ReadonlyArray<VodStreamCandidate>,
+    rule: BtSourceRule,
+    onProgress: (text: string) => void
+  ): Promise<SniffAttemptWinner> {
+    const total: number = candidates.length;
+    if (total === 0) {
+      throw new Error('VOD_SNIFF_FAILED');
+    }
+    const perAttemptTimeoutMs: number = total > 1 ? 10000 : 12000;
+    const failedCandidateIds: Set<string> = new Set<string>();
+    let lastCode: string = 'VOD_SNIFF_FAILED';
+    for (let i: number = 0; i < total; i++) {
+      const cand: VodStreamCandidate = candidates[i];
+      const directStreamUrl: string = (cand.streamUrl ?? '').trim();
+      const pageUrl: string = (cand.pageUrl ?? '').trim();
+      if (directStreamUrl.length === 0 && pageUrl.length === 0) {
+        failedCandidateIds.add(cand.id);
+        continue;
+      }
+      if (directStreamUrl.length > 0) {
+        onProgress(total > 1 ? `准备直链 ${i + 1}/${total}` : '准备播放…');
+        const needDirectHttp: boolean =
+          isOnlineRuleHttpPlaintext(rule) || directStreamUrl.toLowerCase().startsWith('http://');
+        let allowDirectHttp: boolean = this.allowedHttpRuleIds.has(rule.id);
+        if (needDirectHttp && !allowDirectHttp) {
+          const confirmed: boolean = await this.confirmPlainHttpRule(rule, true);
+          if (!confirmed || !this.alive) {
+            throw new Error('VOD_HTTP_CONFIRM_REQUIRED');
+          }
+          allowDirectHttp = true;
+        }
+        const allowDirectPrivate: boolean = allowDirectHttp && isPrivateOrLoopbackHost(directStreamUrl);
+        const safeDirectUrl: string | undefined = sanitizeVodStreamUrl(
+          directStreamUrl,
+          allowDirectHttp,
+          allowDirectPrivate
+        );
+        if (safeDirectUrl !== undefined) {
+          const ruleOrigin: string = this.extractRuleOrigin(rule);
+          const directHeaders: Record<string, string> | undefined = ruleOrigin.length > 0
+            ? withDefaultReferer(cand.headers, ruleOrigin)
+            : sanitizeVodHeaders(cand.headers);
+          const format: 'hls' | 'mp4' | 'other' = cand.format ?? classifySniffedMediaUrl(safeDirectUrl) ?? 'other';
+          return {
+            candidate: cand,
+            sniffed: {
+              streamUrl: safeDirectUrl,
+              headers: directHeaders,
+              format
+            },
+            failedCandidateIds
+          };
+        }
+        if (pageUrl.length === 0) {
+          failedCandidateIds.add(cand.id);
+          lastCode = 'VOD_STREAM_UNAVAILABLE';
+          continue;
+        }
+      }
+      onProgress(total > 1 ? `解析中 ${i + 1}/${total}` : '解析中…');
+
+      const needHttp: boolean = isWebRuleHttpPlaintext(rule) || pageUrl.toLowerCase().startsWith('http://');
+      let allowHttp: boolean = this.allowedHttpRuleIds.has(rule.id);
+      if (needHttp && !allowHttp) {
+        const confirmed: boolean = await this.confirmPlainHttpRule(rule, true);
+        if (!confirmed || !this.alive) {
+          throw new Error('VOD_HTTP_CONFIRM_REQUIRED');
+        }
+        allowHttp = true;
+      }
+
+      try {
+        const sniffed: VodSniffResult = await this.startSniff(
+          pageUrl,
+          rule,
+          allowHttp,
+          perAttemptTimeoutMs,
+          cand.useLegacyParser
+        );
+        return { candidate: cand, sniffed, failedCandidateIds };
+      } catch (err) {
+        const code: string = err instanceof Error ? err.message : 'VOD_SNIFF_FAILED';
+        if (code === 'VOD_SNIFF_CANCELLED') {
+          throw new Error('VOD_SNIFF_CANCELLED');
+        }
+        if (code === 'VOD_HTTP_CONFIRM_REQUIRED' && !allowHttp) {
+          const confirmed: boolean = await this.confirmPlainHttpRule(rule, true);
+          if (!confirmed || !this.alive) {
+            throw new Error('VOD_HTTP_CONFIRM_REQUIRED');
+          }
+          allowHttp = true;
+          try {
+            const retryRes: VodSniffResult = await this.startSniff(
+              pageUrl,
+              rule,
+              true,
+              perAttemptTimeoutMs,
+              cand.useLegacyParser
+            );
+            return { candidate: cand, sniffed: retryRes, failedCandidateIds };
+          } catch (retryErr) {
+            const retryCode: string = retryErr instanceof Error ? retryErr.message : 'VOD_SNIFF_FAILED';
+            if (retryCode === 'VOD_SNIFF_CANCELLED') {
+              throw new Error('VOD_SNIFF_CANCELLED');
+            }
+            failedCandidateIds.add(cand.id);
+            lastCode = retryCode;
+            continue;
+          }
+        }
+        failedCandidateIds.add(cand.id);
+        lastCode = code;
+      }
+    }
+    throw new Error(lastCode);
+  }
+
+  private collectEpisodeCandidatesBySource(
+    sourceId: string,
+    targetEpisode: VodEpisodeEntry
+  ): Array<VodStreamCandidate> {
+    const out: Array<VodStreamCandidate> = [];
+    const seen: Set<string> = new Set<string>();
+    const targetNum: number | undefined = targetEpisode.episodeNumber;
+    const targetLabel: string = targetEpisode.label.trim().toLowerCase();
+    for (let i: number = 0; i < this.webRoutes.length; i++) {
+      const route: VodPlayRoute = this.webRoutes[i];
+      if (route.sourceId !== sourceId) continue;
+      for (let j: number = 0; j < route.episodes.length; j++) {
+        const ep: VodEpisodeEntry = route.episodes[j];
+        const numMatch: boolean = targetNum !== undefined && targetNum > 0 &&
+          ep.episodeNumber !== undefined && ep.episodeNumber === targetNum;
+        const labelMatch: boolean = ep.label.trim().toLowerCase() === targetLabel;
+        if (numMatch || labelMatch) {
+          appendUniqueStreamCandidates(out, seen, ep.streams);
+        }
+      }
+    }
+    return out;
+  }
+
+  private isCandidateAllowedByHttpPolicy(candidate: VodStreamCandidate): boolean {
+    const rawUrl: string = (candidate.pageUrl ?? candidate.streamUrl ?? '').trim().toLowerCase();
+    if (!rawUrl.startsWith('http://')) return true;
+    return this.allowedHttpRuleIds.has(candidate.sourceId);
+  }
+
+  private collectWebEpisodeAlternatives(
+    selectedRoute: VodPlayRoute,
+    episode: VodEpisodeEntry,
+    primaryCandidate: VodStreamCandidate,
+    excludedCandidateIds?: ReadonlySet<string>
+  ): Array<VodStreamCandidate> {
+    const alts: Array<VodStreamCandidate> = [];
+    const seen: Set<string> = new Set<string>();
+    appendUniqueStreamCandidates(alts, seen, [primaryCandidate]);
+    const sameSource: Array<VodStreamCandidate> = this.collectEpisodeCandidatesBySource(selectedRoute.sourceId, episode);
+    const filteredSameSource: Array<VodStreamCandidate> =
+      excludedCandidateIds !== undefined && excludedCandidateIds.size > 0
+        ? sameSource.filter((c: VodStreamCandidate): boolean => !excludedCandidateIds.has(c.id))
+        : sameSource;
+    appendUniqueStreamCandidates(alts, seen, filteredSameSource);
+    const targetNum: number | undefined = episode.episodeNumber;
+    const targetLabel: string = episode.label.trim().toLowerCase();
+    for (let i: number = 0; i < this.webRoutes.length; i++) {
+      const otherRoute: VodPlayRoute = this.webRoutes[i];
+      if (otherRoute.sourceId === selectedRoute.sourceId) continue;
+      const matchEp: VodEpisodeEntry | undefined = otherRoute.episodes.find((ep: VodEpisodeEntry): boolean => {
+        if (targetNum !== undefined && ep.episodeNumber !== undefined && ep.episodeNumber === targetNum) return true;
+        return ep.label.trim().toLowerCase() === targetLabel;
+      });
+      if (matchEp !== undefined && matchEp.streams.length > 0) {
+        const otherCand: VodStreamCandidate = matchEp.streams[0];
+        if (this.isCandidateAllowedByHttpPolicy(otherCand)) {
+          appendUniqueStreamCandidates(alts, seen, [otherCand]);
+        }
+      }
+    }
+    return alts;
+  }
+
+  private findRouteAndEpIndexForCandidate(
+    sourceId: string,
+    candidate: VodStreamCandidate
+  ): LocatedRouteEpisode | undefined {
+    const targetPage: string = (candidate.pageUrl ?? '').trim();
+    const targetStream: string = (candidate.streamUrl ?? '').trim();
+    for (let i: number = 0; i < this.webRoutes.length; i++) {
+      const route: VodPlayRoute = this.webRoutes[i];
+      if (route.sourceId !== sourceId) continue;
+      for (let j: number = 0; j < route.episodes.length; j++) {
+        const ep: VodEpisodeEntry = route.episodes[j];
+        for (let k: number = 0; k < ep.streams.length; k++) {
+          const st: VodStreamCandidate = ep.streams[k];
+          if (st.id === candidate.id ||
+            (targetPage.length > 0 && (st.pageUrl ?? '').trim() === targetPage) ||
+            (targetStream.length > 0 && (st.streamUrl ?? '').trim() === targetStream)) {
+            return { route, epIndex: j };
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private createLazySniffResolver(
+    defaultRule: BtSourceRule,
+    nextLazyId: () => string
+  ): (candidate: VodStreamCandidate) => Promise<VodStreamCandidate> {
+    return async (candidate: VodStreamCandidate): Promise<VodStreamCandidate> => {
+      const targetRule: BtSourceRule = this.webRuleById(candidate.sourceId) ?? defaultRule;
+      const targetAllowHttp: boolean = this.allowedHttpRuleIds.has(targetRule.id);
+      const directUrl: string = (candidate.streamUrl ?? '').trim();
+      if (directUrl.length > 0) {
+        const directAllowPrivate: boolean = targetAllowHttp && isPrivateOrLoopbackHost(directUrl);
+        const safeDirectUrl: string | undefined = sanitizeVodStreamUrl(directUrl, targetAllowHttp, directAllowPrivate);
+        if (safeDirectUrl !== undefined) {
+          const ruleOrigin: string = this.extractRuleOrigin(targetRule);
+          const directHeaders: Record<string, string> | undefined = ruleOrigin.length > 0
+            ? withDefaultReferer(candidate.headers, ruleOrigin)
+            : sanitizeVodHeaders(candidate.headers);
+          return {
+            id: candidate.id,
+            sourceId: candidate.sourceId,
+            sourceName: candidate.sourceName,
+            sourceKind: candidate.sourceKind,
+            routeLabel: candidate.routeLabel,
+            title: candidate.title,
+            streamUrl: safeDirectUrl,
+            pageUrl: candidate.pageUrl,
+            headers: directHeaders,
+            episodeNumber: candidate.episodeNumber,
+            seasonNumber: candidate.seasonNumber,
+            format: candidate.format ?? classifySniffedMediaUrl(safeDirectUrl) ?? 'other',
+            useLegacyParser: candidate.useLegacyParser
+          };
+        }
+      }
+      const targetUrl: string = (candidate.pageUrl ?? '').trim();
+      if (targetUrl.length === 0) {
+        throw new Error('VOD_STREAM_UNAVAILABLE');
+      }
+      const targetAllowPrivate: boolean = targetAllowHttp && isPrivateOrLoopbackHost(targetUrl);
+      const lazyRes: VodActiveSniffResult = await VodPlaybackLeaseRegistry.sniffWithActiveSniffer({
+        id: nextLazyId(),
+        pageUrl: targetUrl,
+        userAgent: targetRule.webRule?.userAgent,
+        referer: targetRule.webRule?.referer ?? targetRule.webRule?.baseUrl ?? this.extractRuleOrigin(targetRule),
+        allowHttp: targetAllowHttp,
+        allowPrivateHost: targetAllowPrivate,
+        timeoutMs: 12000,
+        useLegacyParser: candidate.useLegacyParser
+      });
+      return {
+        id: candidate.id,
+        sourceId: candidate.sourceId,
+        sourceName: candidate.sourceName,
+        sourceKind: candidate.sourceKind,
+        routeLabel: candidate.routeLabel,
+        title: candidate.title,
+        streamUrl: lazyRes.streamUrl,
+        pageUrl: candidate.pageUrl,
+        headers: sanitizeVodHeaders(lazyRes.headers ?? candidate.headers),
+        episodeNumber: candidate.episodeNumber,
+        seasonNumber: candidate.seasonNumber,
+        format: lazyRes.format,
+        useLegacyParser: candidate.useLegacyParser
+      };
+    };
+  }
+
+  private async createAndPushWebVodLease(
+    leaseEpisodes: Array<VodLeaseEpisode>,
+    initialIndex: number,
+    rule: BtSourceRule,
+    activeEpLabel: string,
+    seasonNum: number | undefined,
+    episodeNumber: number | undefined,
+    isStillActive: () => boolean,
+    onBeforeNavigate?: () => void
+  ): Promise<void> {
+    let resumePositionMs: number | undefined = undefined;
+    if (this.settings.rememberPlaybackPosition) {
+      try {
+        const saved: VodProgressRecord | undefined = await new VodProgressStore(this.context())
+          .readEntry(this.work.key, activeEpLabel, seasonNum);
+        if (!isStillActive()) return;
+        if (saved !== undefined && saved.positionMs >= 10000 &&
+          isUnfinishedProgress(saved.positionMs, saved.durationMs, false)) {
+          resumePositionMs = saved.positionMs;
+        }
+      } catch (_) {
+        // Resume lookup is best-effort.
+      }
+    }
+
+    const mediaCategory: 'anime' | 'tv' | 'movie' | 'other' =
+      this.work.category === 'anime' || this.work.category === 'tv' || this.work.category === 'movie'
+        ? this.work.category
+        : 'other';
+    const lease: VodLeaseHandle = VodPlaybackLeaseRegistry.create(
+      leaseEpisodes,
+      initialIndex,
+      {
+        workKey: this.work.key,
+        sourceId: rule.id,
+        sourceName: rule.name,
+        sourceKind: rule.factoryId === 'maccms' ? 'maccms' : 'web-selector',
+        title: this.work.title,
+        episodeLabel: activeEpLabel,
+        seasonNumber: seasonNum,
+        episodeNumber,
+        imdbId: this.resolvedImdbId.length > 0 ? this.resolvedImdbId : undefined,
+        mediaCategory,
+        thumbPath: this.posterFile.length > 0 ? this.posterFile : undefined,
+        posterUrl: this.work.posterUrl,
+        tmdbPosterPath: this.work.tmdbPosterPath
+      }
+    );
+    const routeParams: PlayerRouteParams = {
+      media: lease.playlist[lease.initialIndex],
+      engineId: this.settings.defaultEngine,
+      rememberPlaybackPosition: false,
+      historyEntry: false,
+      resumePositionMs,
+      playlist: lease.playlist.length > 1 ? lease.playlist : undefined,
+      playlistIndex: lease.playlist.length > 1 ? lease.initialIndex : undefined
+    };
+    if (onBeforeNavigate !== undefined) {
+      onBeforeNavigate();
+    }
+    await pushPlayer(this.getUIContext(), routeParams, lease.leaseId);
+  }
+
+  private async launchWebRoutePlayback(
+    route: VodPlayRoute,
+    epIndex: number,
+    winner: SniffAttemptWinner,
+    onBeforeNavigate?: () => void
+  ): Promise<void> {
+    const episode: VodEpisodeEntry | undefined = route.episodes[epIndex];
+    if (episode === undefined) return;
+    const rule: BtSourceRule | undefined = this.webRuleById(route.sourceId);
+    if (rule === undefined) return;
+
+    const baseCandidate: VodStreamCandidate = winner.candidate;
+    const pageUrl: string = baseCandidate.streamUrl ?? baseCandidate.pageUrl ?? episode.pageUrl ?? '';
+    const allowHttp: boolean = this.allowedHttpRuleIds.has(rule.id);
+    const mergedHeaders: Record<string, string> | undefined = sanitizeVodHeaders(
+      winner.sniffed.headers ?? baseCandidate.headers
+    );
+    const resolvedPrimary: VodStreamCandidate = {
+      id: baseCandidate.id,
+      sourceId: baseCandidate.sourceId,
+      sourceName: baseCandidate.sourceName,
+      sourceKind: baseCandidate.sourceKind,
+      routeLabel: baseCandidate.routeLabel,
+      title: baseCandidate.title,
+      streamUrl: winner.sniffed.streamUrl,
+      pageUrl: baseCandidate.pageUrl,
+      headers: mergedHeaders,
+      episodeNumber: baseCandidate.episodeNumber,
+      seasonNumber: baseCandidate.seasonNumber,
+      format: winner.sniffed.format,
+      useLegacyParser: baseCandidate.useLegacyParser
+    };
+
+    const seasonNum: number | undefined = this.work.category === 'tv' ? this.selectedSeason : undefined;
+    const ruleAllowPrivate: boolean = allowHttp && isPrivateOrLoopbackHost(pageUrl);
+    let lazySeq: number = 0;
+    const nextLazyId = (): string => `lazy-${Date.now()}-${++lazySeq}`;
+    const leaseEpisodes: Array<VodLeaseEpisode> = [];
+    for (let i: number = 0; i < route.episodes.length; i++) {
+      const ep: VodEpisodeEntry = route.episodes[i];
+      const epStream: VodStreamCandidate = i === epIndex ? resolvedPrimary : ep.streams[0];
+      const epLabel: string = ep.label.trim();
+      const epTitle: string = epLabel.length > 0 ? `${this.work.title} · ${epLabel}` : this.work.title;
+      const alternatives: Array<VodStreamCandidate> = this.collectWebEpisodeAlternatives(
+        route,
+        ep,
+        epStream,
+        i === epIndex ? winner.failedCandidateIds : undefined
+      );
+      leaseEpisodes.push({
+        title: epTitle,
+        episodeLabel: epLabel,
+        seasonNumber: seasonNum,
+        episodeNumber: ep.episodeNumber,
+        alternatives,
+        initialCandidateId: epStream.id,
+        allowHttp,
+        allowPrivateHost: ruleAllowPrivate,
+        allowHttpForCandidate: (c: VodStreamCandidate): boolean => this.allowedHttpRuleIds.has(c.sourceId),
+        allowPrivateHostForCandidate: (c: VodStreamCandidate): boolean =>
+          this.allowedHttpRuleIds.has(c.sourceId) && isPrivateOrLoopbackHost(c.pageUrl ?? c.streamUrl ?? ''),
+        resolveStream: this.createLazySniffResolver(rule, nextLazyId)
+      });
+    }
+
+    await this.createAndPushWebVodLease(
+      leaseEpisodes,
+      epIndex,
+      rule,
+      episode.label.trim(),
+      seasonNum,
+      episode.episodeNumber,
+      (): boolean => this.alive,
+      onBeforeNavigate
+    );
+  }
+
+  private async openOnlineEpisodeSourceOption(
+    card: OnlineEpisodeCardModel,
+    option: OnlineEpisodeSourceOption,
+    onProgress: (text: string) => void,
+    onBeforeNavigate: () => void
+  ): Promise<string | undefined> {
+    if (option.sourceKind === 'stremio-http') {
+      const imdbId: string = this.resolvedImdbId.trim();
+      const epNum: number | undefined = card.episodeNumber;
+      const seasonNum: number = this.selectedSeason;
+      if (imdbId.length === 0 || epNum === undefined || epNum <= 0) {
+        return 'VOD_STREMIO_EMPTY';
+      }
+      onProgress('查询中…');
+      try {
+        const result: StremioVodQueryResult = await BtSourceService.queryStremioEpisodeStreams(
+          imdbId,
+          seasonNum,
+          epNum,
+          this.context().cacheDir
+        );
+        if (!this.alive) return 'VOD_SNIFF_CANCELLED';
+        if (result.streams.length === 0) {
+          return 'VOD_STREMIO_EMPTY';
+        }
+        const epLabel: string = card.label.trim().length > 0 ? card.label.trim() : `第 ${epNum} 集`;
+        await this.playVodStreams(result.streams, result.streams[0], epLabel, seasonNum, epNum, onBeforeNavigate);
+        return undefined;
+      } catch (_) {
+        return 'VOD_STREMIO_ERROR';
+      }
+    }
+
+    const rule: BtSourceRule | undefined = this.webRuleById(option.sourceId);
+    if (rule === undefined || option.candidates.length === 0) {
+      return 'VOD_SNIFF_FAILED';
+    }
+    try {
+      const winner: SniffAttemptWinner = await this.resolveCandidatesWithRetry(option.candidates, rule, onProgress);
+      if (!this.alive) return 'VOD_SNIFF_CANCELLED';
+      const located = this.findRouteAndEpIndexForCandidate(option.sourceId, winner.candidate);
+      if (located === undefined) {
+        return 'VOD_SNIFF_FAILED';
+      }
+      await this.launchWebRoutePlayback(located.route, located.epIndex, winner, onBeforeNavigate);
+      return undefined;
+    } catch (err) {
+      const code: string = err instanceof Error ? err.message : 'VOD_SNIFF_FAILED';
+      return code;
+    }
+  }
+
+  private async openOnlineMovieSource(option: OnlineEpisodeSourceOption): Promise<void> {
+    const rule: BtSourceRule | undefined = this.webRuleById(option.sourceId);
+    if (rule === undefined || option.candidates.length === 0) return;
+    const seq: number = ++this.movieAttemptSeq;
+    this.cancelActiveSniff();
+    this.openingMovieSourceId = option.sourceId;
+    this.openingMovieProgressText = option.candidates.length > 1
+      ? `解析中 1/${option.candidates.length}`
+      : '解析中…';
+    try {
+      const winner: SniffAttemptWinner = await this.resolveCandidatesWithRetry(
+        option.candidates,
+        rule,
+        (text: string): void => {
+          if (this.alive && this.movieAttemptSeq === seq) {
+            this.openingMovieProgressText = text;
+          }
+        }
+      );
+      if (!this.alive || this.movieAttemptSeq !== seq) return;
+      const baseCandidate: VodStreamCandidate = winner.candidate;
+      const pageUrl: string = baseCandidate.streamUrl ?? baseCandidate.pageUrl ?? '';
+      const allowHttp: boolean = this.allowedHttpRuleIds.has(rule.id);
+      const ruleAllowPrivate: boolean = allowHttp && isPrivateOrLoopbackHost(pageUrl);
+      const resolvedPrimary: VodStreamCandidate = {
+        id: baseCandidate.id,
+        sourceId: baseCandidate.sourceId,
+        sourceName: baseCandidate.sourceName,
+        sourceKind: baseCandidate.sourceKind,
+        routeLabel: baseCandidate.routeLabel,
+        title: baseCandidate.title,
+        streamUrl: winner.sniffed.streamUrl,
+        pageUrl: baseCandidate.pageUrl,
+        headers: sanitizeVodHeaders(winner.sniffed.headers ?? baseCandidate.headers),
+        episodeNumber: baseCandidate.episodeNumber,
+        seasonNumber: baseCandidate.seasonNumber,
+        format: winner.sniffed.format,
+        useLegacyParser: baseCandidate.useLegacyParser
+      };
+      const allMovieAlts: Array<VodStreamCandidate> = [];
+      const seen: Set<string> = new Set<string>();
+      appendUniqueStreamCandidates(allMovieAlts, seen, [resolvedPrimary]);
+      appendUniqueStreamCandidates(
+        allMovieAlts,
+        seen,
+        option.candidates.filter((c: VodStreamCandidate): boolean => !winner.failedCandidateIds.has(c.id))
+      );
+      for (let i: number = 0; i < this.onlineMovieSources.length; i++) {
+        const other: OnlineEpisodeSourceOption = this.onlineMovieSources[i];
+        if (other.sourceId === option.sourceId) continue;
+        if (other.candidates.length > 0 && this.isCandidateAllowedByHttpPolicy(other.candidates[0])) {
+          appendUniqueStreamCandidates(allMovieAlts, seen, [other.candidates[0]]);
+        }
+      }
+      let lazySeq: number = 0;
+      const leaseEpisodes: Array<VodLeaseEpisode> = [{
+        title: this.work.title,
+        episodeLabel: '',
+        alternatives: allMovieAlts,
+        initialCandidateId: resolvedPrimary.id,
+        allowHttp,
+        allowPrivateHost: ruleAllowPrivate,
+        allowHttpForCandidate: (c: VodStreamCandidate): boolean => this.allowedHttpRuleIds.has(c.sourceId),
+        allowPrivateHostForCandidate: (c: VodStreamCandidate): boolean =>
+          this.allowedHttpRuleIds.has(c.sourceId) && isPrivateOrLoopbackHost(c.pageUrl ?? c.streamUrl ?? ''),
+        resolveStream: this.createLazySniffResolver(
+          rule,
+          (): string => `lazy-m-${Date.now()}-${++lazySeq}`
+        )
+      }];
+      await this.createAndPushWebVodLease(
+        leaseEpisodes,
+        0,
+        rule,
+        '',
+        undefined,
+        undefined,
+        (): boolean => this.alive && this.movieAttemptSeq === seq
+      );
+    } catch (err) {
+      const code: string = err instanceof Error ? err.message : '';
+      if (this.alive && this.movieAttemptSeq === seq && code !== 'VOD_SNIFF_CANCELLED') {
+        this.getUIContext().getPromptAction().showToast({
+          message: code === 'VOD_SNIFF_TIMEOUT' ? '解析播放地址超时，请切换其他源重试' : '解析播放地址失败，请重试'
+        });
+      }
+    } finally {
+      if (this.alive && this.movieAttemptSeq === seq) {
+        this.openingMovieSourceId = '';
+        this.openingMovieProgressText = '';
+      }
+    }
+  }
+
+  private openOnlineEpisodeSheet(card: OnlineEpisodeCardModel): void {
+    this.onlineEpisodeSheetDialog?.close();
+    const latestCard: OnlineEpisodeCardModel = this.findOnlineEpisodeCard(card.key) ?? card;
+    const sheetCardKey: string = latestCard.key;
+    const sheetSeq: number = ++this.onlineSheetSeq;
+    const sheetTitle: string = latestCard.title.length > 0 ? `${latestCard.label} · ${latestCard.title}` : latestCard.label;
+    this.onlineSheetOpen = true;
+    this.activeOnlineSheetCardKey = sheetCardKey;
+    this.onlineSheetUpdater = undefined;
+    this.onlineEpisodeSheetDialog = new CustomDialogController({
+      builder: OnlineEpisodeSourcesSheet({
+        sheetTitle,
+        workTitle: this.work.title,
+        sources: latestCard.sources.slice(),
+        initialLoading: this.webSearchLoading || this.webRoutesLoading,
+        initialProgressText: this.webSearchProgressText,
+        registerUpdater: (
+          updater: (sources: Array<OnlineEpisodeSourceOption>, loading: boolean, progressText: string) => void
+        ): void => {
+          if (this.onlineSheetSeq === sheetSeq) {
+            this.onlineSheetUpdater = updater;
+          }
+        },
+        onResolveSource: (
+          opt: OnlineEpisodeSourceOption,
+          onProgress: (text: string) => void,
+          onBeforeNavigate: () => void
+        ): Promise<string | undefined> =>
+          this.openOnlineEpisodeSourceOption(
+            this.findOnlineEpisodeCard(sheetCardKey) ?? latestCard,
+            opt,
+            onProgress,
+            onBeforeNavigate
+          ),
+        onCancelActive: (): void => {
+          this.cancelActiveSniff();
+        },
+        onDismissed: (): void => {
+          if (this.onlineSheetSeq === sheetSeq) {
+            this.onlineSheetOpen = false;
+            this.activeOnlineSheetCardKey = '';
+            this.onlineSheetUpdater = undefined;
+          }
+        }
+      }),
+      customStyle: true,
+      alignment: DialogAlignment.Bottom,
+      offset: { dx: 0, dy: -(this.bottomInsetVp + 12) },
+      onWillDismiss: (action: DismissDialogAction): void => {
+        if (this.onlineSheetSeq === sheetSeq) {
+          this.onlineSheetOpen = false;
+          this.activeOnlineSheetCardKey = '';
+          this.onlineSheetUpdater = undefined;
+        }
+        this.cancelActiveSniff();
+        action.dismiss();
+      }
+    });
+    this.onlineEpisodeSheetDialog.open();
+  }
+
+  @Builder private onlineHttpCapsules() {
+    if (this.webPendingHttpRules.length > 0) {
+      Row({ space: Tokens.space2 }) {
+        Button(
+          this.webPendingHttpRules.length === 1
+            ? `允许 ${this.webPendingHttpRules[0].name} (HTTP)`
+            : `允许 ${this.webPendingHttpRules.length} 个 HTTP 源`,
+          { type: ButtonType.Capsule, stateEffect: false }
+        )
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor('#FBBF24')
+          .backgroundColor('#26F59E0B')
+          .onClick((): void => {
+            void this.activateAllPendingHttpRules();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+  }
+
+  private async loadMovieVodStreams(forceRefresh: boolean = false): Promise<void> {
+    const imdbId: string = this.resolvedImdbId.trim();
+    if (imdbId.length === 0) return;
+    if (!forceRefresh && this.vodMovieLoadedImdbId === imdbId && this.vodMovieStreams.length > 0) return;
+    const seq: number = ++this.movieVodQuerySeq;
+    this.vodMovieLoading = true;
+    this.vodMovieFailures = [];
+    try {
+      const result: StremioVodQueryResult = await BtSourceService.queryStremioMovieStreams(
+        imdbId,
+        this.context().cacheDir,
+        forceRefresh
+      );
+      if (!this.alive || this.movieVodQuerySeq !== seq) return;
+      this.vodMovieStreams = result.streams;
+      this.vodMovieFailures = result.failedSites;
+      this.vodMovieLoadedImdbId = imdbId;
+    } catch (_) {
+      if (this.alive && this.movieVodQuerySeq === seq) this.vodMovieFailures = ['在线源'];
+    } finally {
+      if (this.alive && this.movieVodQuerySeq === seq) this.vodMovieLoading = false;
+    }
+  }
+
+  private async openOnlineMovie(candidate: VodStreamCandidate): Promise<void> {
+    if (this.vodOpeningMovie) return;
+    this.vodOpeningMovie = true;
+    try {
+      await this.playVodStreams(this.vodMovieStreams, candidate, '');
+    } finally {
+      if (this.alive) this.vodOpeningMovie = false;
+    }
+  }
+
+  private async playVodStreams(
+    streams: ReadonlyArray<VodStreamCandidate>,
+    selected: VodStreamCandidate,
+    episodeLabel: string,
+    seasonNumber?: number,
+    episodeNumber?: number,
+    onBeforeNavigate?: () => void
+  ): Promise<void> {
+    if (streams.length === 0) return;
+    let resumePositionMs: number | undefined = undefined;
+    if (this.settings.rememberPlaybackPosition) {
+      try {
+        const saved: VodProgressRecord | undefined = await new VodProgressStore(this.context())
+          .readEntry(this.work.key, episodeLabel, seasonNumber);
+        if (!this.alive) return;
+        if (saved !== undefined && saved.positionMs >= 10000 &&
+          isUnfinishedProgress(saved.positionMs, saved.durationMs, false)) {
+          resumePositionMs = saved.positionMs;
+        }
+      } catch (_) {
+        // Resume lookup is best-effort.
+      }
+    }
+    const playTitle: string = episodeLabel.length > 0
+      ? `${this.work.title} · ${episodeLabel}`
+      : this.work.title;
+    const mediaCategory: 'anime' | 'tv' | 'movie' | 'other' =
+      this.work.category === 'anime' || this.work.category === 'tv' || this.work.category === 'movie'
+        ? this.work.category
+        : 'other';
+    const lease: VodLeaseHandle = VodPlaybackLeaseRegistry.create(
+      [{
+        title: playTitle,
+        episodeLabel,
+        seasonNumber,
+        episodeNumber,
+        alternatives: streams,
+        initialCandidateId: selected.id
+      }],
+      0,
+      {
+        workKey: this.work.key,
+        sourceId: selected.sourceId,
+        sourceName: selected.sourceName,
+        sourceKind: selected.sourceKind,
+        title: this.work.title,
+        episodeLabel,
+        seasonNumber,
+        episodeNumber,
+        imdbId: this.resolvedImdbId.length > 0 ? this.resolvedImdbId : undefined,
+        mediaCategory,
+        thumbPath: this.posterFile.length > 0 ? this.posterFile : undefined,
+        posterUrl: this.work.posterUrl,
+        tmdbPosterPath: this.work.tmdbPosterPath
+      }
+    );
+    const route: PlayerRouteParams = {
+      media: lease.playlist[0],
+      engineId: this.settings.defaultEngine,
+      rememberPlaybackPosition: false,
+      historyEntry: false,
+      resumePositionMs
+    };
+    if (onBeforeNavigate !== undefined) {
+      onBeforeNavigate();
+    }
+    await pushPlayer(this.getUIContext(), route, lease.leaseId);
+  }
+
+  @Builder private movieOnlineSourceCard(option: OnlineEpisodeSourceOption) {
+    Row({ space: Tokens.space3 }) {
+      Column({ space: 4 }) {
+        Row({ space: Tokens.space1 }) {
+          Text(option.sourceName)
+            .fontSize(Tokens.fontBody)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(HERO_TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (option.candidates.length > 1) {
+            Text(`${option.candidates.length} 条线路`)
+              .fontSize(11)
+              .fontColor(HERO_TEXT_SECONDARY)
+              .backgroundColor(HERO_CHIP_BG)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .maxLines(1)
+          }
+        }
+        if (option.workTitle.length > 0) {
+          Text(option.workTitle)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(HERO_TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      ImmersivePressSurface({
+        bgColor: Tokens.accentFill,
+        radius: ACTION_PILL_HEIGHT / 2,
+        fixedHeight: ACTION_PILL_HEIGHT,
+        minWidth: 68,
+        minHeight: ACTION_PILL_HEIGHT,
+        a11yLabel: '播放',
+        onTap: (): void => {
+          void this.openOnlineMovieSource(option);
+        }
+      }) {
+        Row({ space: 4 }) {
+          if (this.openingMovieSourceId === option.sourceId) {
+            LoadingProgress().width(12).height(12).color(Color.White)
+            Text(this.openingMovieProgressText)
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          } else {
+            SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+            Text('播放')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }.padding({ left: 12, right: 12 })
+      }
+    }
+    .width('100%')
+    .padding(Tokens.space3)
+    .backgroundColor(DETAIL_CARD_BG)
+    .borderRadius(Tokens.radiusM)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder private movieOnlineSection() {
+    Column({ space: Tokens.space3 }) {
+      this.movieOwnedBar()
+
+      this.onlineHttpCapsules()
+
+      Row({ space: Tokens.space2 }) {
+        Text(
+          (this.onlineMovieSources.length + this.vodMovieStreams.length) > 0
+            ? `在线播放 · ${this.onlineMovieSources.length + this.vodMovieStreams.length}`
+            : '在线播放'
+        )
+          .fontSize(Tokens.fontTitle)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(HERO_TEXT)
+        if (this.vodMovieLoading || this.webSearchLoading || this.webRoutesLoading) {
+          LoadingProgress().width(16).height(16).color(Tokens.accentOnDark)
+          if (this.webSearchProgressText.length > 0) {
+            Text(this.webSearchProgressText)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(HERO_TEXT_SECONDARY)
+          }
+        }
+        Blank()
+        Button('换关键词', { type: ButtonType.Capsule })
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT)
+          .backgroundColor(HERO_CHIP_BG)
+          .onClick((): void => { this.openKeywordDialog(); })
+        Button('刷新', { type: ButtonType.Capsule })
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT)
+          .backgroundColor(HERO_CHIP_BG)
+          .onClick((): void => {
+            if (this.hasStremioSources) void this.loadMovieVodStreams(true);
+            void this.loadOnlineWebSources(true);
+          })
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      if (this.onlineMovieSources.length > 0 || this.vodMovieStreams.length > 0) {
+        Column({ space: Tokens.space2 }) {
+          ForEach(this.onlineMovieSources, (option: OnlineEpisodeSourceOption) => {
+            MovieOnlineSourceRow({
+              sourceName: option.sourceName,
+              candidateCount: option.candidates.length,
+              resolution: inspectOnlineSourceBadges(option).resolution,
+              hasDirectStream: inspectOnlineSourceBadges(option).hasDirectStream,
+              workTitle: option.workTitle,
+              isOpening: this.openingMovieSourceId === option.sourceId,
+              openingText: this.openingMovieProgressText,
+              onTap: (): void => { void this.openOnlineMovieSource(option); }
+            })
+          }, (option: OnlineEpisodeSourceOption): string => `mweb:${option.sourceId}:${option.candidates.length}:${option.workTitle}`)
+
+          ForEach(this.vodMovieStreams, (candidate: VodStreamCandidate) => {
+            Row({ space: Tokens.space3 }) {
+              Column({ space: 4 }) {
+                Row({ space: Tokens.space1 }) {
+                  if (candidate.resolution !== undefined && candidate.resolution.length > 0) {
+                    Text(candidate.resolution)
+                      .fontSize(11)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Tokens.accentOnDark)
+                      .backgroundColor(DETAIL_ACCENT_SOFT)
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(6)
+                  }
+                  Text(candidate.sourceName)
+                    .fontSize(11)
+                    .fontColor(HERO_TEXT_SECONDARY)
+                    .backgroundColor(HERO_CHIP_BG)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(6)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                Text(candidate.title)
+                  .fontSize(Tokens.fontBody)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(HERO_TEXT)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              ImmersivePressSurface({
+                bgColor: Tokens.accentFill,
+                radius: ACTION_PILL_HEIGHT / 2,
+                fixedHeight: ACTION_PILL_HEIGHT,
+                minWidth: 64,
+                minHeight: ACTION_PILL_HEIGHT,
+                a11yLabel: '播放',
+                onTap: (): void => {
+                  void this.openOnlineMovie(candidate);
+                }
+              }) {
+                Row({ space: 4 }) {
+                  SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+                  Text('播放').fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+                }.padding({ left: 12, right: 12 })
+              }
+            }
+            .width('100%')
+            .padding(Tokens.space3)
+            .backgroundColor(DETAIL_CARD_BG)
+            .borderRadius(Tokens.radiusM)
+            .alignItems(VerticalAlign.Center)
+          }, (candidate: VodStreamCandidate): string => candidate.id)
+        }.width('100%')
+      } else if (this.vodMovieLoading || this.webSearchLoading || this.webRoutesLoading) {
+        Row({ space: Tokens.space2 }) {
+          LoadingProgress().width(20).height(20).color(Tokens.accentOnDark)
+          Text('正在解析在线直链…').fontSize(Tokens.fontCaption).fontColor(HERO_TEXT_SECONDARY)
+        }.width('100%').constraintSize({ minHeight: 120 }).justifyContent(FlexAlign.Center)
+      } else {
+        Column() {
+          this.darkEmptyState(
+            $r('sys.symbol.play_circle_fill'),
+            this.webPendingHttpRules.length > 0 && !this.hasStremioSources
+              ? '请点击上方 HTTP 源胶囊确认连接'
+              : (this.webGroups.length > 0 && this.webRoutes.length === 0
+                ? '已搜到条目但暂无可用分集'
+                : (this.webSucceededCount > 0
+                  ? '未找到匹配条目，可换关键词重试'
+                  : (this.resolvedImdbId.length === 0 && this.hasStremioSources
+                    ? '暂未匹配到 IMDb ID，可切换 BT 获取资源'
+                    : (this.vodMovieFailures.length > 0 || this.webFailedSites.length > 0 ? '在线源暂时无法连接' : '暂无可用的在线播放源')))),
+            this.webSucceededCount > 0 && !(this.webGroups.length > 0 && this.webRoutes.length === 0)
+              ? '换关键词'
+              : (this.vodMovieFailures.length > 0 || this.webFailedSites.length > 0 ? '重试' : '重新解析'),
+            (): void => {
+              if (this.webSucceededCount > 0 && !(this.webGroups.length > 0 && this.webRoutes.length === 0)) {
+                this.openKeywordDialog();
+              } else {
+                if (this.hasStremioSources) void this.loadMovieVodStreams(true);
+                void this.loadOnlineWebSources(true);
+              }
+            }
+          )
+        }.width('100%').constraintSize({ minHeight: 160 }).justifyContent(FlexAlign.Center)
+      }
+    }
+    .width('100%')
+    .padding({
+      left: Tokens.space4,
+      right: Tokens.space4,
+      top: Tokens.space4,
+      bottom: this.bottomInsetVp + Tokens.space6
+    })
+  }
+
+  @Builder private onlineEpisodeCard(card: OnlineEpisodeCardModel) {
+    Column({ space: Tokens.space1 }) {
+      Text(card.label)
+        .fontSize(Tokens.fontBody)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(HERO_TEXT)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      if (card.title.length > 0) {
+        Text(card.title)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT_SECONDARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
+      Blank()
+
+      Row({ space: 4 }) {
+        if (card.sources.length > 0) {
+          Text(`${card.sources.length} 个源`)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accentOnDark)
+            .backgroundColor(DETAIL_ACCENT_SOFT)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .maxLines(1)
+            .flexShrink(0)
+        } else {
+          Text('暂无')
+            .fontSize(11)
+            .fontColor(HERO_TEXT_SECONDARY)
+            .maxLines(1)
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+    }
+    .width(148)
+    .height(88)
+    .padding(Tokens.space3)
+    .backgroundColor(DETAIL_CARD_BG)
+    .borderRadius(Tokens.radiusM)
+    .alignItems(HorizontalAlign.Start)
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => { this.openOnlineEpisodeSheet(this.findOnlineEpisodeCard(card.key) ?? card); })
+  }
+
+  @Builder private episodesOnlineSection() {
+    Column({ space: Tokens.space3 }) {
+      Row({ space: Tokens.space2 }) {
+        Text('在线选集')
+          .fontSize(Tokens.fontTitle)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(HERO_TEXT)
+        if (this.metaLoading || this.webSearchLoading || this.webRoutesLoading) {
+          LoadingProgress().width(16).height(16).color(Tokens.accentOnDark)
+          if (this.webSearchProgressText.length > 0) {
+            Text(this.webSearchProgressText)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(HERO_TEXT_SECONDARY)
+          }
+        }
+        Blank()
+        Button('换关键词', { type: ButtonType.Capsule })
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT)
+          .backgroundColor(HERO_CHIP_BG)
+          .onClick((): void => { this.openKeywordDialog(); })
+        Button('刷新', { type: ButtonType.Capsule })
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT)
+          .backgroundColor(HERO_CHIP_BG)
+          .onClick((): void => { void this.loadOnlineWebSources(true); })
+      }
+      .width('100%')
+      .padding({ left: Tokens.space4, right: Tokens.space4 })
+      .alignItems(VerticalAlign.Center)
+
+      if (this.webPendingHttpRules.length > 0) {
+        Column() {
+          this.onlineHttpCapsules()
+        }
+        .width('100%')
+        .padding({ left: Tokens.space4, right: Tokens.space4 })
+      }
+
+      if (this.work.category === 'tv' && this.availableSeasons.length > 1) {
+        Scroll() {
+          InteractiveSegmentBar({
+            items: this.seasonBarItems(),
+            selectedKey: `${this.selectedSeason}`,
+            fitWidth: true,
+            darkGlass: true,
+            translucent: true,
+            itemHeight: 32,
+            itemPaddingH: 12,
+            fontSize: Tokens.fontCaption,
+            onSelect: (key: string): void => {
+              const season: number = Number(key);
+              if (Number.isInteger(season) && season > 0) {
+                void this.switchSeason(season);
+              }
+            }
+          })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .padding({ left: Tokens.space4, right: Tokens.space4 })
+      }
+
+      if (this.onlineEpisodeCards.length > 0) {
+        List({ space: Tokens.space2 }) {
+          ForEach(this.onlineEpisodeCards, (card: OnlineEpisodeCardModel) => {
+            ListItem() {
+              OnlineEpisodeCardView({
+                label: card.label,
+                title: card.title,
+                sourceCount: card.sources.length,
+                onTap: (): void => { this.openOnlineEpisodeSheet(this.findOnlineEpisodeCard(card.key) ?? card); }
+              })
+            }
+          }, (card: OnlineEpisodeCardModel): string => `online:${card.key}:${card.sources.length}:${card.title}`)
+        }
+        .listDirection(Axis.Horizontal)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
+        .width('100%')
+        .height(96)
+        .contentStartOffset(Tokens.space4)
+        .contentEndOffset(Tokens.space4)
+      } else if (this.metaLoading || this.webSearchLoading || this.webRoutesLoading) {
+        Row({ space: Tokens.space2 }) {
+          LoadingProgress().width(20).height(20).color(Tokens.accentOnDark)
+          Text('正在加载在线选集…').fontSize(Tokens.fontCaption).fontColor(HERO_TEXT_SECONDARY)
+        }.width('100%').constraintSize({ minHeight: 96 }).justifyContent(FlexAlign.Center)
+      } else {
+        Column() {
+          this.darkEmptyState(
+            $r('sys.symbol.play_circle_fill'),
+            this.webPendingHttpRules.length > 0 && !this.hasStremioSources
+              ? '请点击上方 HTTP 源胶囊确认连接'
+              : (this.webGroups.length > 0 && this.webRoutes.length === 0
+                ? '已搜到条目但暂无可用分集'
+                : (this.webSucceededCount > 0
+                  ? '未找到匹配条目，可换关键词重试'
+                  : (this.webFailedSites.length > 0 ? '在线源暂时无法连接' : '暂无可在线解析的分集列表'))),
+            this.webGroups.length > 0 && this.webRoutes.length === 0
+              ? '重试'
+              : (this.webSucceededCount > 0
+                ? '换关键词'
+                : (this.webFailedSites.length > 0 ? '重试' : '切换 BT')),
+            (): void => {
+              if (this.webGroups.length > 0 && this.webRoutes.length === 0) {
+                void this.loadOnlineWebSources(true);
+              } else if (this.webSucceededCount > 0) {
+                this.openKeywordDialog();
+              } else if (this.webFailedSites.length > 0) {
+                void this.loadOnlineWebSources(true);
+              } else {
+                this.switchDetailMode('bt');
+              }
+            }
+          )
+        }.width('100%').constraintSize({ minHeight: 160 }).justifyContent(FlexAlign.Center)
+      }
+    }
+    .width('100%')
+    .padding({ top: Tokens.space4, bottom: this.bottomInsetVp + Tokens.space6 })
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       this.detailBackdrop()
@@ -2525,7 +5546,32 @@ struct AggregateDetailPage {
         Scroll() {
           Column() {
             this.heroSection()
-            if (this.work.category === 'movie') {
+            if (this.hasOnlineVodSources) {
+              Row() {
+                InteractiveSegmentBar({
+                  items: [{ key: 'online', label: '在线' }, { key: 'bt', label: 'BT' }],
+                  selectedKey: this.detailMode,
+                  fitWidth: true,
+                  darkGlass: true,
+                  translucent: true,
+                  itemHeight: 32,
+                  itemPaddingH: 18,
+                  fontSize: Tokens.fontCaption,
+                  onSelect: (key: string): void => {
+                    this.switchDetailMode(key === 'online' ? 'online' : 'bt');
+                  }
+                })
+              }
+              .width('100%')
+              .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space3 })
+            }
+            if (this.hasOnlineVodSources && this.detailMode === 'online') {
+              if (this.work.category === 'movie') {
+                this.movieOnlineSection()
+              } else {
+                this.episodesOnlineSection()
+              }
+            } else if (this.work.category === 'movie') {
               this.movieBtSection()
             } else {
               this.episodesSection()
@@ -2540,6 +5586,39 @@ struct AggregateDetailPage {
         .align(Alignment.Top)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       }
+
+      if (this.activeSniffRequest !== undefined && !this.onlineSheetOpen) {
+        Column() {
+          Row({ space: Tokens.space2 }) {
+            LoadingProgress().width(18).height(18).color(Color.White)
+            Text('正在解析播放地址…').fontSize(Tokens.fontCaption).fontColor(Color.White)
+            Button('取消', { type: ButtonType.Capsule })
+              .height(28)
+              .padding({ left: 12, right: 12 })
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Color.White)
+              .backgroundColor('rgba(255,255,255,0.22)')
+              .onClick((): void => { this.cancelActiveSniff(); })
+          }
+          .padding({ left: 16, right: 10, top: 8, bottom: 8 })
+          .backgroundColor('#E0182030')
+          .borderRadius(22)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .position({ bottom: this.bottomInsetVp + 24 })
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
+
+      ArkWebVideoSniffer({
+        request: this.activeSniffRequest,
+        onResolved: (reqId: string, res: VodSniffResult): void => {
+          this.handleSniffResolved(reqId, res);
+        },
+        onError: (reqId: string, code: string): void => {
+          this.handleSniffError(reqId, code);
+        }
+      })
     }
     .width('100%')
     .height('100%')
@@ -2549,5 +5628,631 @@ struct AggregateDetailPage {
       if (Number.isFinite(w) && w > 0) this.pageWidthVp = w;
     })
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+}
+
+@Component
+struct ObservedEpisodeBtItemRow {
+  @ObjectLink row: BtMergedCardRow;
+  onPlay: (item: BtMergedResourceItem) => void = () => {};
+  onDownload: (item: BtMergedResourceItem) => void = () => {};
+
+  build() {
+    EpisodeBtItemRow({
+      title: this.row.item.title,
+      qualityChips: this.row.qualityChips,
+      compactMeta: this.row.compactMeta,
+      offerBadges: this.row.offerBadges,
+      zeroSeeders: this.row.zeroSeeders,
+      onPlay: (): void => this.onPlay(this.row.item),
+      onDownload: (): void => this.onDownload(this.row.item)
+    })
+  }
+}
+
+@Component
+struct MovieBtItemCard {
+  @ObjectLink row: BtMergedCardRow;
+  onPlay: (item: BtMergedResourceItem) => void = () => {};
+  onDownload: (item: BtMergedResourceItem) => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space2 }) {
+      Text(this.row.item.title)
+        .fontSize(Tokens.fontBody)
+        .fontColor(HERO_TEXT)
+        .fontWeight(FontWeight.Medium)
+        .lineHeight(20)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+      if (this.row.qualityChips.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.row.qualityChips, (chip: string, index: number) => {
+            Text(chip)
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(isHighlightQualityChip(chip) ? Tokens.accentOnDark : HERO_TEXT)
+              .backgroundColor(isHighlightQualityChip(chip) ? DETAIL_ACCENT_SOFT : HERO_CHIP_BG)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .margin({ right: Tokens.space1, bottom: 2 })
+              .borderRadius(6)
+              .maxLines(1)
+          }, (chip: string, index: number): string => `${chip}:${index}`)
+        }.width('100%')
+      }
+      Row({ space: Tokens.space2 }) {
+        Column({ space: 2 }) {
+          if (this.row.compactMeta.length > 0) {
+            Text(this.row.compactMeta)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(HERO_TEXT_SECONDARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.row.offerBadges, (offer: BtResourceOffer) => {
+              Text(offer.sourceName)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(offer.sourceId === 'dmhy' ? DMHY_BADGE_DARK_TEXT : Tokens.accentOnDark)
+                .backgroundColor(offer.sourceId === 'dmhy' ? DMHY_BADGE_BG : DETAIL_ACCENT_SOFT)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .margin({ right: Tokens.space1, top: 2 })
+                .borderRadius(6)
+                .maxLines(1)
+            }, (offer: BtResourceOffer): string => `${offer.sourceId}|${offer.sourceName}`)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: Tokens.space1 }) {
+          ImmersivePressSurface({
+            bgColor: Tokens.accentFill,
+            radius: ACTION_PILL_HEIGHT / 2,
+            fixedHeight: ACTION_PILL_HEIGHT,
+            minWidth: 58,
+            minHeight: ACTION_PILL_HEIGHT,
+            a11yLabel: '播放',
+            onTap: (): void => this.onPlay(this.row.item)
+          }) {
+            Row({ space: 3 }) {
+              SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+              Text('播放').fontColor(Color.White).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
+            }.padding({ left: 12, right: 12 })
+          }
+          ImmersivePressSurface({
+            bgColor: DETAIL_ACCENT_SOFT,
+            radius: ACTION_PILL_HEIGHT / 2,
+            fixedHeight: ACTION_PILL_HEIGHT,
+            minWidth: 58,
+            minHeight: ACTION_PILL_HEIGHT,
+            a11yLabel: '下载',
+            onTap: (): void => this.onDownload(this.row.item)
+          }) {
+            Row({ space: 3 }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(12).fontColor([Tokens.accentOnDark])
+              Text('下载').fontColor(Tokens.accentOnDark).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
+            }.padding({ left: 12, right: 12 })
+          }
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(Tokens.space3)
+    .backgroundColor(DETAIL_CARD_BG)
+    .borderRadius(Tokens.radiusL)
+    .alignItems(HorizontalAlign.Start)
+    .opacity(this.row.zeroSeeders ? 0.68 : 1)
+  }
+}
+
+@Component
+struct EpisodeBtItemRow {
+  @Prop title: string = '';
+  @Prop qualityChips: Array<string> = [];
+  @Prop compactMeta: string = '';
+  @Prop offerBadges: Array<BtResourceOffer> = [];
+  @Prop zeroSeeders: boolean = false;
+  onPlay: () => void = () => {};
+  onDownload: () => void = () => {};
+
+  build() {
+    Column({ space: 6 }) {
+      Text(this.title)
+        .fontSize(Tokens.fontBody)
+        .fontColor(Tokens.text)
+        .fontWeight(FontWeight.Medium)
+        .lineHeight(19)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+      if (this.qualityChips.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.qualityChips, (chip: string) => {
+            Text(chip)
+              .fontSize(11)
+              .fontColor(Tokens.textSecondary)
+              .backgroundColor(Tokens.surface)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              .margin({ right: Tokens.space1, top: 2 })
+              .borderRadius(6)
+              .maxLines(1)
+          }, (chip: string): string => chip)
+        }
+      }
+      Row({ space: Tokens.space2 }) {
+        Column({ space: 2 }) {
+          if (this.compactMeta.length > 0) {
+            Text(this.compactMeta)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.textSecondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.offerBadges, (offer: BtResourceOffer) => {
+              Text(offer.sourceName)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(offer.sourceId === 'dmhy' ? DMHY_BADGE_TEXT : Tokens.accent)
+                .backgroundColor(offer.sourceId === 'dmhy' ? DMHY_BADGE_BG : Tokens.accentSoft)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .margin({ right: Tokens.space1, top: 2 })
+                .borderRadius(6)
+                .maxLines(1)
+            }, (offer: BtResourceOffer): string => `${offer.sourceId}|${offer.sourceName}`)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: Tokens.space1 }) {
+          ImmersivePressSurface({
+            bgColor: Tokens.accentFill,
+            radius: ACTION_PILL_HEIGHT / 2,
+            fixedHeight: ACTION_PILL_HEIGHT,
+            minWidth: 56,
+            minHeight: ACTION_PILL_HEIGHT,
+            a11yLabel: '播放',
+            onTap: (): void => this.onPlay()
+          }) {
+            Row({ space: 3 }) {
+              SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+              Text('播放').fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+            }.padding({ left: 10, right: 10 })
+          }
+          ImmersivePressSurface({
+            bgColor: Tokens.accentSoft,
+            radius: ACTION_PILL_HEIGHT / 2,
+            fixedHeight: ACTION_PILL_HEIGHT,
+            minWidth: 56,
+            minHeight: ACTION_PILL_HEIGHT,
+            a11yLabel: '下载',
+            onTap: (): void => this.onDownload()
+          }) {
+            Row({ space: 3 }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(12).fontColor([Tokens.accent])
+              Text('下载').fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.accent)
+            }.padding({ left: 10, right: 10 })
+          }
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(Tokens.space3)
+    .backgroundColor(Tokens.card)
+    .borderRadius(Tokens.radiusM)
+    .alignItems(HorizontalAlign.Start)
+    .opacity(this.zeroSeeders ? 0.68 : 1)
+  }
+}
+
+@Component
+struct EpisodeBtSubgroupSection {
+  @Prop label: string = '';
+  @Prop items: Array<BtMergedResourceItem> = [];
+  onPlay: (item: BtMergedResourceItem) => void = () => {};
+  onDownload: (item: BtMergedResourceItem) => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space2 }) {
+      Row({ space: Tokens.space1 }) {
+        Text(this.label)
+          .fontSize(Tokens.fontCaption)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Tokens.text)
+        Text(`${this.items.length}`)
+          .fontSize(11)
+          .fontColor(Tokens.textSecondary)
+      }
+      .width('100%')
+      .padding({ left: 2, top: 4 })
+      ForEach(this.items, (item: BtMergedResourceItem) => {
+        EpisodeBtItemRow({
+          title: item.title,
+          qualityChips: formatBtQualityTagChips(item.qualityTags),
+          compactMeta: formatBtCompactMeta(item),
+          offerBadges: uniqueOfferBadges(item.offers),
+          zeroSeeders: item.seeders === 0,
+          onPlay: (): void => this.onPlay(item),
+          onDownload: (): void => this.onDownload(item)
+        })
+      }, (item: BtMergedResourceItem): string => item.key)
+    }.width('100%')
+  }
+}
+
+@Component
+struct OnlineEpisodeSourceRow {
+  @Prop sourceName: string = '';
+  @Prop sourceKind: string = '';
+  @Prop candidateCount: number = 0;
+  @Prop resolution: string = '';
+  @Prop hasDirectStream: boolean = false;
+  @Prop workTitle: string = '';
+  @Prop showWorkTitle: boolean = false;
+  @Prop isResolving: boolean = false;
+  @Prop resolvingText: string = '';
+  @Prop failedReason: string = '';
+  onTap: () => void = () => {};
+
+  build() {
+    Row({ space: Tokens.space3 }) {
+      Column({ space: 4 }) {
+        Row({ space: Tokens.space1 }) {
+          Text(this.sourceName)
+            .fontSize(Tokens.fontBody)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          if (this.sourceKind === 'stremio-http') {
+            Text('Stremio')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+              .backgroundColor(Tokens.accentSoft)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              .borderRadius(6)
+              .maxLines(1)
+              .flexShrink(0)
+          } else {
+            if (this.resolution.length > 0) {
+              Text(this.resolution)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accent)
+                .backgroundColor(Tokens.accentSoft)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(6)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+            if (this.hasDirectStream) {
+              Text('直链')
+                .fontSize(11)
+                .fontColor(Tokens.textSecondary)
+                .backgroundColor(Tokens.surface)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(6)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+            if (this.candidateCount > 1) {
+              Text(`${this.candidateCount} 线路`)
+                .fontSize(11)
+                .fontColor(Tokens.textSecondary)
+                .backgroundColor(Tokens.surface)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(6)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.showWorkTitle) {
+          Text(this.workTitle)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+
+        if (!this.isResolving && this.failedReason.length > 0) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+              .fontSize(12)
+              .fontColor([Tokens.danger])
+            Text(this.failedReason)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(Tokens.danger)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%').alignItems(VerticalAlign.Center)
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      ImmersivePressSurface({
+        bgColor: this.failedReason.length > 0 && !this.isResolving
+          ? Tokens.accentSoft
+          : Tokens.accentFill,
+        radius: 18,
+        fixedHeight: 36,
+        minWidth: 68,
+        minHeight: 36,
+        a11yLabel: this.failedReason.length > 0 ? '重试' : '播放',
+        onTap: (): void => this.onTap()
+      }) {
+        Row({ space: 4 }) {
+          if (this.isResolving) {
+            LoadingProgress().width(12).height(12).color(Color.White)
+            Text(this.resolvingText)
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          } else if (this.failedReason.length > 0) {
+            Text('重试')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+          } else {
+            SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+            Text('播放')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }.padding({ left: 12, right: 12 })
+      }
+    }
+    .width('100%')
+    .padding({ left: 16, right: 12, top: 12, bottom: 12 })
+    .backgroundColor(Tokens.card)
+    .borderRadius(Tokens.radiusL)
+    .alignItems(VerticalAlign.Center)
+    .onClick((): void => this.onTap())
+  }
+}
+
+@Component
+struct MovieOnlineSourceRow {
+  @Prop sourceName: string = '';
+  @Prop candidateCount: number = 0;
+  @Prop resolution: string = '';
+  @Prop hasDirectStream: boolean = false;
+  @Prop workTitle: string = '';
+  @Prop isOpening: boolean = false;
+  @Prop openingText: string = '';
+  onTap: () => void = () => {};
+
+  build() {
+    Row({ space: Tokens.space3 }) {
+      Column({ space: 4 }) {
+        Row({ space: Tokens.space1 }) {
+          Text(this.sourceName)
+            .fontSize(Tokens.fontBody)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(HERO_TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          if (this.resolution.length > 0) {
+            Text(this.resolution)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accentOnDark)
+              .backgroundColor(DETAIL_ACCENT_SOFT)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .maxLines(1)
+              .flexShrink(0)
+          }
+          if (this.hasDirectStream) {
+            Text('直链')
+              .fontSize(11)
+              .fontColor(HERO_TEXT_SECONDARY)
+              .backgroundColor(HERO_CHIP_BG)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .maxLines(1)
+              .flexShrink(0)
+          }
+          if (this.candidateCount > 1) {
+            Text(`${this.candidateCount} 条线路`)
+              .fontSize(11)
+              .fontColor(HERO_TEXT_SECONDARY)
+              .backgroundColor(HERO_CHIP_BG)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .maxLines(1)
+              .flexShrink(0)
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        if (this.workTitle.length > 0) {
+          Text(this.workTitle)
+            .fontSize(Tokens.fontCaption)
+            .fontColor(HERO_TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      ImmersivePressSurface({
+        bgColor: Tokens.accentFill,
+        radius: ACTION_PILL_HEIGHT / 2,
+        fixedHeight: ACTION_PILL_HEIGHT,
+        minWidth: 68,
+        minHeight: ACTION_PILL_HEIGHT,
+        a11yLabel: '播放',
+        onTap: (): void => this.onTap()
+      }) {
+        Row({ space: 4 }) {
+          if (this.isOpening) {
+            LoadingProgress().width(12).height(12).color(Color.White)
+            Text(this.openingText)
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          } else {
+            SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
+            Text('播放')
+              .fontSize(Tokens.fontCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }.padding({ left: 12, right: 12 })
+      }
+    }
+    .width('100%')
+    .padding(Tokens.space3)
+    .backgroundColor(DETAIL_CARD_BG)
+    .borderRadius(Tokens.radiusM)
+    .alignItems(VerticalAlign.Center)
+  }
+}
+
+@Component
+struct AggregateEpisodeCardView {
+  @Prop label: string = '';
+  @Prop title: string = '';
+  @Prop ownedCount: number = 0;
+  @Prop btCount: number = 0;
+  onTap: () => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space1 }) {
+      Text(this.label)
+        .fontSize(Tokens.fontBody)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(HERO_TEXT)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      if (this.title.length > 0) {
+        Text(this.title)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT_SECONDARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
+      Blank()
+
+      Row({ space: 4 }) {
+        if (this.ownedCount > 0) {
+          Text('已有')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accentOnDark)
+            .backgroundColor(DETAIL_ACCENT_SOFT)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .maxLines(1)
+            .flexShrink(0)
+        }
+        if (this.btCount > 0) {
+          Text(`${this.btCount} 个源`)
+            .fontSize(11)
+            .fontColor(HERO_TEXT_SECONDARY)
+            .backgroundColor(HERO_CHIP_BG)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .maxLines(1)
+            .flexShrink(0)
+        }
+        if (this.ownedCount === 0 && this.btCount === 0) {
+          Text('暂无')
+            .fontSize(11)
+            .fontColor(HERO_TEXT_SECONDARY)
+            .maxLines(1)
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+    }
+    .width(148)
+    .height(88)
+    .padding(Tokens.space3)
+    .backgroundColor(DETAIL_CARD_BG)
+    .borderRadius(Tokens.radiusM)
+    .alignItems(HorizontalAlign.Start)
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.onTap())
+  }
+}
+
+@Component
+struct OnlineEpisodeCardView {
+  @Prop label: string = '';
+  @Prop title: string = '';
+  @Prop sourceCount: number = 0;
+  onTap: () => void = () => {};
+
+  build() {
+    Column({ space: Tokens.space1 }) {
+      Text(this.label)
+        .fontSize(Tokens.fontBody)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(HERO_TEXT)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      if (this.title.length > 0) {
+        Text(this.title)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(HERO_TEXT_SECONDARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
+      Blank()
+
+      Row({ space: 4 }) {
+        if (this.sourceCount > 0) {
+          Text(`${this.sourceCount} 个源`)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accentOnDark)
+            .backgroundColor(DETAIL_ACCENT_SOFT)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .maxLines(1)
+            .flexShrink(0)
+        } else {
+          Text('暂无')
+            .fontSize(11)
+            .fontColor(HERO_TEXT_SECONDARY)
+            .maxLines(1)
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+    }
+    .width(148)
+    .height(88)
+    .padding(Tokens.space3)
+    .backgroundColor(DETAIL_CARD_BG)
+    .borderRadius(Tokens.radiusM)
+    .alignItems(HorizontalAlign.Start)
+    .focusable(true)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.onTap())
   }
 }

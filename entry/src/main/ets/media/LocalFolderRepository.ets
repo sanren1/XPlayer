@@ -32,8 +32,9 @@ export interface PickedLocalFolder {
   readonly title: string;
 }
 
-interface WritableFolder extends PickedLocalFolder {
+export interface WritableFolder extends PickedLocalFolder {
   readonly path: string;
+  readonly persisted?: boolean;
 }
 
 /** Single canonical video suffix list: folder scan, file picker and network browse all use it. */
@@ -147,10 +148,15 @@ export class LocalFolderRepository {
     const uri: string | undefined = await this.selectFolderUri(context);
     if (uri === undefined) return undefined;
     if (resolvePickerPath(uri) === undefined) throw new Error('FOLDER_PERMISSION_FAILED');
-    try { await fileShare.persistPermission([policyFor(uri)]); }
-    catch (error) { recordFolderError(platformCodeFrom(error as Object)); }
+    let persisted: boolean = false;
+    try {
+      await fileShare.persistPermission([policyFor(uri)]);
+      persisted = true;
+    } catch (error) {
+      recordFolderError(platformCodeFrom(error as Object));
+    }
     const path: string = await this.writablePath(uri);
-    return { uri, title: displayNameFromUri(uri), path };
+    return { uri, title: displayNameFromUri(uri), path, persisted };
   }
 
   async hasActiveReadPermission(folder: SavedLocalFolder): Promise<boolean> {

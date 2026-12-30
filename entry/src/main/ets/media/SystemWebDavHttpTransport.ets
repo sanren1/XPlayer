@@ -86,7 +86,10 @@ export class SystemWebDavHttpTransport implements WebDavHttpTransport {
   }
 
   async downloadToFd(url: string, options: WebDavTransportOptions, fd: number,
-    onProgress?: (deltaBytes: number) => void, isCancelled?: () => boolean, expectedSize?: number): Promise<number> {
+    onProgress?: (deltaBytes: number) => void, isCancelled?: () => boolean, expectedSize?: number,
+    completedChunks?: ReadonlySet<number>,
+    onChunkCompleted?: (chunkIndex: number, chunkBytes: number) => void,
+    onRangeFallbackReset?: () => void): Promise<number> {
     if (isCancelled?.() === true) throw new Error('NETWORK_CANCELLED');
     if (expectedSize !== undefined && expectedSize >= HTTP_PARALLEL_MIN_BYTES) {
       recordDiagnostic({ level: 'debug', category: 'network', eventCode: 'NETWORK_REQUEST', protocol: 'webdav', state: 'pending' });
@@ -98,6 +101,9 @@ export class SystemWebDavHttpTransport implements WebDavHttpTransport {
           createOptions: (rangeHeader?: string): http.HttpRequestOptions => this.buildRequestOptions(options, rangeHeader),
           onProgress,
           isCancelled,
+          completedChunks,
+          onChunkCompleted,
+          onRangeFallbackReset,
           onStatusError: (status: number): Error => {
             if (status === 401 || status === 403) {
               return new WebDavCoreError('INVALID_CREDENTIALS', 'GET');

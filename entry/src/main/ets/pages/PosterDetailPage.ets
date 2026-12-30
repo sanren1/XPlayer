@@ -3,9 +3,14 @@ import type { MaterialLevelOption } from '../data/PreferencesModel';
 import { LengthMetrics } from '@kit.ArkUI';
 import { RematchDialog } from '../components/home/RematchDialog';
 import { LocalTargetSheet } from '../components/home/LocalTargetSheet';
+import { MsEpisodeCardView } from '../components/home/MsEpisodeCardView';
 import { initialWidthVp } from '../components/home/HomeEntries';
-import { LocalFolderRepository } from '../media/LocalFolderRepository';
+import { displayNameFromUri, LocalFolderRepository } from '../media/LocalFolderRepository';
 import { NetworkCopyItem, NetworkCopyManager } from '../media/NetworkCopyManager';
+import { NetworkCopyQueue } from '../media/NetworkCopyQueue';
+import { SavedLocalFolder } from '../data/LocalFolderModel';
+import { getServerProtocol } from '../data/ServerModel';
+import { CopyTransferView, EMPTY_COPY_TRANSFER } from '../media/TransferCenterModel';
 import { ServerBrowser } from '../media/ServerBrowser';
 import { CopyTransferCapsule } from '../components/home/CopyTransferStatus';
 import { toServerAbsolute } from '../data/HomePageModel';
@@ -68,8 +73,134 @@ const DETAIL_CHIP_BG: string = '#24FFFFFF';
 const DETAIL_PROGRESS_TRACK: string = '#4DFFFFFF';
 const SHEET_CARD_HEIGHT: number = 88;
 const EPISODE_CARD_WIDTH: number = 220;
+const OVERVIEW_LINE_HEIGHT_VP: number = 22;
+const OVERVIEW_TOGGLE_HEIGHT_VP: number = 28;
+const OVERVIEW_TOGGLE_MARGIN_TOP_VP: number = 2;
+const OVERVIEW_GAP_VP: number = 12;
 
 const shownAmbiguities: Set<string> = new Set<string>();
+
+class PosterEpisodeDataSource implements IDataSource {
+  private items: Array<PosterEpisode> = [];
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.items.length; }
+  getData(index: number): PosterEpisode { return this.items[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setItems(next: ReadonlyArray<PosterEpisode>): void {
+    if (this.items.length === next.length) {
+      let same: boolean = true;
+      for (let i: number = 0; i < next.length; i++) {
+        if (this.items[i].video.relativePath !== next[i].video.relativePath || this.items[i] !== next[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    this.items = next.slice();
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+}
+
+class TheatricalMovieDataSource implements IDataSource {
+  private items: Array<PosterGroup> = [];
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.items.length; }
+  getData(index: number): PosterGroup { return this.items[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setItems(next: ReadonlyArray<PosterGroup>): void {
+    if (this.items.length === next.length) {
+      let same: boolean = true;
+      for (let i: number = 0; i < next.length; i++) {
+        if (this.items[i].id !== next[i].id || this.items[i] !== next[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    this.items = next.slice();
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+}
+
+class MsEpisodeDataSource implements IDataSource {
+  private items: Array<MediaServerItem> = [];
+  private readonly indexById: Map<string, number> = new Map<string, number>();
+  private readonly listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number { return this.items.length; }
+  getData(index: number): MediaServerItem { return this.items[index]; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener); }
+
+  setItems(next: ReadonlyArray<MediaServerItem>): void {
+    this.items = next.slice();
+    this.indexById.clear();
+    for (let i: number = 0; i < this.items.length; i++) {
+      this.indexById.set(this.items[i].id, i);
+    }
+    this.notifyReload();
+  }
+
+  notifyItemById(id: string): void {
+    const idx: number | undefined = this.indexById.get(id);
+    if (idx === undefined) return;
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataChange(idx);
+    });
+  }
+
+  notifyReload(): void {
+    this.listeners.forEach((listener: DataChangeListener): void => {
+      listener.onDataReloaded();
+    });
+  }
+}
+
+@Component
+struct LocalCardPressFrame {
+  @Prop itemKey: string = '';
+  @Prop cardWidth: number = EPISODE_CARD_WIDTH;
+  @Prop isOpening: boolean = false;
+  @Prop a11ySelected: boolean = false;
+  @State private pressedKey: string = '';
+  onAreaReady: () => void = () => {};
+  onTap: () => void = () => {};
+  @Builder private emptyContent() {}
+  @BuilderParam content: () => void = this.emptyContent;
+
+  build() {
+    Column({ space: Tokens.space2 }) {
+      this.content()
+    }
+    .width(this.cardWidth)
+    .alignItems(HorizontalAlign.Start)
+    .accessibilitySelected(this.a11ySelected)
+    .onAreaChange((): void => { this.onAreaReady(); })
+    .opacity(this.isOpening ? 0.55 : 1)
+    .scale({ x: this.pressedKey === this.itemKey ? 0.96 : 1, y: this.pressedKey === this.itemKey ? 0.96 : 1 })
+    .animation({ duration: 120, curve: Curve.EaseOut })
+    .onTouch((event: TouchEvent): void => {
+      if (event.type === TouchType.Down) {
+        this.pressedKey = this.itemKey;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.pressedKey = '';
+      }
+    })
+    .onClick((): void => { this.onTap(); })
+  }
+}
 
 @Entry
 @Component
@@ -96,6 +227,7 @@ struct PosterDetailPage {
 
   @StorageLink('homeTopInsetVp') private topInsetVp: number = 0;
   @StorageLink('homeBottomInsetVp') private bottomInsetVp: number = 0;
+  @StorageProp('networkCopyTransfer') private copyTransfer: CopyTransferView = EMPTY_COPY_TRANSFER;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private immersiveMaterialEnabled: boolean = true;
   @State private hasPayload: boolean = false;
@@ -106,9 +238,10 @@ struct PosterDetailPage {
   @State private posterFile: string | undefined = undefined;
   @State private backdropBlurred: boolean = false;
   @State private pageHeightVp: number = 0;
-  @State private pressedKey: string = '';
   @State private openingVideoKey: string = '';
   @State private heroWidthVp: number = initialWidthVp();
+  @State private heroPosterHeightVp: number = 0;
+  @State private heroHeaderHeightVp: number = 0;
   @State private overviewExpanded: boolean = false;
   @State private overviewWidth: number = 0;
   @State private selectedSeasonIndex: number = 0;
@@ -140,15 +273,44 @@ struct PosterDetailPage {
   private readonly msRequestedThumbs: Set<string> = new Set<string>();
   private msSeq: number = 0;
   private msEpisodesSeq: number = 0;
+  private readonly episodeDataSource: PosterEpisodeDataSource = new PosterEpisodeDataSource();
+  private readonly theatricalDataSource: TheatricalMovieDataSource = new TheatricalMovieDataSource();
+  private readonly msEpisodeDataSource: MsEpisodeDataSource = new MsEpisodeDataSource();
   private readonly selectedVideos: Map<string, VideoEntry> = new Map<string, VideoEntry>();
   private readonly selectedMsItems: Map<string, MediaServerItem> = new Map<string, MediaServerItem>();
   private copyTargetDialog: CustomDialogController | undefined;
   private pendingCopyVideos: Array<VideoEntry> = [];
   private pendingCopyMsItems: Array<MediaServerItem> = [];
   private readonly localRepository: LocalFolderRepository = new LocalFolderRepository();
+  private touchFeedback?: TouchFeedback;
+  private heroMeasureTimer: number = -1;
+  private pendingHeroPosterHeightVp: number = -1;
+  private pendingHeroHeaderHeightVp: number = -1;
+  private pendingOverviewWidth: number = -1;
+
+  private scheduleHeroMeasureCommit(): void {
+    if (this.heroMeasureTimer >= 0) return;
+    this.heroMeasureTimer = setTimeout((): void => {
+      this.heroMeasureTimer = -1;
+      if (!this.alive) return;
+      if (this.pendingHeroPosterHeightVp > 0 && Math.abs(this.pendingHeroPosterHeightVp - this.heroPosterHeightVp) >= 1) {
+        this.heroPosterHeightVp = this.pendingHeroPosterHeightVp;
+      }
+      if (this.pendingHeroHeaderHeightVp > 0 && Math.abs(this.pendingHeroHeaderHeightVp - this.heroHeaderHeightVp) >= 1) {
+        this.heroHeaderHeightVp = this.pendingHeroHeaderHeightVp;
+      }
+      if (this.pendingOverviewWidth > 0 && Math.abs(this.pendingOverviewWidth - this.overviewWidth) >= 1) {
+        this.overviewWidth = this.pendingOverviewWidth;
+      }
+      this.pendingHeroPosterHeightVp = -1;
+      this.pendingHeroHeaderHeightVp = -1;
+      this.pendingOverviewWidth = -1;
+    }, 0);
+  }
 
   aboutToAppear(): void {
     this.alive = true;
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
     const rawParams: Object | undefined = this.getUIContext().getRouter().getParams();
     if (rawParams !== undefined && rawParams !== null && typeof rawParams === 'object') {
       const record: Record<string, Object> = rawParams as Record<string, Object>;
@@ -165,6 +327,12 @@ struct PosterDetailPage {
     this.payload = found;
     this.posterFile = found.posterFile;
     this.hasPayload = true;
+    const narrow: boolean = this.narrow();
+    const posterW: number = found.group.kind === 'movie' ? 140 : (narrow ? 132 : 168);
+    this.heroPosterHeightVp = Math.round(posterW * 1.5);
+    this.overviewWidth = narrow
+      ? Math.max(200, this.heroWidthVp - 32)
+      : Math.min(920, Math.max(200, this.heroWidthVp - posterW - 64));
 
     if (found.mediaServer !== undefined) {
       this.msItem = found.mediaServer.rootItem;
@@ -185,6 +353,9 @@ struct PosterDetailPage {
       } else {
         this.selectedSeasonIndex = 0;
       }
+      this.syncTvStripDataSources(found.group);
+    } else if (found.group.kind === 'tv' && this.hasTheatricalMovies(found.group)) {
+      this.syncTvStripDataSources(found.group);
     }
 
     this.wallPoster = found.posterFile;
@@ -267,6 +438,10 @@ struct PosterDetailPage {
 
   aboutToDisappear(): void {
     this.alive = false;
+    if (this.heroMeasureTimer >= 0) {
+      clearTimeout(this.heroMeasureTimer);
+      this.heroMeasureTimer = -1;
+    }
     this.rematchDialog?.close();
     this.copyTargetDialog?.close();
     if (this.token.length > 0) {
@@ -276,6 +451,15 @@ struct PosterDetailPage {
 
   private isMediaServer(): boolean {
     return this.payload?.mediaServer !== undefined;
+  }
+
+  private currentCopyOwnerKey(): string | undefined {
+    const p: PosterDetailPayload | undefined = this.payload;
+    if (p === undefined || !p.isNetwork) return undefined;
+    if (p.mediaServer !== undefined) {
+      return `ms:${p.mediaServer.server.id}:${p.mediaServer.rootItem.id}`;
+    }
+    return `net:${p.browser?.activeServer()?.id ?? ''}:${p.serverPrefix ?? ''}:${p.group.id}`;
   }
 
   private canCopyToLocal(): boolean {
@@ -403,6 +587,7 @@ struct PosterDetailPage {
       const episodes: ReadonlyArray<MediaServerItem> = await adapter.loadEpisodes(season.id);
       if (!this.alive || epSeq !== this.msEpisodesSeq) return;
       this.msEpisodes = episodes.slice();
+      this.msEpisodeDataSource.setItems(this.msEpisodes);
       if (locatePrimary && episodes.length > 0) {
         const primaryIdx: number = pickMediaServerPrimaryEpisodeIndex(episodes);
         if (primaryIdx >= 0) {
@@ -427,6 +612,7 @@ struct PosterDetailPage {
       if (!this.alive || path === undefined) return;
       this.msEpisodeThumbs.set(ep.id, path);
       this.msEpisodeThumbsVersion += 1;
+      this.msEpisodeDataSource.notifyItemById(ep.id);
     });
   }
 
@@ -512,6 +698,7 @@ struct PosterDetailPage {
         ? target.userData.playbackPositionMs
         : undefined;
     this.openingVideoKey = target.id;
+    this.msEpisodeDataSource.notifyItemById(target.id);
     this.returnFromPlayback = true;
     try {
       await adapter.onPlayItems(items, index, engine, resumeMs, this.msQuality);
@@ -525,7 +712,10 @@ struct PosterDetailPage {
         }
       }
     } finally {
-      if (this.alive) this.openingVideoKey = '';
+      if (this.alive) {
+        this.openingVideoKey = '';
+        this.msEpisodeDataSource.notifyItemById(target.id);
+      }
     }
   }
 
@@ -626,6 +816,7 @@ struct PosterDetailPage {
   private enterSelectMode(): void {
     this.getUIContext().animateTo({ curve: Motion.springList }, (): void => {
       this.selectMode = true;
+      if (this.msEpisodes.length > 0) this.msEpisodeDataSource.notifyReload();
     });
   }
 
@@ -636,6 +827,7 @@ struct PosterDetailPage {
     this.selectVersion += 1;
     this.getUIContext().animateTo({ curve: Motion.springList }, (): void => {
       this.selectMode = false;
+      if (this.msEpisodes.length > 0) this.msEpisodeDataSource.notifyReload();
     });
   }
 
@@ -651,6 +843,7 @@ struct PosterDetailPage {
     }
     this.selectedCount = this.selectedMsItems.size;
     this.selectVersion += 1;
+    this.msEpisodeDataSource.notifyItemById(item.id);
   }
 
   private isAllMsEpisodesSelected(): boolean {
@@ -669,11 +862,12 @@ struct PosterDetailPage {
     }
     this.selectedCount = this.selectedMsItems.size;
     this.selectVersion += 1;
+    this.msEpisodeDataSource.notifyReload();
   }
 
   private openMsCopyTargetPicker(items: Array<MediaServerItem>): void {
     if (items.length === 0) return;
-    if (this.copyBusy || NetworkCopyManager.hasActive()) { this.toast('已有传输任务进行中'); return; }
+    if (this.copyBusy) { this.toast('正在准备复制任务'); return; }
     this.pendingCopyMsItems = items;
     this.copyTargetOpen = true;
     this.copyTargetDialog = new CustomDialogController({
@@ -690,20 +884,45 @@ struct PosterDetailPage {
 
   private async copySelectedMsTo(uri?: string): Promise<void> {
     this.copyTargetOpen = false;
-    if (this.copyBusy || NetworkCopyManager.hasActive()) { this.toast('已有传输任务进行中'); return; }
+    if (this.copyBusy) { this.toast('正在准备复制任务'); return; }
     const adapter: MediaServerDetailAdapter | undefined = this.payload?.mediaServer;
     if (adapter === undefined || adapter.onCopyItems === undefined || this.pendingCopyMsItems.length === 0) return;
     const items: Array<MediaServerItem> = this.pendingCopyMsItems.slice();
     const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.copyBusy = true;
     try {
-      const destination: string | undefined = uri === undefined
-        ? (await this.localRepository.pickWritableFolder(ctx))?.path
-        : await this.localRepository.writablePath(uri);
-      if (destination === undefined || !this.alive) return;
+      let targetUri: string | undefined;
+      let targetFolderName: string = '';
+      let destination: string | undefined;
+      let notPersisted: boolean = false;
+      if (uri === undefined) {
+        const picked = await this.localRepository.pickWritableFolder(ctx);
+        targetUri = picked?.uri;
+        targetFolderName = picked?.title ?? '';
+        destination = picked?.path;
+        notPersisted = picked !== undefined && picked.persisted === false;
+      } else {
+        destination = await this.localRepository.writablePath(uri);
+        targetUri = uri;
+        targetFolderName = (this.payload?.localTargets ?? []).find((entry: SavedLocalFolder): boolean => entry.uri === uri)?.title ??
+          displayNameFromUri(uri);
+      }
+      if (destination === undefined || targetUri === undefined || !this.alive) return;
       if (this.selectMode) this.exitSelectMode();
-      await adapter.onCopyItems(items, destination);
-      this.toast('复制完成');
+      const title: string = items.length === 1 ? items[0].name : `正在复制 ${items.length} 个文件`;
+      const hadActive: boolean = NetworkCopyManager.hasActive();
+      await NetworkCopyQueue.get(ctx).enqueueMediaServerItems(
+        adapter.server.id,
+        getServerProtocol(adapter.server),
+        items,
+        title,
+        targetUri,
+        targetFolderName,
+        this.currentCopyOwnerKey()
+      );
+      this.toast(hadActive
+        ? (notPersisted ? '已加入复制队列，该目录重启后可能无法续传' : '已加入复制队列')
+        : (notPersisted ? '已开始复制，该目录重启后可能无法续传' : '已开始复制'));
     } catch (error) {
       if (this.alive && isMediaServerAuthError(error as Object)) {
         this.handleMediaServerError(adapter, error as Object);
@@ -730,7 +949,7 @@ struct PosterDetailPage {
 
   private openCopyTargetPicker(videos: Array<VideoEntry>): void {
     if (videos.length === 0) return;
-    if (this.copyBusy || NetworkCopyManager.hasActive()) { this.toast('已有传输任务进行中'); return; }
+    if (this.copyBusy) { this.toast('正在准备复制任务'); return; }
     this.pendingCopyVideos = videos;
     this.copyTargetOpen = true;
     this.copyTargetDialog = new CustomDialogController({
@@ -751,7 +970,7 @@ struct PosterDetailPage {
 
   private async copySelectedTo(uri?: string): Promise<void> {
     this.copyTargetOpen = false;
-    if (this.copyBusy || NetworkCopyManager.hasActive()) { this.toast('已有传输任务进行中'); return; }
+    if (this.copyBusy) { this.toast('正在准备复制任务'); return; }
     const payload: PosterDetailPayload | undefined = this.payload;
     if (payload === undefined || payload.browser === undefined || this.pendingCopyVideos.length === 0) return;
     const browser: ServerBrowser = payload.browser;
@@ -766,12 +985,44 @@ struct PosterDetailPage {
     this.copyBusy = true;
     const title: string = items.length === 1 ? items[0].name : `正在复制 ${items.length} 个文件`;
     try {
-      const destination = uri === undefined ? (await this.localRepository.pickWritableFolder(ctx))?.path :
-        await this.localRepository.writablePath(uri);
-      if (destination === undefined || !this.alive) return;
+      let targetUri: string | undefined;
+      let targetFolderName: string = '';
+      let destination: string | undefined;
+      let notPersisted: boolean = false;
+      if (uri === undefined) {
+        const picked = await this.localRepository.pickWritableFolder(ctx);
+        targetUri = picked?.uri;
+        targetFolderName = picked?.title ?? '';
+        destination = picked?.path;
+        notPersisted = picked !== undefined && picked.persisted === false;
+      } else {
+        destination = await this.localRepository.writablePath(uri);
+        targetUri = uri;
+        targetFolderName = (this.payload?.localTargets ?? []).find((entry: SavedLocalFolder): boolean => entry.uri === uri)?.title ??
+          displayNameFromUri(uri);
+      }
+      if (destination === undefined || targetUri === undefined || !this.alive) return;
       if (this.selectMode) this.exitSelectMode();
+      const activeServer = browser.activeServer();
+      if (activeServer !== undefined) {
+        const hadActive: boolean = NetworkCopyManager.hasActive();
+        await NetworkCopyQueue.get(ctx).enqueueNetworkItems(
+          activeServer.id,
+          getServerProtocol(activeServer),
+          items,
+          title,
+          targetUri,
+          targetFolderName,
+          this.currentCopyOwnerKey()
+        );
+        this.toast(hadActive
+          ? (notPersisted ? '已加入复制队列，该目录重启后可能无法续传' : '已加入复制队列')
+          : (notPersisted ? '已开始复制，该目录重启后可能无法续传' : '已开始复制'));
+        return;
+      }
+      const targetDestination: string = destination;
       await NetworkCopyManager.runTracked(ctx, title, (task: NetworkCopyManager): Promise<void> =>
-        browser.copyItems(items, destination, task));
+        browser.copyItems(items, targetDestination, task), this.currentCopyOwnerKey());
       this.toast('复制完成');
     } catch (error) {
       const message: string = (error as Error).message;
@@ -1246,6 +1497,19 @@ struct PosterDetailPage {
     return `${name} · 共 ${season.episodes.length} 集`;
   }
 
+  private syncTvStripDataSources(group: PosterGroup): void {
+    if (this.isTheatricalTabSelected(group)) {
+      this.theatricalDataSource.setItems(this.theatricalMovies(group));
+      return;
+    }
+    const season: PosterSeason | undefined = group.seasons[this.selectedSeasonIndex];
+    if (season !== undefined) {
+      this.episodeDataSource.setItems(season.episodes);
+    } else {
+      this.episodeDataSource.setItems([]);
+    }
+  }
+
   private selectSeason(index: number): void {
     const p: PosterDetailPayload | undefined = this.payload;
     if (p === undefined) return;
@@ -1261,6 +1525,7 @@ struct PosterDetailPage {
       this.locatedEpisodePath = '';
     }
     this.selectedSeasonIndex = index;
+    this.syncTvStripDataSources(p.group);
     this.seasonMenuOpen = false;
     if (this.isTheatricalTabSelected(p.group)) {
       void this.ensureTheatricalMoviesLoaded(p.group);
@@ -1391,117 +1656,111 @@ struct PosterDetailPage {
 
   @Builder
   private theatricalMovieCard(movie: PosterGroup) {
-    Column({ space: Tokens.space2 }) {
-      Stack({ alignContent: Alignment.BottomStart }) {
-        if (this.theatricalImagePath(movie) !== undefined) {
-          Image(fileUri.getUriFromPath(this.theatricalImagePath(movie) as string))
-            .sourceSize({ width: 342, height: 513 })
-            .draggable(false)
-            .interpolation(ImageInterpolation.High)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Cover)
-        } else {
-          Column() {
-            SymbolGlyph($r('sys.symbol.video_fill'))
-              .fontSize(28)
-              .fontColor([DETAIL_TEXT_SECONDARY])
+    ListItem() {
+      LocalCardPressFrame({
+        itemKey: movie.id,
+        cardWidth: 144,
+        isOpening: this.openingVideoKey !== '' && this.openingVideoKey === movie.video?.relativePath,
+        onTap: (): void => {
+          if (this.payload !== undefined && movie.video !== undefined) {
+            if (this.selectMode) {
+              this.toggleSelected(movie.video);
+            } else {
+              this.playMovie(movie.video, this.theatricalTitle(movie));
+            }
           }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
         }
-
-        if (this.selectMode && movie.video !== undefined) {
-          Column()
-            .width('100%')
-            .height('100%')
-            .backgroundColor(this.isSelected(movie.video.relativePath) ? '#4D2563EB' : '#26000000')
-          Row() {
-            SymbolGlyph(this.isSelected(movie.video.relativePath)
-              ? $r('sys.symbol.checkmark_circle_fill')
-              : $r('sys.symbol.circle'))
-              .fontSize(24)
-              .fontColor([this.isSelected(movie.video.relativePath) ? Tokens.accentOnDark : '#CCFFFFFF'])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.End)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-        } else if (movie.video !== undefined && this.isCompleted(movie.video.relativePath)) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-              .fontSize(22)
-              .fontColor([Tokens.accentOnDark])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Start)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-        } else if (movie.video !== undefined && this.progressRatioOf(movie.video.relativePath) > 0) {
-          Stack({ alignContent: Alignment.Start }) {
-            Row()
+      }) {
+        Stack({ alignContent: Alignment.BottomStart }) {
+          if (this.theatricalImagePath(movie) !== undefined) {
+            Image(fileUri.getUriFromPath(this.theatricalImagePath(movie) as string))
+              .sourceSize({ width: 342, height: 513 })
+              .draggable(false)
+              .interpolation(ImageInterpolation.High)
               .width('100%')
-              .height(3)
-              .backgroundColor(DETAIL_PROGRESS_TRACK)
-            Row()
-              .width(`${Math.round(this.progressRatioOf(movie.video.relativePath) * 100)}%`)
-              .height(3)
-              .backgroundColor(Tokens.accentOnDark)
+              .height('100%')
+              .objectFit(ImageFit.Cover)
+          } else {
+            Column() {
+              SymbolGlyph($r('sys.symbol.video_fill'))
+                .fontSize(28)
+                .fontColor([DETAIL_TEXT_SECONDARY])
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
           }
-          .width('100%')
-          .height(3)
+
+          if (this.selectMode && movie.video !== undefined) {
+            Column()
+              .width('100%')
+              .height('100%')
+              .backgroundColor(this.isSelected(movie.video.relativePath) ? '#4D2563EB' : '#26000000')
+            Row() {
+              SymbolGlyph(this.isSelected(movie.video.relativePath)
+                ? $r('sys.symbol.checkmark_circle_fill')
+                : $r('sys.symbol.circle'))
+                .fontSize(24)
+                .fontColor([this.isSelected(movie.video.relativePath) ? Tokens.accentOnDark : '#CCFFFFFF'])
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.End)
+            .alignItems(VerticalAlign.Top)
+            .padding(Tokens.space2)
+          } else if (movie.video !== undefined && this.isCompleted(movie.video.relativePath)) {
+            Row() {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                .fontSize(22)
+                .fontColor([Tokens.accentOnDark])
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Top)
+            .padding(Tokens.space2)
+          } else if (movie.video !== undefined && this.progressRatioOf(movie.video.relativePath) > 0) {
+            Stack({ alignContent: Alignment.Start }) {
+              Row()
+                .width('100%')
+                .height(3)
+                .backgroundColor(DETAIL_PROGRESS_TRACK)
+              Row()
+                .width(`${Math.round(this.progressRatioOf(movie.video.relativePath) * 100)}%`)
+                .height(3)
+                .backgroundColor(Tokens.accentOnDark)
+            }
+            .width('100%')
+            .height(3)
+          }
+          if (!this.selectMode && movie.video !== undefined) {
+            this.cardMoreTrigger(movie.video, (engine: 'avplayer' | 'mpv'): void => {
+              if (movie.video !== undefined) this.playMovie(movie.video, this.theatricalTitle(movie), engine);
+            })
+          }
         }
-        if (!this.selectMode && movie.video !== undefined) {
-          this.cardMoreTrigger(movie.video, (engine: 'avplayer' | 'mpv'): void => {
-            if (movie.video !== undefined) this.playMovie(movie.video, this.theatricalTitle(movie), engine);
-          })
-        }
+        .width(144)
+        .aspectRatio(2 / 3)
+        .backgroundColor(DETAIL_SURFACE)
+        .borderRadius(Tokens.radiusM)
+        .clip(true)
+
+        Text(this.theatricalSubtitle(movie))
+          .fontSize(Tokens.fontCaption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(DETAIL_TEXT_SECONDARY)
+          .maxLines(1)
+          .width(144)
+
+        Text(this.theatricalTitle(movie))
+          .fontSize(Tokens.fontBody)
+          .fontColor(DETAIL_TEXT)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width(144)
       }
-      .width(144)
-      .aspectRatio(2 / 3)
-      .backgroundColor(DETAIL_SURFACE)
-      .borderRadius(Tokens.radiusM)
-      .clip(true)
-
-      Text(this.theatricalSubtitle(movie))
-        .fontSize(Tokens.fontCaption)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(DETAIL_TEXT_SECONDARY)
-        .maxLines(1)
-        .width(144)
-
-      Text(this.theatricalTitle(movie))
-        .fontSize(Tokens.fontBody)
-        .fontColor(DETAIL_TEXT)
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(144)
     }
-    .width(144)
-    .alignItems(HorizontalAlign.Start)
-    .opacity(this.openingVideoKey !== '' && this.openingVideoKey === movie.video?.relativePath ? 0.55 : 1)
-    .scale({ x: this.pressedKey === movie.id ? 0.96 : 1, y: this.pressedKey === movie.id ? 0.96 : 1 })
-    .animation({ duration: 120, curve: Curve.EaseOut })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) {
-        this.pressedKey = movie.id;
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        this.pressedKey = '';
-      }
-    })
-    .onClick((): void => {
-      if (this.payload !== undefined && movie.video !== undefined) {
-        if (this.selectMode) {
-          this.toggleSelected(movie.video);
-        } else {
-          this.playMovie(movie.video, this.theatricalTitle(movie));
-        }
-      }
-    })
   }
 
   private async toggleDetailWatched(relativePath: string, watched: boolean): Promise<void> {
@@ -1539,142 +1798,136 @@ struct PosterDetailPage {
     .width(Tokens.touchMin).height(Tokens.touchMin)
     .position({ right: 0, top: 0 })
     .accessibilityText('更多操作')
-    .attributeModifier(new TouchFeedback(this.getUIContext()))
+    .attributeModifier(this.touchFeedback)
     .bindMenu(this.detailVideoMenu(video, playWith), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
   }
 
   @Builder
   private episodeCard(ep: PosterEpisode, index: number) {
-    Column({ space: Tokens.space2 }) {
-      Stack({ alignContent: Alignment.BottomStart }) {
-        if (this.episodeImagePath(ep) !== undefined) {
-          Image(fileUri.getUriFromPath(this.episodeImagePath(ep) as string))
-            .sourceSize({ width: 440, height: 248 })
-            .draggable(false)
-            .interpolation(ImageInterpolation.High)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Cover)
-        } else {
-          Column() {
-            SymbolGlyph($r('sys.symbol.video_fill'))
-              .fontSize(28)
-              .fontColor([DETAIL_TEXT_SECONDARY])
+    ListItem() {
+      LocalCardPressFrame({
+        itemKey: ep.video.relativePath,
+        cardWidth: EPISODE_CARD_WIDTH,
+        isOpening: this.openingVideoKey === ep.video.relativePath,
+        a11ySelected: this.locatedEpisodePath === ep.video.relativePath,
+        onAreaReady: (): void => {
+          if (this.pendingEpisodePath === ep.video.relativePath) this.scrollToEpisode(index);
+        },
+        onTap: (): void => {
+          if (this.payload !== undefined) {
+            if (this.selectMode) {
+              this.toggleSelected(ep.video);
+            } else {
+              this.playEpisode(ep);
+            }
           }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
         }
-
-        if (this.selectMode) {
-          Column()
-            .width('100%')
-            .height('100%')
-            .backgroundColor(this.isSelected(ep.video.relativePath) ? '#4D2563EB' : '#26000000')
-          Row() {
-            SymbolGlyph(this.isSelected(ep.video.relativePath)
-              ? $r('sys.symbol.checkmark_circle_fill')
-              : $r('sys.symbol.circle'))
-              .fontSize(24)
-              .fontColor([this.isSelected(ep.video.relativePath) ? Tokens.accentOnDark : '#CCFFFFFF'])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.End)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-        } else if (this.isCompleted(ep.video.relativePath)) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-              .fontSize(22)
-              .fontColor([Tokens.accentOnDark])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Start)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-        } else if (this.progressRatioOf(ep.video.relativePath) > 0) {
-          Stack({ alignContent: Alignment.Start }) {
-            Row()
+      }) {
+        Stack({ alignContent: Alignment.BottomStart }) {
+          if (this.episodeImagePath(ep) !== undefined) {
+            Image(fileUri.getUriFromPath(this.episodeImagePath(ep) as string))
+              .sourceSize({ width: 440, height: 248 })
+              .draggable(false)
+              .interpolation(ImageInterpolation.High)
               .width('100%')
-              .height(3)
-              .backgroundColor(DETAIL_PROGRESS_TRACK)
-            Row()
-              .width(`${Math.round(this.progressRatioOf(ep.video.relativePath) * 100)}%`)
-              .height(3)
-              .backgroundColor(Tokens.accentOnDark)
+              .height('100%')
+              .objectFit(ImageFit.Cover)
+          } else {
+            Column() {
+              SymbolGlyph($r('sys.symbol.video_fill'))
+                .fontSize(28)
+                .fontColor([DETAIL_TEXT_SECONDARY])
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
           }
-          .width('100%')
-          .height(3)
-        }
-        if (!this.selectMode && (this.movieDurationMs(ep.video) ?? 0) > 0) {
-          Row() {
-            Text(formatPlaybackTime(this.movieDurationMs(ep.video) ?? 0))
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Color.White)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(6)
-              .backgroundColor('#AA000000')
+
+          if (this.selectMode) {
+            Column()
+              .width('100%')
+              .height('100%')
+              .backgroundColor(this.isSelected(ep.video.relativePath) ? '#4D2563EB' : '#26000000')
+            Row() {
+              SymbolGlyph(this.isSelected(ep.video.relativePath)
+                ? $r('sys.symbol.checkmark_circle_fill')
+                : $r('sys.symbol.circle'))
+                .fontSize(24)
+                .fontColor([this.isSelected(ep.video.relativePath) ? Tokens.accentOnDark : '#CCFFFFFF'])
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.End)
+            .alignItems(VerticalAlign.Top)
+            .padding(Tokens.space2)
+          } else if (this.isCompleted(ep.video.relativePath)) {
+            Row() {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                .fontSize(22)
+                .fontColor([Tokens.accentOnDark])
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Top)
+            .padding(Tokens.space2)
+          } else if (this.progressRatioOf(ep.video.relativePath) > 0) {
+            Stack({ alignContent: Alignment.Start }) {
+              Row()
+                .width('100%')
+                .height(3)
+                .backgroundColor(DETAIL_PROGRESS_TRACK)
+              Row()
+                .width(`${Math.round(this.progressRatioOf(ep.video.relativePath) * 100)}%`)
+                .height(3)
+                .backgroundColor(Tokens.accentOnDark)
+            }
+            .width('100%')
+            .height(3)
           }
-          .width('100%')
-          .justifyContent(FlexAlign.End)
-          .padding({ right: Tokens.space2, bottom: this.progressRatioOf(ep.video.relativePath) > 0 ? 7 : Tokens.space2 })
-          .hitTestBehavior(HitTestMode.None)
+          if (!this.selectMode && (this.movieDurationMs(ep.video) ?? 0) > 0) {
+            Row() {
+              Text(formatPlaybackTime(this.movieDurationMs(ep.video) ?? 0))
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Color.White)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(6)
+                .backgroundColor('#AA000000')
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.End)
+            .padding({ right: Tokens.space2, bottom: this.progressRatioOf(ep.video.relativePath) > 0 ? 7 : Tokens.space2 })
+            .hitTestBehavior(HitTestMode.None)
+          }
+          if (!this.selectMode) {
+            this.cardMoreTrigger(ep.video, (engine: 'avplayer' | 'mpv'): void => {
+              this.playEpisode(ep, engine);
+            })
+          }
         }
-        if (!this.selectMode) {
-          this.cardMoreTrigger(ep.video, (engine: 'avplayer' | 'mpv'): void => {
-            this.playEpisode(ep, engine);
-          })
-        }
+        .width(EPISODE_CARD_WIDTH)
+        .aspectRatio(16 / 9)
+        .backgroundColor(DETAIL_SURFACE)
+        .borderRadius(Tokens.radiusM)
+        .clip(true)
+
+        Text(playbackEpisodeCode(ep))
+          .fontSize(Tokens.fontCaption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(DETAIL_TEXT_SECONDARY)
+          .maxLines(1)
+          .width(EPISODE_CARD_WIDTH)
+
+        Text(this.episodeTitle(ep))
+          .fontSize(Tokens.fontBody)
+          .fontColor(this.locatedEpisodePath === ep.video.relativePath ? Tokens.accentOnDark : DETAIL_TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width(EPISODE_CARD_WIDTH)
       }
-      .width(EPISODE_CARD_WIDTH)
-      .aspectRatio(16 / 9)
-      .backgroundColor(DETAIL_SURFACE)
-      .borderRadius(Tokens.radiusM)
-      .clip(true)
-
-      Text(playbackEpisodeCode(ep))
-        .fontSize(Tokens.fontCaption)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(DETAIL_TEXT_SECONDARY)
-        .maxLines(1)
-        .width(EPISODE_CARD_WIDTH)
-
-      Text(this.episodeTitle(ep))
-        .fontSize(Tokens.fontBody)
-        .fontColor(this.locatedEpisodePath === ep.video.relativePath ? Tokens.accentOnDark : DETAIL_TEXT)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(EPISODE_CARD_WIDTH)
     }
-    .width(EPISODE_CARD_WIDTH)
-    .alignItems(HorizontalAlign.Start)
-    .accessibilitySelected(this.locatedEpisodePath === ep.video.relativePath)
-    .onAreaChange((): void => {
-      if (this.pendingEpisodePath === ep.video.relativePath) this.scrollToEpisode(index);
-    })
-    .opacity(this.openingVideoKey === ep.video.relativePath ? 0.55 : 1)
-    .scale({ x: this.pressedKey === ep.video.relativePath ? 0.96 : 1, y: this.pressedKey === ep.video.relativePath ? 0.96 : 1 })
-    .animation({ duration: 120, curve: Curve.EaseOut })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) {
-        this.pressedKey = ep.video.relativePath;
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        this.pressedKey = '';
-      }
-    })
-    .onClick((): void => {
-      if (this.payload !== undefined) {
-        if (this.selectMode) {
-          this.toggleSelected(ep.video);
-        } else {
-          this.playEpisode(ep);
-        }
-      }
-    })
   }
 
   private wideHero(): boolean {
@@ -1700,7 +1953,6 @@ struct PosterDetailPage {
             .objectFit(ImageFit.Cover)
             .scale({ x: this.backdropBlurred ? 1.12 : 1, y: this.backdropBlurred ? 1.12 : 1 })
             .blur(this.backdropBlurred ? (this.isPosterBackdrop() ? 48 : 22) : 0)
-            .animation({ duration: Motion.fadeNormal, curve: Curve.EaseOut })
             .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeNormal, curve: Curve.EaseOut }))
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         }, (file: string): string => file)
@@ -1731,6 +1983,7 @@ struct PosterDetailPage {
     .width('100%')
     .height('100%')
     .clip(true)
+    .renderGroup(true)
     .hitTestBehavior(HitTestMode.None)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
@@ -1779,21 +2032,52 @@ struct PosterDetailPage {
     .borderRadius(Tokens.radiusM)
     .clip(true)
     .flexShrink(0)
+    .onAreaChange((_old: Area, area: Area): void => {
+      const h: number = Number(area.height);
+      if (Number.isFinite(h) && h > 0 && Math.abs(h - this.heroPosterHeightVp) >= 1) {
+        this.pendingHeroPosterHeightVp = h;
+        this.scheduleHeroMeasureCommit();
+      }
+    })
   }
 
-  private overviewOverflows(text: string): boolean {
-    if (this.overviewWidth <= 0) return false;
+  private measureOverviewHeightVp(text: string): number {
+    if (this.overviewWidth <= 0) return 0;
     const context = this.getUIContext();
     const size = context.getMeasureUtils().measureTextSize({
-      textContent: text, fontSize: Tokens.fontBody, lineHeight: 22, constraintWidth: this.overviewWidth
+      textContent: text, fontSize: Tokens.fontBody, lineHeight: OVERVIEW_LINE_HEIGHT_VP, constraintWidth: this.overviewWidth
     });
-    return context.px2vp(Number(size.height)) > 66.5;
+    return context.px2vp(Number(size.height));
+  }
+
+  private overviewCollapsedLines(text: string, group: PosterGroup): number {
+    if (this.narrow()) return 3;
+    const posterH: number = this.heroPosterHeightVp > 0
+      ? this.heroPosterHeightVp
+      : (group.kind === 'movie' ? 210 : 252);
+    const headerH: number = this.heroHeaderHeightVp > 0 ? this.heroHeaderHeightVp : 156;
+    const availableVp: number = posterH - headerH - OVERVIEW_GAP_VP;
+    const fitLines: number = Math.max(2, Math.floor(availableVp / OVERVIEW_LINE_HEIGHT_VP));
+    if (this.overviewWidth <= 0) {
+      return fitLines;
+    }
+    if (this.measureOverviewHeightVp(text) <= fitLines * OVERVIEW_LINE_HEIGHT_VP + 0.5) {
+      return fitLines;
+    }
+    return Math.max(2, Math.floor((availableVp - OVERVIEW_TOGGLE_HEIGHT_VP - OVERVIEW_TOGGLE_MARGIN_TOP_VP) / OVERVIEW_LINE_HEIGHT_VP));
+  }
+
+  private overviewOverflows(text: string, group: PosterGroup): boolean {
+    if (this.overviewWidth <= 0) return false;
+    const maxLines: number = this.overviewCollapsedLines(text, group);
+    return this.measureOverviewHeightVp(text) > maxLines * OVERVIEW_LINE_HEIGHT_VP + 0.5;
   }
 
   @Builder
   private heroText(group: PosterGroup) {
       Column({ space: Tokens.space2 }) {
-        Text(this.displayTitle(group))
+        Column({ space: Tokens.space2 }) {
+          Text(this.displayTitle(group))
           .fontSize(this.narrow() ? 26 : 36)
           .fontWeight(FontWeight.Bold)
           .fontColor(DETAIL_TEXT)
@@ -1847,7 +2131,7 @@ struct PosterDetailPage {
               }
               .padding({ left: Tokens.space5, right: Tokens.space5 })
             }
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .height(Tokens.touchMin)
             .backgroundColor(Tokens.accentFill)
             .borderRadius(Tokens.radiusM)
@@ -1878,7 +2162,7 @@ struct PosterDetailPage {
               }
               .padding({ left: Tokens.space4, right: Tokens.space4 })
             }
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .height(Tokens.touchMin)
             .backgroundColor(DETAIL_CHIP_BG)
             .borderRadius(Tokens.radiusM)
@@ -1901,7 +2185,7 @@ struct PosterDetailPage {
               }
               .padding({ left: Tokens.space4, right: Tokens.space3 })
             }
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .height(Tokens.touchMin)
             .backgroundColor(DETAIL_CHIP_BG)
             .borderRadius(Tokens.radiusM)
@@ -1914,7 +2198,7 @@ struct PosterDetailPage {
                   .fontSize(16)
                   .fontColor([DETAIL_TEXT])
               }
-              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .attributeModifier(this.touchFeedback)
               .width(Tokens.touchMin)
               .height(Tokens.touchMin)
               .padding(0)
@@ -1943,7 +2227,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space5, right: Tokens.space5 })
           }
-          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .attributeModifier(this.touchFeedback)
           .height(Tokens.touchMin)
           .backgroundColor(Tokens.accentFill)
           .borderRadius(Tokens.radiusM)
@@ -1965,7 +2249,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space5, right: Tokens.space5 })
           }
-          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .attributeModifier(this.touchFeedback)
           .height(Tokens.touchMin)
           .backgroundColor(Tokens.accentFill)
           .borderRadius(Tokens.radiusM)
@@ -1975,25 +2259,50 @@ struct PosterDetailPage {
             this.triggerPrimaryPlay();
           })
         }
-        if (this.detail !== undefined && this.detail.overview.length > 0) {
-          Text(this.detail.overview)
-            .fontSize(Tokens.fontBody)
-            .fontColor(DETAIL_TEXT_SECONDARY)
-            .lineHeight(22)
-            .maxLines(this.overviewExpanded ? 999 : 3)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .constraintSize({ maxWidth: 560 })
-            .margin({ top: Tokens.space1 })
-            .onAreaChange((_old: Area, area: Area) => { this.overviewWidth = Number(area.width); })
-          if (this.overviewExpanded || this.overviewOverflows(this.detail.overview)) {
-            Button(this.overviewExpanded ? '收起' : '展开')
-              .attributeModifier(new TouchFeedback(this.getUIContext()))
-              .height(Tokens.touchMin).fontSize(Tokens.fontCaption).fontColor(Tokens.accentFill).backgroundColor(Color.Transparent)
-              .onClick((): void => {
-                this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.overviewExpanded = !this.overviewExpanded; });
-              })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .onAreaChange((_old: Area, area: Area): void => {
+          const h: number = Number(area.height);
+          if (Number.isFinite(h) && h > 0 && Math.abs(h - this.heroHeaderHeightVp) >= 1) {
+            this.pendingHeroHeaderHeightVp = h;
+            this.scheduleHeroMeasureCommit();
           }
+        })
+        if (this.detail !== undefined && this.detail.overview.length > 0) {
+          Column({ space: 0 }) {
+            Text(this.detail.overview)
+              .fontSize(Tokens.fontBody)
+              .fontColor(DETAIL_TEXT_SECONDARY)
+              .lineHeight(OVERVIEW_LINE_HEIGHT_VP)
+              .maxLines(this.overviewExpanded ? 999 : this.overviewCollapsedLines(this.detail.overview, group))
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .constraintSize({ maxWidth: 920 })
+              .margin({ top: Tokens.space1 })
+              .onAreaChange((_old: Area, area: Area): void => {
+                const w: number = Number(area.width);
+                if (Number.isFinite(w) && w > 0 && Math.abs(w - this.overviewWidth) >= 1) {
+                  this.pendingOverviewWidth = w;
+                  this.scheduleHeroMeasureCommit();
+                }
+              })
+            if (this.overviewExpanded || this.overviewOverflows(this.detail.overview, group)) {
+              Button(this.overviewExpanded ? '收起' : '展开')
+                .attributeModifier(this.touchFeedback)
+                .height(OVERVIEW_TOGGLE_HEIGHT_VP)
+                .padding({ left: 0, right: Tokens.space3, top: 2, bottom: 2 })
+                .margin({ top: OVERVIEW_TOGGLE_MARGIN_TOP_VP })
+                .fontSize(Tokens.fontCaption)
+                .fontColor(Tokens.accentFill)
+                .backgroundColor(Color.Transparent)
+                .onClick((): void => {
+                  this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.overviewExpanded = !this.overviewExpanded; });
+                })
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
       }
     .width('100%')
@@ -2086,7 +2395,7 @@ struct PosterDetailPage {
       Row({ space: Tokens.space2 }) {
         if (group.seasons.length > 1) {
           Button(this.seasonLabel(group.seasons[this.sheetSeason])).height(Tokens.touchMin)
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .backgroundColor(DETAIL_CARD_BG).fontColor(DETAIL_TEXT).layoutWeight(1)
             .bindMenu(this.sheetSeasonMenu(group), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
         } else {
@@ -2095,7 +2404,7 @@ struct PosterDetailPage {
         }
         if (group.seasons[this.sheetSeason].episodes.length > EPISODE_PAGE_SIZE) {
           Button(episodePageLabel(group.seasons[this.sheetSeason], this.sheetStart)).height(Tokens.touchMin)
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .backgroundColor(DETAIL_CARD_BG).fontColor(DETAIL_TEXT)
             .bindMenu(this.sheetRangeMenu(group.seasons[this.sheetSeason]), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
         }
@@ -2126,7 +2435,7 @@ struct PosterDetailPage {
                   }
                 }.width('100%').alignItems(HorizontalAlign.Start)
               }
-              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .attributeModifier(this.touchFeedback)
               .width('100%').height(SHEET_CARD_HEIGHT).borderRadius(Tokens.radiusM)
               .padding({ left: Tokens.space3, right: Tokens.space3 })
               .backgroundColor(this.locatedEpisodePath === ep.video.relativePath ? Tokens.accentFill : DETAIL_CARD_BG)
@@ -2172,7 +2481,7 @@ struct PosterDetailPage {
           .backgroundColor(DETAIL_SURFACE)
           .borderRadius(Tokens.radiusM)
           .alignItems(VerticalAlign.Center)
-          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .attributeModifier(this.touchFeedback)
           .bindMenu(this.hasSeasonChoices(group) && this.seasonMenuOpen, this.seasonDropdownMenu, {
             placement: Placement.BottomLeft,
             systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel),
@@ -2188,7 +2497,7 @@ struct PosterDetailPage {
             Row({ space: Tokens.space2 }) {
               if (group.seasons.length > 0) {
                 Button('全部剧集')
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .attributeModifier(this.touchFeedback)
                   .height(Tokens.touchMin).fontSize(Tokens.fontCaption).fontColor(DETAIL_TEXT)
                   .backgroundColor(DETAIL_SURFACE).borderRadius(Tokens.radiusM)
                   .onClick((): void => this.showEpisodes(group))
@@ -2219,7 +2528,7 @@ struct PosterDetailPage {
                   }
                   .padding({ left: Tokens.space3, right: Tokens.space3 })
                 }
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .attributeModifier(this.touchFeedback)
                 .height(Tokens.touchMin)
                 .backgroundColor(DETAIL_SURFACE)
                 .borderRadius(Tokens.radiusM)
@@ -2230,7 +2539,7 @@ struct PosterDetailPage {
           } else if (this.canCopyToLocal()) {
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2), cross: LengthMetrics.vp(Tokens.space2) } }) {
               Button(this.isAllCurrentTabSelected(group) ? '取消全选' : '全选本页')
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .attributeModifier(this.touchFeedback)
                 .height(Tokens.touchMin)
                 .fontSize(Tokens.fontCaption)
                 .fontColor(DETAIL_TEXT)
@@ -2252,7 +2561,7 @@ struct PosterDetailPage {
                     .fontColor(Color.White)
                 }
               }
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .attributeModifier(this.touchFeedback)
                 .height(Tokens.touchMin)
                 .backgroundColor(this.selectedCount > 0 ? Tokens.accentFill : DETAIL_SURFACE)
                 .borderRadius(Tokens.radiusM)
@@ -2262,7 +2571,7 @@ struct PosterDetailPage {
                   this.openCopyTargetPicker(Array.from(this.selectedVideos.values()));
                 })
               Button('取消')
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .attributeModifier(this.touchFeedback)
                 .height(Tokens.touchMin)
                 .fontSize(Tokens.fontCaption)
                 .fontColor(DETAIL_TEXT_SECONDARY)
@@ -2278,31 +2587,43 @@ struct PosterDetailPage {
         .width('100%')
         .padding({ left: Tokens.space6, right: Tokens.space6 })
 
-        Scroll(this.episodeScroller) {
-          Row({ space: Tokens.space4 }) {
-            if (this.isTheatricalTabSelected(group)) {
-              ForEach(
-                this.theatricalMovies(group).slice(),
-                (movie: PosterGroup) => {
-                  this.theatricalMovieCard(movie)
-                },
-                (movie: PosterGroup): string => movie.id
-              )
-            } else if (group.seasons[this.selectedSeasonIndex] !== undefined) {
-              ForEach(
-                group.seasons[this.selectedSeasonIndex].episodes.slice(),
-                (ep: PosterEpisode, index: number) => {
-                  this.episodeCard(ep, index)
-                },
-                (ep: PosterEpisode, _index: number): string => ep.video.relativePath
-              )
-            }
+        if (this.isTheatricalTabSelected(group)) {
+          List({ scroller: this.episodeScroller, space: Tokens.space4 }) {
+            LazyForEach(
+              this.theatricalDataSource,
+              (movie: PosterGroup) => {
+                this.theatricalMovieCard(movie)
+              },
+              (movie: PosterGroup): string => movie.id
+            )
           }
-          .padding({ left: Tokens.space6, right: Tokens.space6, bottom: Tokens.space6 })
+          .listDirection(Axis.Horizontal)
+          .cachedCount(3)
+          .contentStartOffset(Tokens.space6)
+          .contentEndOffset(Tokens.space6)
+          .padding({ bottom: Tokens.space6 })
+          .scrollBar(BarState.Off)
+          .width('100%')
+          .height(320)
+        } else if (group.seasons[this.selectedSeasonIndex] !== undefined) {
+          List({ scroller: this.episodeScroller, space: Tokens.space4 }) {
+            LazyForEach(
+              this.episodeDataSource,
+              (ep: PosterEpisode, index: number) => {
+                this.episodeCard(ep, index)
+              },
+              (ep: PosterEpisode, _index: number): string => ep.video.relativePath
+            )
+          }
+          .listDirection(Axis.Horizontal)
+          .cachedCount(3)
+          .contentStartOffset(Tokens.space6)
+          .contentEndOffset(Tokens.space6)
+          .padding({ bottom: Tokens.space6 })
+          .scrollBar(BarState.Off)
+          .width('100%')
+          .height(212)
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
@@ -2360,146 +2681,6 @@ struct PosterDetailPage {
   }
 
   @Builder
-  private msEpisodeCard(ep: MediaServerItem, index: number) {
-    Column({ space: Tokens.space2 }) {
-      Stack({ alignContent: Alignment.BottomStart }) {
-        if (this.msEpisodeThumbPath(ep) !== undefined) {
-          Image(fileUri.getUriFromPath(this.msEpisodeThumbPath(ep) as string))
-            .sourceSize({ width: 440, height: 248 })
-            .draggable(false)
-            .interpolation(ImageInterpolation.High)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Cover)
-        } else {
-          Column() {
-            SymbolGlyph($r('sys.symbol.video_fill'))
-              .fontSize(28)
-              .fontColor([DETAIL_TEXT_SECONDARY])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
-        }
-
-        if (this.selectMode) {
-          Column()
-            .width('100%')
-            .height('100%')
-            .backgroundColor(this.isMsItemSelected(ep.id) ? '#4D2563EB' : '#26000000')
-          Row() {
-            SymbolGlyph(this.isMsItemSelected(ep.id)
-              ? $r('sys.symbol.checkmark_circle_fill')
-              : $r('sys.symbol.circle'))
-              .fontSize(24)
-              .fontColor([this.isMsItemSelected(ep.id) ? Tokens.accentOnDark : '#CCFFFFFF'])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.End)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-        } else if (ep.userData.played) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-              .fontSize(22)
-              .fontColor([Tokens.accentOnDark])
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Start)
-          .alignItems(VerticalAlign.Top)
-          .padding(Tokens.space2)
-          .hitTestBehavior(HitTestMode.None)
-        } else if (this.msProgressRatio(ep) > 0) {
-          Stack({ alignContent: Alignment.Start }) {
-            Row().width('100%').height(3).backgroundColor(DETAIL_PROGRESS_TRACK)
-            Row()
-              .width(`${Math.round(this.msProgressRatio(ep) * 100)}%`)
-              .height(3)
-              .backgroundColor(Tokens.accentOnDark)
-          }
-          .width('100%')
-          .height(3)
-          .hitTestBehavior(HitTestMode.None)
-        }
-
-        if (!this.selectMode && ep.runTimeMs > 0) {
-          Row() {
-            Text(formatPlaybackTime(ep.runTimeMs))
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Color.White)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(6)
-              .backgroundColor('#AA000000')
-          }
-          .width('100%')
-          .justifyContent(FlexAlign.End)
-          .padding({ right: Tokens.space2, bottom: this.msProgressRatio(ep) > 0 ? 7 : Tokens.space2 })
-          .hitTestBehavior(HitTestMode.None)
-        }
-
-        if (!this.selectMode) {
-          Stack({ alignContent: Alignment.Center }) {
-            Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(15).fontColor([Color.White])
-            }
-            .width(30).height(30).borderRadius(15)
-            .backgroundColor('#80000000')
-          }
-          .width(Tokens.touchMin).height(Tokens.touchMin)
-          .position({ right: 0, top: 0 })
-          .accessibilityText('更多操作')
-          .attributeModifier(new TouchFeedback(this.getUIContext()))
-          .bindMenu(this.msItemMenu(ep, (engine: 'avplayer' | 'mpv'): void => {
-            void this.playMediaServerItems(this.msEpisodes, index, engine);
-          }), { systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel) })
-        }
-      }
-      .width(EPISODE_CARD_WIDTH)
-      .aspectRatio(16 / 9)
-      .backgroundColor(DETAIL_SURFACE)
-      .borderRadius(Tokens.radiusM)
-      .clip(true)
-
-      Text(this.msEpisodeCode(ep))
-        .fontSize(Tokens.fontCaption)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(DETAIL_TEXT_SECONDARY)
-        .maxLines(1)
-        .width(EPISODE_CARD_WIDTH)
-
-      Text(ep.name)
-        .fontSize(Tokens.fontBody)
-        .fontColor(this.locatedEpisodePath === ep.id ? Tokens.accentOnDark : DETAIL_TEXT)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(EPISODE_CARD_WIDTH)
-    }
-    .width(EPISODE_CARD_WIDTH)
-    .alignItems(HorizontalAlign.Start)
-    .onAreaChange((): void => {
-      if (this.pendingEpisodePath === ep.id) this.scrollToEpisode(index);
-    })
-    .opacity(this.openingVideoKey === ep.id ? 0.55 : 1)
-    .scale({ x: this.pressedKey === ep.id ? 0.96 : 1, y: this.pressedKey === ep.id ? 0.96 : 1 })
-    .animation({ duration: 120, curve: Curve.EaseOut })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) this.pressedKey = ep.id;
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressedKey = '';
-    })
-    .onClick((): void => {
-      if (this.selectMode) {
-        this.toggleMsItemSelected(ep);
-      } else {
-        void this.playMediaServerItems(this.msEpisodes, index);
-      }
-    })
-  }
-
-  @Builder
   private msSeasonSection() {
     if (this.msSeasons.length > 0 || this.msEpisodesLoading) {
       Column({ space: Tokens.space4 }) {
@@ -2521,7 +2702,7 @@ struct PosterDetailPage {
             .backgroundColor(DETAIL_SURFACE)
             .borderRadius(Tokens.radiusM)
             .alignItems(VerticalAlign.Center)
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .bindMenu(this.msSeasons.length > 1 && this.seasonMenuOpen, this.msSeasonDropdownMenu, {
               placement: Placement.BottomLeft,
               systemMaterial: immersiveMenuMaterial(this.immersiveMaterialEnabled, this.materialLevel),
@@ -2553,7 +2734,7 @@ struct PosterDetailPage {
                 }
                 .padding({ left: Tokens.space3, right: Tokens.space3 })
               }
-              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .attributeModifier(this.touchFeedback)
               .height(Tokens.touchMin)
               .backgroundColor(DETAIL_SURFACE)
               .borderRadius(Tokens.radiusM)
@@ -2562,7 +2743,7 @@ struct PosterDetailPage {
             } else if (this.selectMode && this.canCopyToLocal()) {
               Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(Tokens.space2), cross: LengthMetrics.vp(Tokens.space2) } }) {
                 Button(this.isAllMsEpisodesSelected() ? '取消全选' : '全选本页')
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .attributeModifier(this.touchFeedback)
                   .height(Tokens.touchMin)
                   .fontSize(Tokens.fontCaption)
                   .fontColor(DETAIL_TEXT)
@@ -2584,7 +2765,7 @@ struct PosterDetailPage {
                       .fontColor(Color.White)
                   }
                 }
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .attributeModifier(this.touchFeedback)
                   .height(Tokens.touchMin)
                   .backgroundColor(this.selectedCount > 0 ? Tokens.accentFill : DETAIL_SURFACE)
                   .borderRadius(Tokens.radiusM)
@@ -2594,7 +2775,7 @@ struct PosterDetailPage {
                     this.openMsCopyTargetPicker(Array.from(this.selectedMsItems.values()));
                   })
                 Button('取消')
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .attributeModifier(this.touchFeedback)
                   .height(Tokens.touchMin)
                   .fontSize(Tokens.fontCaption)
                   .fontColor(DETAIL_TEXT_SECONDARY)
@@ -2618,17 +2799,51 @@ struct PosterDetailPage {
           .width('100%')
           .padding({ left: Tokens.space6, right: Tokens.space6, top: Tokens.space4, bottom: Tokens.space4 })
         } else if (this.msEpisodes.length > 0) {
-          Scroll(this.episodeScroller) {
-            Row({ space: Tokens.space4 }) {
-              ForEach(this.msEpisodes.slice(), (ep: MediaServerItem, index: number) => {
-                this.msEpisodeCard(ep, index)
-              }, (ep: MediaServerItem): string => `${ep.id}|${ep.userData.played ? 1 : 0}|${ep.userData.playbackPositionMs}`)
-            }
-            .padding({ left: Tokens.space6, right: Tokens.space6, bottom: Tokens.space6 })
+          List({ scroller: this.episodeScroller, space: Tokens.space4 }) {
+            LazyForEach(this.msEpisodeDataSource, (ep: MediaServerItem, index: number) => {
+              ListItem() {
+                MsEpisodeCardView({
+                  epId: ep.id,
+                  epName: ep.name,
+                  episodeCode: this.msEpisodeCode(ep),
+                  durationText: ep.runTimeMs > 0 ? formatPlaybackTime(ep.runTimeMs) : '',
+                  played: ep.userData.played,
+                  progressRatio: this.msProgressRatio(ep),
+                  thumbPath: this.msEpisodeThumbPath(ep) ?? '',
+                  selectMode: this.selectMode,
+                  selected: this.isMsItemSelected(ep.id),
+                  isLocated: this.locatedEpisodePath === ep.id,
+                  isOpening: this.openingVideoKey === ep.id,
+                  immersiveMaterialEnabled: this.immersiveMaterialEnabled,
+                  materialLevel: this.materialLevel,
+                  onAreaReady: (): void => {
+                    if (this.pendingEpisodePath === ep.id) this.scrollToEpisode(index);
+                  },
+                  onTap: (): void => {
+                    if (this.selectMode) {
+                      this.toggleMsItemSelected(ep);
+                    } else {
+                      void this.playMediaServerItems(this.msEpisodes, index);
+                    }
+                  },
+                  menuBuilder: (): void => {
+                    this.msItemMenu(ep, (engine: 'avplayer' | 'mpv'): void => {
+                      void this.playMediaServerItems(this.msEpisodes, index, engine);
+                    });
+                  }
+                })
+              }
+            }, (ep: MediaServerItem): string =>
+              `${ep.id}|${this.msEpisodeThumbPath(ep) ?? ''}|${this.selectMode ? 1 : 0}|${this.isMsItemSelected(ep.id) ? 1 : 0}|${this.locatedEpisodePath === ep.id ? 1 : 0}|${this.openingVideoKey === ep.id ? 1 : 0}|${ep.userData.played ? 1 : 0}|${Math.round(this.msProgressRatio(ep) * 100)}`)
           }
-          .scrollable(ScrollDirection.Horizontal)
+          .listDirection(Axis.Horizontal)
+          .cachedCount(3)
+          .contentStartOffset(Tokens.space6)
+          .contentEndOffset(Tokens.space6)
+          .padding({ bottom: Tokens.space6 })
           .scrollBar(BarState.Off)
           .width('100%')
+          .height(212)
         }
       }
       .width('100%')
@@ -2668,7 +2883,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space3, right: Tokens.space3 })
           }
-          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .attributeModifier(this.touchFeedback)
           .height(Tokens.touchMin)
           .backgroundColor(DETAIL_CHIP_BG)
           .borderRadius(Tokens.radiusM)
@@ -2681,32 +2896,7 @@ struct PosterDetailPage {
       .alignItems(VerticalAlign.Center)
 
       Column({ space: Tokens.space3 }) {
-        Flex({ wrap: FlexWrap.Wrap }) {
-          if (selectDirectPlaySource(item.mediaSources) !== undefined) {
-            if (this.msResolutionLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) !== undefined) {
-              this.metaChip(this.msResolutionLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) as string)
-            }
-            if (this.msCodecLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) !== undefined) {
-              this.metaChip(this.msCodecLabel(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource) as string)
-            }
-            if ((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).container !== undefined) {
-              this.metaChip(((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).container as string).toUpperCase())
-            }
-            if (formatFileSize((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).size) !== undefined) {
-              this.metaChip(`大小 ${formatFileSize((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).size) as string}`)
-            }
-            if ((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).audioStreams.length > 0) {
-              this.metaChip(`${(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).audioStreams.length} 条音轨`)
-            }
-            if ((selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).subtitleStreams.length > 0) {
-              this.metaChip(`${(selectDirectPlaySource(item.mediaSources) as MediaServerMediaSource).subtitleStreams.length} 条字幕`)
-            }
-          }
-          if (item.runTimeMs > 0) {
-            this.metaChip(`时长 ${formatPlaybackTime(item.runTimeMs)}`)
-          }
-        }
-        .width('100%')
+        this.msMediaSpecChips(item, selectDirectPlaySource(item.mediaSources))
 
         if (this.msProgressText(item) !== undefined) {
           Row({ space: Tokens.space3 }) {
@@ -2742,6 +2932,34 @@ struct PosterDetailPage {
     .width('100%')
     .padding({ left: Tokens.space6, right: Tokens.space6 })
     .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private msMediaSpecChips(item: MediaServerItem, src: MediaServerMediaSource | undefined) {
+    Flex({ wrap: FlexWrap.Wrap }) {
+      if (src !== undefined && this.msResolutionLabel(src) !== undefined) {
+        this.metaChip(this.msResolutionLabel(src) as string)
+      }
+      if (src !== undefined && this.msCodecLabel(src) !== undefined) {
+        this.metaChip(this.msCodecLabel(src) as string)
+      }
+      if (src?.container !== undefined && src.container.length > 0) {
+        this.metaChip(src.container.toUpperCase())
+      }
+      if (src !== undefined && src.size > 0 && formatFileSize(src.size) !== undefined) {
+        this.metaChip(`大小 ${formatFileSize(src.size) as string}`)
+      }
+      if (src !== undefined && src.audioStreams.length > 0) {
+        this.metaChip(`${src.audioStreams.length} 音轨`)
+      }
+      if (src !== undefined && src.subtitleStreams.length > 0) {
+        this.metaChip(`${src.subtitleStreams.length} 字幕`)
+      }
+      if (item.runTimeMs > 0) {
+        this.metaChip(`时长 ${formatPlaybackTime(item.runTimeMs)}`)
+      }
+    }
+    .width('100%')
   }
 
   private movieSizeText(video: VideoEntry): string | undefined {
@@ -2807,7 +3025,7 @@ struct PosterDetailPage {
             }
             .padding({ left: Tokens.space3, right: Tokens.space3 })
           }
-          .attributeModifier(new TouchFeedback(this.getUIContext()))
+          .attributeModifier(this.touchFeedback)
           .height(Tokens.touchMin)
           .backgroundColor(DETAIL_CHIP_BG)
           .borderRadius(Tokens.radiusM)
@@ -2931,14 +3149,25 @@ struct PosterDetailPage {
           .position({ right: Tokens.space5, top: this.topInsetVp + Tokens.space3 })
           .zIndex(2)
         }
-        CopyTransferCapsule({ bottomInset: this.bottomInsetVp, darkGlass: true }).zIndex(3)
+        if (this.payload.isNetwork && this.copyTransfer.active &&
+          this.copyTransfer.ownerKey !== undefined &&
+          this.copyTransfer.ownerKey === this.currentCopyOwnerKey()) {
+          Row() {
+            CopyTransferCapsule({ bottomInset: this.bottomInsetVp, darkGlass: true })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .position({ left: 0, bottom: 0 })
+          .hitTestBehavior(HitTestMode.Transparent)
+          .zIndex(3)
+        }
       } else {
         Column({ space: Tokens.space4 }) {
           Text('无法加载详情')
             .fontSize(Tokens.fontTitle)
             .fontColor(DETAIL_TEXT)
           Button('返回')
-            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .attributeModifier(this.touchFeedback)
             .height(Tokens.touchMin)
             .backgroundColor(Tokens.accentFill)
             .fontColor(Color.White)

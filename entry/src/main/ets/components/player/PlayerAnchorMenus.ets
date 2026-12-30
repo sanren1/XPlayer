@@ -13,6 +13,7 @@ import {
   MediaServerQualityPreset,
   getMediaServerQualityPreset
 } from '../../media/MediaServerCore';
+import { VodStreamCandidate } from '../../media/VodModel';
 import { GlassSurface } from '../GlassSurface';
 import {
   ANIME4K_PRESETS,
@@ -79,6 +80,10 @@ const MENU_LIST_MAX_HEIGHT_VP: number = 360;
 const MENU_HEADER_RESERVE_VP: number = 64;
 const MENU_OPTION_HEIGHT: number = 38;
 const MENU_OPTION_FONT: number = 13;
+const ANIME4K_PRESETS_ROW1: Array<Anime4kPreset> = ANIME4K_PRESETS.slice(0, 2);
+const ANIME4K_PRESETS_ROW2: Array<Anime4kPreset> = ANIME4K_PRESETS.slice(2, 4);
+const AUDIO_EFFECT_PRESETS_ROW1: Array<AudioEffectPreset> = AUDIO_EFFECT_PRESETS.slice(0, 2);
+const AUDIO_EFFECT_PRESETS_ROW2: Array<AudioEffectPreset> = AUDIO_EFFECT_PRESETS.slice(2);
 
 function menuMaxWidth(baseWidth: number, viewportWidthVp: number): number {
   if (viewportWidthVp <= 0) return baseWidth;
@@ -331,7 +336,7 @@ struct PlayerMenuShell {
       }
       .width(menuMaxWidth(this.popupWidth, this.viewportWidthVp))
       .borderRadius(Tokens.radiusL)
-      .shadow({ radius: 36, color: '#66000000', offsetY: 12 })
+      .shadow({ radius: 22, color: '#55000000', offsetY: 8 })
     } else {
       Column() {
         GlassSurface({ radius: Tokens.radiusL, darkGlass: true, inPopup: true }) {
@@ -349,6 +354,7 @@ export struct PlayerSubtitleMenu {
   @Prop viewportHeightVp: number = 0;
   @Prop @Watch('onSubPageChanged') subPage: PlayerMenuSubPage = 'none';
   private hasNavigated: boolean = false;
+  private alive: boolean = false;
   @State private rootCardHeight: number = 0;
   @State private subCardHeight: number = 0;
   @State private activeAnchorOffsetY: number = 0;
@@ -386,6 +392,14 @@ export struct PlayerSubtitleMenu {
   onSwitchToMpv: () => void = () => {};
   onCloseMenu: () => void = () => {};
 
+  aboutToAppear(): void {
+    this.alive = true;
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
+
   onSubPageChanged(): void {
     this.hasNavigated = true;
     if (this.subPage !== 'none') {
@@ -401,7 +415,12 @@ export struct PlayerSubtitleMenu {
     this.rowGlobalY.set(key, globalY);
     const activeKey: string = this.subPage === 'subtitle-online' ? 'subtitle-external' : this.subPage;
     if (activeKey === key && this.rootCardGlobalY > 0) {
-      this.activeAnchorOffsetY = Math.max(0, globalY - this.rootCardGlobalY);
+      const next: number = Math.max(0, globalY - this.rootCardGlobalY);
+      if (Math.abs(next - this.activeAnchorOffsetY) >= 1) {
+        setTimeout((): void => {
+          if (this.alive) this.activeAnchorOffsetY = next;
+        }, 0);
+      }
     }
   }
 
@@ -687,36 +706,15 @@ export struct PlayerSubtitleMenu {
           Scroll() {
             Column({ space: Tokens.space1 }) {
               ForEach(this.filteredOnlineItems(), (item: OnlineSubtitleItem) => {
-                Row({ space: Tokens.space2 }) {
-                  Column({ space: 2 }) {
-                    Text(item.title)
-                      .fontSize(Tokens.fontBody)
-                      .fontColor(this.isOnlineSubApplied(item.id) ? Tokens.accentOnDark : MENU_TEXT)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`${item.languageLabel} · ${item.format.toUpperCase()} · ${item.sourceName}`)
-                      .fontSize(Tokens.fontCaption)
-                      .fontColor(MENU_TEXT_SEC)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-                  if (this.onlineSubLoadingId === item.id) {
-                    LoadingProgress().width(18).height(18).color(Tokens.accentOnDark)
-                  } else if (this.isOnlineSubApplied(item.id)) {
-                    SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(18).fontColor([Tokens.accentOnDark])
-                  }
-                }
-                .width('100%')
-                .constraintSize({ minHeight: Tokens.touchMin })
-                .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
-                .borderRadius(Tokens.radiusM)
-                .backgroundColor(this.isOnlineSubApplied(item.id) ? MENU_ACTIVE_BG : Color.Transparent)
-                .enabled(this.mpvCommandsEnabled && this.onlineSubLoadingId.length === 0)
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
-                .onClick(() => this.onPickOnlineSub(item))
-              }, (item: OnlineSubtitleItem) => `${item.id}-${this.isOnlineSubApplied(item.id) ? 1 : 0}-${this.onlineSubLoadingId === item.id ? 1 : 0}`)
+                OnlineSubtitleOptionRow({
+                  title: item.title,
+                  meta: `${item.languageLabel} · ${item.format.toUpperCase()} · ${item.sourceName}`,
+                  active: this.isOnlineSubApplied(item.id),
+                  loading: this.onlineSubLoadingId === item.id,
+                  isEnabled: this.mpvCommandsEnabled && this.onlineSubLoadingId.length === 0,
+                  onPick: (): void => this.onPickOnlineSub(item)
+                })
+              }, (item: OnlineSubtitleItem): string => item.id)
             }
             .width('100%')
             .padding({ top: Tokens.space1, bottom: Tokens.space2 })
@@ -1093,6 +1091,7 @@ export struct PlayerSubtitleMenu {
             this.subtitleRootBody()
           }
         }
+        .onClick(() => {})
         .onAreaChange((_old: Area, area: Area): void => {
           const h: number = Number(area.height);
           const gy: number = Number(area.globalPosition.y);
@@ -1100,9 +1099,11 @@ export struct PlayerSubtitleMenu {
           if (Number.isFinite(gy)) this.rootCardGlobalY = gy;
         })
       }
-      .width(sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) * 2 + Tokens.space2)
+      .width(sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) * 2 + Tokens.space2 + 48)
+      .padding({ left: 24, right: 24, top: 16, bottom: 30 })
       .justifyContent(FlexAlign.End)
       .alignItems(VerticalAlign.Top)
+      .onClick(() => this.onCloseMenu())
     } else {
       PlayerMenuShell({
         inSheet: this.inSheet,
@@ -1127,6 +1128,7 @@ export struct PlayerAudioMenu {
   @Prop viewportHeightVp: number = 0;
   @Prop @Watch('onSubPageChanged') subPage: PlayerMenuSubPage = 'none';
   private hasNavigated: boolean = false;
+  private alive: boolean = false;
   @State private rootCardHeight: number = 0;
   @State private subCardHeight: number = 0;
   @State private activeAnchorOffsetY: number = 0;
@@ -1144,6 +1146,14 @@ export struct PlayerAudioMenu {
   onOpenSubPage: (page: PlayerMenuSubPage) => void = () => {};
   onStepBack: () => void = () => {};
   onCloseMenu: () => void = () => {};
+
+  aboutToAppear(): void {
+    this.alive = true;
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
 
   onSubPageChanged(): void {
     this.hasNavigated = true;
@@ -1167,7 +1177,12 @@ export struct PlayerAudioMenu {
   private recordRowY(key: string, globalY: number): void {
     this.rowGlobalY.set(key, globalY);
     if (this.subPage === key && this.rootCardGlobalY > 0) {
-      this.activeAnchorOffsetY = Math.max(0, globalY - this.rootCardGlobalY);
+      const next: number = Math.max(0, globalY - this.rootCardGlobalY);
+      if (Math.abs(next - this.activeAnchorOffsetY) >= 1) {
+        setTimeout((): void => {
+          if (this.alive) this.activeAnchorOffsetY = next;
+        }, 0);
+      }
     }
   }
 
@@ -1402,6 +1417,7 @@ export struct PlayerAudioMenu {
             this.audioRootBody()
           }
         }
+        .onClick(() => {})
         .onAreaChange((_old: Area, area: Area): void => {
           const h: number = Number(area.height);
           const gy: number = Number(area.globalPosition.y);
@@ -1409,9 +1425,11 @@ export struct PlayerAudioMenu {
           if (Number.isFinite(gy)) this.rootCardGlobalY = gy;
         })
       }
-      .width(sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) * 2 + Tokens.space2)
+      .width(sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) * 2 + Tokens.space2 + 48)
+      .padding({ left: 24, right: 24, top: 16, bottom: 30 })
       .justifyContent(FlexAlign.End)
       .alignItems(VerticalAlign.Top)
+      .onClick(() => this.onCloseMenu())
     } else {
       PlayerMenuShell({
         inSheet: this.inSheet,
@@ -1547,7 +1565,7 @@ export struct PlayerSpeedMenu {
           menuDivider()
           Scroll() {
             Column({ space: Tokens.space1 }) {
-              ForEach(EXTENDED_PLAYBACK_SPEEDS.slice(), (rate: number) => {
+              ForEach(EXTENDED_PLAYBACK_SPEEDS as Array<number>, (rate: number) => {
                 Row() {
                   Text(formatSpeed(rate))
                     .fontSize(Tokens.fontBody)
@@ -1777,7 +1795,7 @@ export struct PlayerEnhanceMenu {
                 Text('画质超分').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                 Column({ space: Tokens.space2 }) {
                   Row({ space: Tokens.space2 }) {
-                    ForEach(ANIME4K_PRESETS.slice(0, 2), (preset: Anime4kPreset) => {
+                    ForEach(ANIME4K_PRESETS_ROW1, (preset: Anime4kPreset) => {
                       EnhanceOption({
                         label: anime4kLabel(preset),
                         selected: this.anime4kPreset === preset,
@@ -1786,7 +1804,7 @@ export struct PlayerEnhanceMenu {
                     }, (preset: Anime4kPreset) => preset)
                   }.width('100%')
                   Row({ space: Tokens.space2 }) {
-                    ForEach(ANIME4K_PRESETS.slice(2, 4), (preset: Anime4kPreset) => {
+                    ForEach(ANIME4K_PRESETS_ROW2, (preset: Anime4kPreset) => {
                       EnhanceOption({
                         label: anime4kLabel(preset),
                         selected: this.anime4kPreset === preset,
@@ -1800,7 +1818,7 @@ export struct PlayerEnhanceMenu {
               Column({ space: Tokens.space1 }) {
                 Text('去色带').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                 Row({ space: Tokens.space2 }) {
-                  ForEach(DEBAND_MODES.slice(), (mode: DebandMode) => {
+                  ForEach(DEBAND_MODES as Array<DebandMode>, (mode: DebandMode) => {
                     EnhanceOption({
                       label: debandLabel(mode),
                       selected: this.debandMode === mode,
@@ -1846,6 +1864,7 @@ export struct PlayerMoreMenu {
   @Prop viewportHeightVp: number = 0;
   @Prop @Watch('onSubPageChanged') subPage: PlayerMenuSubPage = 'none';
   private hasNavigated: boolean = false;
+  private alive: boolean = false;
   @State private rootCardHeight: number = 0;
   @State private subCardHeight: number = 0;
   @State private activeAnchorOffsetY: number = 0;
@@ -1903,6 +1922,16 @@ export struct PlayerMoreMenu {
   @Prop engineLabel: string = '';
   @Prop mediaServerQuality: MediaServerQuality | undefined = undefined;
   onSelectMediaServerQuality: (quality: MediaServerQuality) => void = () => {};
+  @Prop vodAlternatives: ReadonlyArray<VodStreamCandidate> = [];
+  @Prop vodActiveCandidateId: string = '';
+  onSelectVodCandidate: (candidateId: string) => void = () => {};
+
+  private activeVodRouteLabel(): string {
+    const active: VodStreamCandidate | undefined = this.vodAlternatives.find(
+      (item: VodStreamCandidate): boolean => item.id === this.vodActiveCandidateId
+    );
+    return active?.routeLabel ?? '';
+  }
   onOpenAudio: () => void = () => {};
   onOpenEngine: () => void = () => {};
   @Prop mpvToolsEnabled: boolean = false;
@@ -1930,6 +1959,14 @@ export struct PlayerMoreMenu {
   onStepBack: () => void = () => {};
   onCloseMenu: () => void = () => {};
 
+  aboutToAppear(): void {
+    this.alive = true;
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
+
   onSubPageChanged(): void {
     this.hasNavigated = true;
     if (this.subPage !== 'none') {
@@ -1948,7 +1985,12 @@ export struct PlayerMoreMenu {
   private recordRowY(key: string, globalY: number): void {
     this.rowGlobalY.set(key, globalY);
     if (this.anchorKeyFor(this.subPage) === key && this.rootCardGlobalY > 0) {
-      this.activeAnchorOffsetY = Math.max(0, globalY - this.rootCardGlobalY);
+      const next: number = Math.max(0, globalY - this.rootCardGlobalY);
+      if (Math.abs(next - this.activeAnchorOffsetY) >= 1) {
+        setTimeout((): void => {
+          if (this.alive) this.activeAnchorOffsetY = next;
+        }, 0);
+      }
     }
   }
 
@@ -2157,7 +2199,7 @@ export struct PlayerMoreMenu {
                   Column({ space: Tokens.space2 }) {
                     Text('音效模式').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                     Row({ space: Tokens.space2 }) {
-                      ForEach(AUDIO_EFFECT_PRESETS.slice(0, 2), (preset: AudioEffectPreset) => {
+                      ForEach(AUDIO_EFFECT_PRESETS_ROW1, (preset: AudioEffectPreset) => {
                         Button(audioEffectLabel(preset))
                           .type(ButtonType.Normal)
                           .layoutWeight(1)
@@ -2175,7 +2217,7 @@ export struct PlayerMoreMenu {
                       }, (preset: AudioEffectPreset) => preset)
                     }.width('100%')
                     Row({ space: Tokens.space2 }) {
-                      ForEach(AUDIO_EFFECT_PRESETS.slice(2), (preset: AudioEffectPreset) => {
+                      ForEach(AUDIO_EFFECT_PRESETS_ROW2, (preset: AudioEffectPreset) => {
                         Button(audioEffectLabel(preset))
                           .type(ButtonType.Normal)
                           .layoutWeight(1)
@@ -2196,7 +2238,7 @@ export struct PlayerMoreMenu {
                   Column({ space: Tokens.space1 }) {
                     Text('声道输出').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                     Row({ space: Tokens.space2 }) {
-                      ForEach(AUDIO_CHANNEL_MODES.slice(), (mode: AudioChannelMode) => {
+                      ForEach(AUDIO_CHANNEL_MODES as Array<AudioChannelMode>, (mode: AudioChannelMode) => {
                         Button(audioChannelLabel(mode))
                           .type(ButtonType.Normal)
                           .layoutWeight(1)
@@ -2485,7 +2527,7 @@ export struct PlayerMoreMenu {
                 Column({ space: Tokens.space1 }) {
                   Text('去交错').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).width('100%')
                   Row({ space: Tokens.space2 }) {
-                    ForEach(DEINTERLACE_MODES.slice(), (mode: DeinterlaceMode) => {
+                    ForEach(DEINTERLACE_MODES as Array<DeinterlaceMode>, (mode: DeinterlaceMode) => {
                       Button(deinterlaceLabel(mode))
                         .type(ButtonType.Normal)
                         .layoutWeight(1)
@@ -2541,7 +2583,7 @@ export struct PlayerMoreMenu {
             menuDivider()
             Scroll() {
               Column({ space: Tokens.space1 }) {
-                ForEach(MEDIA_SERVER_QUALITY_PRESETS.slice(), (preset: MediaServerQualityPreset) => {
+                ForEach(MEDIA_SERVER_QUALITY_PRESETS as Array<MediaServerQualityPreset>, (preset: MediaServerQualityPreset) => {
                   Row({ space: Tokens.space2 }) {
                     Text(preset.label)
                       .fontSize(Tokens.fontBody)
@@ -2560,6 +2602,28 @@ export struct PlayerMoreMenu {
                   .attributeModifier(new TouchFeedback(this.getUIContext()))
                   .onClick(() => this.onSelectMediaServerQuality(preset.id))
                 }, (preset: MediaServerQualityPreset) => preset.id)
+              }.width('100%')
+            }
+            .width('100%')
+            .constraintSize(this.inSheet ? {} : { maxHeight: menuBodyMaxHeight(MENU_LIST_MAX_HEIGHT_VP, this.viewportHeightVp) })
+            .scrollBar(BarState.Auto)
+          }
+          .width('100%').padding({ bottom: Tokens.space2 })
+          .transition(this.useSidePanel() ? sideSubContentTransition() : subPageTransition())
+        } else if (this.subPage === 'more-vod-route') {
+          Column({ space: Tokens.space1 }) {
+            menuHeader('切换线路', !this.useSidePanel(), () => this.onStepBack(), this.getUIContext())
+            menuDivider()
+            Scroll() {
+              Column({ space: Tokens.space1 }) {
+                ForEach(this.vodAlternatives.slice(), (candidate: VodStreamCandidate) => {
+                  VodRouteOptionRow({
+                    routeLabel: candidate.routeLabel,
+                    sourceName: candidate.sourceName,
+                    active: this.vodActiveCandidateId === candidate.id,
+                    onSelect: (): void => this.onSelectVodCandidate(candidate.id)
+                  })
+                }, (candidate: VodStreamCandidate) => candidate.id)
               }.width('100%')
             }
             .width('100%')
@@ -2799,6 +2863,12 @@ export struct PlayerMoreMenu {
                     this.useSidePanel() && this.subPage === 'more-quality',
                     (y: number): void => this.recordRowY('more-quality', y))
                 }
+                if (this.vodAlternatives.length >= 2) {
+                  subPageEntry('切换线路', this.activeVodRouteLabel(),
+                    () => this.handleSideEntryTap('more-vod-route', this.subPage === 'more-vod-route'), this.getUIContext(),
+                    this.useSidePanel() && this.subPage === 'more-vod-route',
+                    (y: number): void => this.recordRowY('more-vod-route', y))
+                }
                 if (this.showCompactControls) {
                   subPageEntry('音轨', this.audioBadge, () => this.onOpenAudio(), this.getUIContext())
                   subPageEntry('播放引擎', this.engineLabel, () => this.onOpenEngine(), this.getUIContext())
@@ -2890,6 +2960,7 @@ export struct PlayerMoreMenu {
             this.moreRootBody()
           }
         }
+        .onClick(() => {})
         .onAreaChange((_old: Area, area: Area): void => {
           const h: number = Number(area.height);
           const gy: number = Number(area.globalPosition.y);
@@ -2897,9 +2968,11 @@ export struct PlayerMoreMenu {
           if (Number.isFinite(gy)) this.rootCardGlobalY = gy;
         })
       }
-      .width(sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) * 2 + Tokens.space2)
+      .width(sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) * 2 + Tokens.space2 + 48)
+      .padding({ left: 24, right: 24, top: 16, bottom: 30 })
       .justifyContent(FlexAlign.End)
       .alignItems(VerticalAlign.Top)
+      .onClick(() => this.onCloseMenu())
     } else {
       PlayerMenuShell({
         inSheet: this.inSheet,
@@ -2914,5 +2987,97 @@ export struct PlayerMoreMenu {
         }
       }
     }
+  }
+}
+
+@Component
+struct OnlineSubtitleOptionRow {
+  @Prop title: string = '';
+  @Prop meta: string = '';
+  @Prop active: boolean = false;
+  @Prop loading: boolean = false;
+  @Prop isEnabled: boolean = true;
+  onPick: () => void = () => {};
+  private touchFeedback?: TouchFeedback;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  build() {
+    Row({ space: Tokens.space2 }) {
+      Column({ space: 2 }) {
+        Text(this.title)
+          .fontSize(Tokens.fontBody)
+          .fontColor(this.active ? Tokens.accentOnDark : MENU_TEXT)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.meta)
+          .fontSize(Tokens.fontCaption)
+          .fontColor(MENU_TEXT_SEC)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      if (this.loading) {
+        LoadingProgress().width(18).height(18).color(Tokens.accentOnDark)
+      } else if (this.active) {
+        SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(18).fontColor([Tokens.accentOnDark])
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: Tokens.touchMin })
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .borderRadius(Tokens.radiusM)
+    .backgroundColor(this.active ? MENU_ACTIVE_BG : Color.Transparent)
+    .enabled(this.isEnabled)
+    .attributeModifier(this.touchFeedback)
+    .onClick((): void => this.onPick())
+  }
+}
+
+@Component
+struct VodRouteOptionRow {
+  @Prop routeLabel: string = '';
+  @Prop sourceName: string = '';
+  @Prop active: boolean = false;
+  onSelect: () => void = () => {};
+  private touchFeedback?: TouchFeedback;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
+
+  build() {
+    Row({ space: Tokens.space2 }) {
+      Column({ space: 2 }) {
+        Text(this.routeLabel)
+          .fontSize(Tokens.fontBody)
+          .fontColor(this.active ? Tokens.accentOnDark : MENU_TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.sourceName.length > 0 && this.sourceName !== this.routeLabel) {
+          Text(this.sourceName)
+            .fontSize(Tokens.fontCaption)
+            .fontColor('#99FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      if (this.active) {
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: Tokens.touchMin })
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .borderRadius(Tokens.radiusM)
+    .backgroundColor(this.active ? MENU_ACTIVE_BG : Color.Transparent)
+    .accessibilitySelected(this.active)
+    .attributeModifier(this.touchFeedback)
+    .onClick((): void => this.onSelect())
   }
 }

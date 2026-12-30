@@ -27,9 +27,15 @@ export struct SheetDialog {
   @Prop primaryTone: 'accent' | 'danger' = 'accent';
   @Prop primaryEnabled: boolean = true;
   @Prop panelMotion: boolean = false;
+  @Prop compact: boolean = false;
   @Prop maxPanelWidth: number = 460;
   onPrimary: () => void = () => {};
   onClose: () => void = () => {};
+  private touchFeedback?: TouchFeedback;
+
+  aboutToAppear(): void {
+    this.touchFeedback = new TouchFeedback(this.getUIContext());
+  }
 
   @Builder
   private emptyContent() {
@@ -68,12 +74,12 @@ export struct SheetDialog {
             Row({ space: Tokens.space2 }) {
               if (this.secondaryLabel.length > 0) {
                 Button(this.secondaryLabel).layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontBody)
-                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .attributeModifier(this.touchFeedback)
                   .backgroundColor(Tokens.accentSoft).fontColor(Tokens.accent)
                   .enabled(this.primaryEnabled).onClick((): void => this.onSecondary())
               }
               Button(this.primaryLabel).layoutWeight(1).height(Tokens.touchMin).fontSize(Tokens.fontBody)
-                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .attributeModifier(this.touchFeedback)
                 .fontWeight(FontWeight.Medium).fontColor(Color.White)
                 .backgroundColor(this.primaryTone === 'danger' ? Tokens.dangerFill : Tokens.accentFill)
                 .enabled(this.primaryEnabled).onClick((): void => this.onPrimary())
@@ -84,6 +90,6 @@ export struct SheetDialog {
     }
     .width('92%')
     .constraintSize({ maxWidth: this.maxPanelWidth, maxHeight: '80%' })
-    .transition(dialogTransition(this.panelMotion))
+    .transition(dialogTransition(this.panelMotion, this.compact))
   }
 }

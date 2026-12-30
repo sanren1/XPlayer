@@ -12,6 +12,7 @@ import {
 import { MediaItem } from '../../media/MediaItem';
 import { OnlineSubtitleItem, OnlineSubtitleLangFilter } from '../../media/OnlineSubtitleModel';
 import type { MediaServerQuality } from '../../media/MediaServerCore';
+import type { VodStreamCandidate } from '../../media/VodModel';
 import type {
   Anime4kPreset,
   AudioChannelMode,
@@ -33,6 +34,15 @@ import type { IntroOutro } from '../../data/IntroOutroModel';
 import { PlayerAudioMenu, PlayerEngineMenu, PlayerEnhanceMenu, PlayerMoreMenu, PlayerOrientationMenu, PlayerPlaylistMenu, PlayerSpeedMenu, PlayerSubtitleMenu } from './PlayerAnchorMenus';
 import { initialWidthVp } from '../home/HomeEntries';
 
+@Observed
+export class PlaybackClockState {
+  positionMs: number = 0;
+  bufferedMs: number = 0;
+  durationMs: number = 0;
+  previewPositionMs: number = -1;
+  isSeeking: boolean = false;
+}
+
 const SCRIM_TOP_EDGE: ResourceColor = '#AD06090F';
 const SCRIM_TOP_MID: ResourceColor = '#7306090F';
 const SCRIM_TOP_SOFT: ResourceColor = '#2906090F';
@@ -48,6 +58,8 @@ struct PlayerHudSurface {
   radius: number = Tokens.radiusL;
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
+  private cachedMatKey: string = '';
+  private cachedMat: SystemUiMaterial | undefined = undefined;
 
   @Builder
   private emptyContent() {}
@@ -55,8 +67,14 @@ struct PlayerHudSurface {
   @BuilderParam content: () => void = this.emptyContent;
 
   private material(): SystemUiMaterial | undefined {
-    if (!canUseMaterial(this.materialEnabled, this.materialLevel)) return undefined;
-    return immersiveMaterial(uiMaterial.ImmersiveStyle.THICK, '#CC141A24');
+    const key: string = `${this.materialEnabled ? 1 : 0}:${this.materialLevel}`;
+    if (key !== this.cachedMatKey) {
+      this.cachedMatKey = key;
+      this.cachedMat = canUseMaterial(this.materialEnabled, this.materialLevel)
+        ? immersiveMaterial(uiMaterial.ImmersiveStyle.THICK, '#CC141A24')
+        : undefined;
+    }
+    return this.cachedMat;
   }
 
   build() {
@@ -183,6 +201,10 @@ export struct PlayerOverlay {
   @Prop liveSystemVolumePercent: number | undefined = undefined;
   @State private zoomHudVisible: boolean = false;
   private zoomHudTimer: number = -1;
+  private zoomHudHideAtMs: number = 0;
+  private cachedPopupEffectKey: string = '';
+  private cachedPopupEffect: BackgroundEffectOptions | undefined = undefined;
+  @ObjectLink clock: PlaybackClockState;
   @Prop canPrev: boolean = false;
   @Prop canNext: boolean = false;
   @Prop pipSupported: boolean = false;
@@ -211,6 +233,8 @@ export struct PlayerOverlay {
   @Prop decodeText: string = '';
   @Prop decodeMode: DecodeMode = 'auto';
   @Prop mediaServerQuality: MediaServerQuality | undefined = undefined;
+  @Prop vodAlternatives: ReadonlyArray<VodStreamCandidate> = [];
+  @Prop vodActiveCandidateId: string = '';
   @Prop anime4kPreset: Anime4kPreset = 'off';
   @Prop debandMode: DebandMode = 'off';
   @Prop toneMappingMode: ToneMappingMode = 'auto';
@@ -268,6 +292,7 @@ export struct PlayerOverlay {
   onSelectEngine: (id: 'avplayer' | 'mpv') => void = () => {};
   onSelectDecodeMode: (mode: DecodeMode) => void = () => {};
   onSelectMediaServerQuality: (quality: MediaServerQuality) => void = () => {};
+  onSelectVodCandidate: (candidateId: string) => void = () => {};
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
   onSelectDeband: (mode: DebandMode) => void = () => {};
   onSelectToneMapping: (mode: ToneMappingMode) => void = () => {};
@@ -345,12 +370,10 @@ export struct PlayerOverlay {
   }
 
   private currentPositionMs(): number {
+    if (this.clock.previewPositionMs >= 0) return this.clock.previewPositionMs;
+    if (this.clock.positionMs > 0 || this.clock.durationMs > 0) return this.clock.positionMs;
     if (this.snapshot === undefined) return 0;
     return this.snapshot.previewPositionMs ?? this.snapshot.positionMs;
-  }
-
-  private durationMs(): number {
-    return this.snapshot?.durationMs ?? 0;
   }
 
   private rateText(): string {
@@ -386,18 +409,14 @@ export struct PlayerOverlay {
   }
 
   private thumbBgColor(): ResourceColor {
-    if (this.isThumbSnapped()) return '#CCFFFFFF';
-    return this.isThumbSeeking() ? '#A6FFFFFF' : '#FFFFFF';
+    if (this.isThumbSnapped()) return '#F0FFFFFF';
+    return this.isThumbSeeking() ? '#E0FFFFFF' : '#FFFFFF';
   }
 
   private thumbBorder(): BorderOptions {
     if (this.isThumbSnapped()) return { width: 0.5, color: '#66FFFFFF' };
     if (this.isThumbSeeking()) return { width: 0.5, color: '#4DFFFFFF' };
     return { width: 0, color: Color.Transparent };
-  }
-
-  private thumbBackdropBlur(): number {
-    return this.isThumbSnapped() || this.isThumbSeeking() ? 8 : 0;
   }
 
   private thumbShadow(): ShadowOptions {
@@ -408,12 +427,6 @@ export struct PlayerOverlay {
       return { radius: 6, color: '#3D000000', offsetX: 0, offsetY: 1 };
     }
     return { radius: 5, color: '#38000000', offsetX: 0, offsetY: 1 };
-  }
-
-  private displayRatio(): number {
-    const dur: number = this.durationMs();
-    if (dur <= 0) return 0;
-    return Math.max(0, Math.min(1, this.currentPositionMs() / dur));
   }
 
   /** Clean, bold, bare icon-only player control button (no circular backdrop). */
@@ -668,6 +681,9 @@ export struct PlayerOverlay {
       engineLabel: this.snapshot?.engineId === 'mpv' ? 'MPV' : (this.snapshot?.engineId === 'avplayer' ? 'AVPlayer' : ''),
       mediaServerQuality: this.mediaServerQuality,
       onSelectMediaServerQuality: (q: MediaServerQuality) => this.onSelectMediaServerQuality(q),
+      vodAlternatives: this.vodAlternatives,
+      vodActiveCandidateId: this.vodActiveCandidateId,
+      onSelectVodCandidate: (candidateId: string) => this.onSelectVodCandidate(candidateId),
       onOpenAudio: () => this.onToggleMenu('audio'),
       onOpenEngine: () => this.onToggleMenu('engine'),
       mpvToolsEnabled: this.mpvToolsEnabled,
@@ -719,11 +735,31 @@ export struct PlayerOverlay {
 
   // Visible while the scale changes (pinch) and for 1.5 s after the last change.
   onZoomChanged(): void {
-    clearTimeout(this.zoomHudTimer);
-    this.zoomHudVisible = true;
+    this.zoomHudHideAtMs = Date.now() + 1500;
+    if (!this.zoomHudVisible) this.zoomHudVisible = true;
+    if (this.zoomHudTimer === -1) {
+      this.zoomHudTimer = setTimeout((): void => {
+        const left: number = this.zoomHudHideAtMs - Date.now();
+        if (left > 40) {
+          this.scheduleZoomHudHide(left);
+          return;
+        }
+        this.zoomHudTimer = -1;
+        this.getUIContext().animateTo({ duration: Motion.fadeNormal }, (): void => { this.zoomHudVisible = false; });
+      }, 1500);
+    }
+  }
+
+  private scheduleZoomHudHide(delayMs: number): void {
     this.zoomHudTimer = setTimeout((): void => {
+      const left: number = this.zoomHudHideAtMs - Date.now();
+      if (left > 40) {
+        this.scheduleZoomHudHide(left);
+        return;
+      }
+      this.zoomHudTimer = -1;
       this.getUIContext().animateTo({ duration: Motion.fadeNormal }, (): void => { this.zoomHudVisible = false; });
-    }, 1500);
+    }, Math.max(50, delayMs));
   }
 
   // Every cancel path (back, prev/next, replay, seek, play/pause, page hide, engine switch) drops ended or autoNext.
@@ -767,9 +803,17 @@ export struct PlayerOverlay {
   aboutToDisappear(): void { clearTimeout(this.zoomHudTimer); clearTimeout(this.osdSnapTimer); clearTimeout(this.thumbAnimTimer); clearInterval(this.autoNextTimer); }
 
   private popupEffect(): BackgroundEffectOptions | undefined {
-    if (!canUseMaterial(this.materialEnabled, this.materialLevel)) return undefined;
-    const radius: number = this.materialLevel === 'exquisite' ? 40 : (this.materialLevel === 'gentle' ? 28 : 34);
-    return { radius, saturation: 1.25, brightness: 0.62, color: '#6B10141C' };
+    const key: string = `${this.materialEnabled ? 1 : 0}:${this.materialLevel}`;
+    if (key !== this.cachedPopupEffectKey) {
+      this.cachedPopupEffectKey = key;
+      if (!canUseMaterial(this.materialEnabled, this.materialLevel)) {
+        this.cachedPopupEffect = undefined;
+      } else {
+        const radius: number = this.materialLevel === 'exquisite' ? 40 : (this.materialLevel === 'gentle' ? 28 : 34);
+        this.cachedPopupEffect = { radius, saturation: 1.25, brightness: 0.62, color: '#6B10141C' };
+      }
+    }
+    return this.cachedPopupEffect;
   }
 
   private popupBgColor(): ResourceColor {
@@ -1462,183 +1506,17 @@ export struct PlayerOverlay {
               .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
               .hitTestBehavior(HitTestMode.None)
             }
-            Row({ space: this.isNarrowPhone() ? Tokens.space2 : Tokens.space3 }) {
-              Text(formatPlaybackTime(this.currentPositionMs()))
-                .fontSize(Tokens.fontCaption)
-                .fontColor(Color.White)
-                .fontFeature("'tnum' 1")
-                .maxLines(1)
-                .constraintSize({ minWidth: this.isNarrowPhone() ? 42 : 56 })
-              Stack({ alignContent: Alignment.Center }) {
-                Stack({ alignContent: Alignment.Start }) {
-                  Row()
-                    .width('100%')
-                    .height(this.snapshot?.isSeeking ? 6 : 4)
-                    .borderRadius(3)
-                    .backgroundColor('#33FFFFFF')
-                  if (this.durationMs() > 0 && this.bufferedMs > this.currentPositionMs()) {
-                    Row()
-                      .height(this.snapshot?.isSeeking ? 6 : 4)
-                      .borderRadius(3)
-                      .backgroundColor('#85D4E6FF')
-                      .width(`${Math.min(100, (this.bufferedMs / this.durationMs()) * 100)}%`)
-                  }
-                  Row()
-                    .width(`${this.displayRatio() * 100}%`)
-                    .height(this.snapshot?.isSeeking ? 6 : 4)
-                    .borderRadius(3)
-                    .backgroundColor(Tokens.accentOnDark)
-                    .animation(this.thumbSnapAnimating ? { curve: Motion.springQuick } : { duration: 0 })
-                }
-                .width('100%')
-                .height(16)
-                .padding({ left: 8, right: 8 })
-                .hitTestBehavior(HitTestMode.None)
-                if (this.durationMs() > 0 && this.abLoopA >= 0 && this.abLoopB >= 0) {
-                  Stack({ alignContent: Alignment.Start }) {
-                    Row()
-                      .height(5)
-                      .borderRadius(2.5)
-                      .backgroundColor('#F8CC62')
-                      .width(`${Math.max(0.5, ((abLoopRange(this.abLoopA, this.abLoopB)?.bMs ?? this.abLoopA) - (abLoopRange(this.abLoopA, this.abLoopB)?.aMs ?? this.abLoopA)) / this.durationMs() * 100)}%`)
-                      .position({
-                        left: `${(abLoopRange(this.abLoopA, this.abLoopB)?.aMs ?? this.abLoopA) / this.durationMs() * 100}%`,
-                        top: '50%'
-                      })
-                      .translate({ y: -2.5 })
-                  }
-                  .width('100%')
-                  .height(16)
-                  .padding({ left: 8, right: 8 })
-                  .hitTestBehavior(HitTestMode.None)
-                }
-                if (this.durationMs() > 0 && this.chapters.length > 0) {
-                  Stack({ alignContent: Alignment.Start }) {
-                    ForEach(this.chapters as Array<PlayerChapter>, (chapter: PlayerChapter) => {
-                      if (chapter.timeMs > 0 && chapter.timeMs < this.durationMs()) {
-                        Column()
-                          .width(this.isChapterHighlighted(chapter) ? 3 : 2)
-                          .height(this.isChapterHighlighted(chapter) ? 12 : 8)
-                          .borderRadius(1.5)
-                          .backgroundColor(this.isChapterSnapped(chapter) || this.isChapterHighlighted(chapter) ? Tokens.accentOnDark : '#DDFFFFFF')
-                          .scale({
-                            x: this.isChapterSnapped(chapter) ? 1.5 : 1,
-                            y: this.isChapterSnapped(chapter) ? 1.6 : 1
-                          })
-                          .animation({ curve: Motion.springQuick })
-                          .position({ left: `${(chapter.timeMs / this.durationMs()) * 100}%`, top: '50%' })
-                          .translate({
-                            x: this.isChapterHighlighted(chapter) ? -1.5 : -1,
-                            y: this.isChapterHighlighted(chapter) ? -6 : -4
-                          })
-                      }
-                    }, (chapter: PlayerChapter) => `tick-${chapter.index}-${chapter.timeMs}`)
-                  }
-                  .width('100%')
-                  .height(16)
-                  .padding({ left: 8, right: 8 })
-                  .hitTestBehavior(HitTestMode.None)
-                }
-                Stack({ alignContent: Alignment.Start }) {
-                  Stack({ alignContent: Alignment.Center }) {
-                    Row()
-                      .width(this.thumbWidthVp())
-                      .height(this.thumbHeightVp())
-                      .borderRadius(this.thumbHeightVp() / 2)
-                      .backgroundColor(this.thumbBgColor())
-                      .border(this.thumbBorder())
-                      .backdropBlur(this.thumbBackdropBlur())
-                      .shadow(this.thumbShadow())
-                      .animation({ curve: Motion.springQuick })
-                  }
-                  .width(24)
-                  .height(24)
-                  .position({ left: `${this.displayRatio() * 100}%`, top: '50%' })
-                  .translate({ x: -12 + this.magnetPullVp, y: -12 })
-                  .animation(this.thumbSnapAnimating ? { curve: Motion.springQuick } : { duration: 0 })
-                }
-                .width('100%')
-                .height(16)
-                .padding({ left: 8, right: 8 })
-                .hitTestBehavior(HitTestMode.None)
-              }
-              .layoutWeight(1)
-              .height(32)
-              .onAreaChange((_old: Area, next: Area): void => {
-                const w: number = Number(next.width);
-                if (Number.isFinite(w) && w > 0) this.sliderWidthVp = w;
-              })
-              .onTouch((event: TouchEvent): void => {
-                const durationMs: number = this.durationMs();
-                if (event.type === TouchType.Down) {
-                  if (this.activeTouchId !== undefined) return;
-                  if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
-                  const touch: TouchObject | undefined = event.changedTouches.length > 0
-                    ? event.changedTouches[0]
-                    : (event.touches.length > 0 ? event.touches[0] : undefined);
-                  if (touch === undefined) return;
-                  event.stopPropagation();
-                  this.activeTouchId = touch.id;
-                  this.touchDownX = touch.x;
-                  this.touchMoved = false;
-                  const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
-                  const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
-                  const rawMs: number = (localX / effectiveWidth) * durationMs;
-                  this.onSliderChange(rawMs, SliderChangeMode.Begin, this.sliderWidthVp);
-                } else if (event.type === TouchType.Move) {
-                  if (this.activeTouchId === undefined) return;
-                  const touch: TouchObject | undefined = event.touches.find((t: TouchObject): boolean => t.id === this.activeTouchId);
-                  if (touch === undefined) return;
-                  if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
-                  event.stopPropagation();
-                  const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
-                  const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
-                  const rawMs: number = (localX / effectiveWidth) * durationMs;
-                  if (Math.abs(touch.x - this.touchDownX) >= 4) {
-                    this.touchMoved = true;
-                  }
-                  this.onSliderChange(rawMs, SliderChangeMode.Moving, this.sliderWidthVp);
-                  if (this.snappedChapterIndex >= 0) {
-                    const snappedX: number = (this.currentPositionMs() / durationMs) * effectiveWidth;
-                    this.magnetPullVp = Math.max(-3.5, Math.min(3.5, (localX - snappedX) * 0.16));
-                  } else {
-                    this.magnetPullVp = 0;
-                  }
-                } else if (event.type === TouchType.Up) {
-                  if (this.activeTouchId === undefined) return;
-                  const touch: TouchObject | undefined = event.changedTouches.find((t: TouchObject): boolean => t.id === this.activeTouchId);
-                  if (touch === undefined) return;
-                  event.stopPropagation();
-                  this.activeTouchId = undefined;
-                  this.magnetPullVp = 0;
-                  if (durationMs <= 0 || this.sliderWidthVp <= 16) {
-                    this.onSliderCancel();
-                    return;
-                  }
-                  const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
-                  const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
-                  const rawMs: number = (localX / effectiveWidth) * durationMs;
-                  this.onSliderChange(rawMs, this.touchMoved ? SliderChangeMode.End : SliderChangeMode.Click, this.sliderWidthVp);
-                } else if (event.type === TouchType.Cancel) {
-                  if (this.activeTouchId === undefined) return;
-                  const matchesActive: boolean = event.changedTouches.length === 0 ||
-                    event.changedTouches.some((t: TouchObject): boolean => t.id === this.activeTouchId);
-                  if (!matchesActive) return;
-                  event.stopPropagation();
-                  this.activeTouchId = undefined;
-                  this.magnetPullVp = 0;
-                  this.onSliderCancel();
-                }
-              })
-              Text(this.durationMs() > 0 ? formatPlaybackTime(this.durationMs()) : '--:--')
-                .fontSize(Tokens.fontCaption)
-                .fontColor(Color.White)
-                .fontFeature("'tnum' 1")
-                .maxLines(1)
-                .constraintSize({ minWidth: this.isNarrowPhone() ? 42 : 56 })
-                .textAlign(TextAlign.End)
-            }
-            .width('100%')
+            PlayerSeekBarRow({
+              clock: this.clock,
+              narrowPhone: this.isNarrowPhone(),
+              abLoopA: this.abLoopA,
+              abLoopB: this.abLoopB,
+              chapters: this.chapters,
+              snappedChapterIndex: this.snappedChapterIndex,
+              thumbSnapAnimating: this.thumbSnapAnimating,
+              onSliderChange: this.onSliderChange,
+              onSliderCancel: this.onSliderCancel
+            })
 
             Row() {
               // Left tools: Speed (always visible) + Orientation (wide) + Playlist
@@ -1824,7 +1702,6 @@ export struct PlayerOverlay {
         .enabled(this.isVisible())
         .opacity(this.isVisible() ? 1 : 0)
         .translate({ y: this.isVisible() ? 0 : 16 })
-        .renderGroup(true)
         .animation({ duration: Motion.fadeNormal, curve: Curve.EaseOut })
         .hitTestBehavior(this.isVisible() ? HitTestMode.Transparent : HitTestMode.None)
       }
@@ -1846,5 +1723,260 @@ export struct PlayerOverlay {
       this.heightVp = Number(area.height);
     })
     .hitTestBehavior(HitTestMode.Transparent)
+  }
+}
+
+@Component
+struct PlayerSeekBarRow {
+  @ObjectLink clock: PlaybackClockState;
+  @Prop narrowPhone: boolean = false;
+  @Prop abLoopA: number = -1;
+  @Prop abLoopB: number = -1;
+  @Prop chapters: ReadonlyArray<PlayerChapter> = [];
+  @Prop snappedChapterIndex: number = -1;
+  @Prop thumbSnapAnimating: boolean = false;
+  onSliderChange: (positionMs: number, mode: SliderChangeMode, trackWidthVp: number) => void = () => {};
+  onSliderCancel: () => void = () => {};
+  private sliderWidthVp: number = 0;
+  private activeTouchId: number | undefined = undefined;
+  private touchDownX: number = 0;
+  private touchMoved: boolean = false;
+  @State private magnetPullVp: number = 0;
+
+  private currentPosMs(): number {
+    return this.clock.previewPositionMs >= 0 ? this.clock.previewPositionMs : this.clock.positionMs;
+  }
+
+  private durMs(): number {
+    return this.clock.durationMs;
+  }
+
+  private displayRatio(): number {
+    const dur: number = this.durMs();
+    if (dur <= 0) return 0;
+    return Math.max(0, Math.min(1, this.currentPosMs() / dur));
+  }
+
+  private isChapterSnapped(chapter: PlayerChapter): boolean {
+    return this.snappedChapterIndex === chapter.index;
+  }
+
+  private isChapterHighlighted(chapter: PlayerChapter): boolean {
+    if (!this.clock.isSeeking) return false;
+    const pos: number = this.currentPosMs();
+    return pos === chapter.timeMs || activeChapterIndex(this.chapters, pos) === chapter.index;
+  }
+
+  private isThumbSnapped(): boolean {
+    return this.snappedChapterIndex >= 0;
+  }
+
+  private thumbWidthVp(): number {
+    if (this.isThumbSnapped()) return 17;
+    return this.clock.isSeeking ? 22 : 14;
+  }
+
+  private thumbHeightVp(): number {
+    return this.isThumbSnapped() ? 17 : 14;
+  }
+
+  private thumbBgColor(): ResourceColor {
+    if (this.isThumbSnapped()) return '#F0FFFFFF';
+    return this.clock.isSeeking ? '#E0FFFFFF' : '#FFFFFF';
+  }
+
+  private thumbBorder(): BorderOptions {
+    if (this.isThumbSnapped()) return { width: 0.5, color: '#66FFFFFF' };
+    if (this.clock.isSeeking) return { width: 0.5, color: '#4DFFFFFF' };
+    return { width: 0, color: Color.Transparent };
+  }
+
+  private thumbShadow(): ShadowOptions {
+    if (this.isThumbSnapped()) {
+      return { radius: 10, color: '#665CA8FF', offsetX: 0, offsetY: 0 };
+    }
+    if (this.clock.isSeeking) {
+      return { radius: 6, color: '#3D000000', offsetX: 0, offsetY: 1 };
+    }
+    return { radius: 5, color: '#38000000', offsetX: 0, offsetY: 1 };
+  }
+
+  build() {
+    Row({ space: this.narrowPhone ? Tokens.space2 : Tokens.space3 }) {
+      Text(formatPlaybackTime(this.currentPosMs()))
+        .fontSize(Tokens.fontCaption)
+        .fontColor(Color.White)
+        .fontFeature("'tnum' 1")
+        .maxLines(1)
+        .constraintSize({ minWidth: this.narrowPhone ? 42 : 56 })
+      Stack({ alignContent: Alignment.Center }) {
+        Stack({ alignContent: Alignment.Start }) {
+          Row()
+            .width('100%')
+            .height(this.clock.isSeeking ? 6 : 4)
+            .borderRadius(3)
+            .backgroundColor('#33FFFFFF')
+          if (this.durMs() > 0 && this.clock.bufferedMs > this.currentPosMs()) {
+            Row()
+              .height(this.clock.isSeeking ? 6 : 4)
+              .borderRadius(3)
+              .backgroundColor('#85D4E6FF')
+              .width(`${Math.min(100, (this.clock.bufferedMs / this.durMs()) * 100)}%`)
+          }
+          Row()
+            .width(`${this.displayRatio() * 100}%`)
+            .height(this.clock.isSeeking ? 6 : 4)
+            .borderRadius(3)
+            .backgroundColor(Tokens.accentOnDark)
+            .animation(this.thumbSnapAnimating ? { curve: Motion.springQuick } : { duration: 0 })
+        }
+        .width('100%')
+        .height(16)
+        .padding({ left: 8, right: 8 })
+        .hitTestBehavior(HitTestMode.None)
+        if (this.durMs() > 0 && this.abLoopA >= 0 && this.abLoopB >= 0) {
+          Stack({ alignContent: Alignment.Start }) {
+            Row()
+              .height(5)
+              .borderRadius(2.5)
+              .backgroundColor('#F8CC62')
+              .width(`${Math.max(0.5, ((abLoopRange(this.abLoopA, this.abLoopB)?.bMs ?? this.abLoopA) - (abLoopRange(this.abLoopA, this.abLoopB)?.aMs ?? this.abLoopA)) / this.durMs() * 100)}%`)
+              .position({
+                left: `${(abLoopRange(this.abLoopA, this.abLoopB)?.aMs ?? this.abLoopA) / this.durMs() * 100}%`,
+                top: '50%'
+              })
+              .translate({ y: -2.5 })
+          }
+          .width('100%')
+          .height(16)
+          .padding({ left: 8, right: 8 })
+          .hitTestBehavior(HitTestMode.None)
+        }
+        if (this.durMs() > 0 && this.chapters.length > 0) {
+          Stack({ alignContent: Alignment.Start }) {
+            ForEach(this.chapters as Array<PlayerChapter>, (chapter: PlayerChapter) => {
+              if (chapter.timeMs > 0 && chapter.timeMs < this.durMs()) {
+                Column()
+                  .width(this.isChapterHighlighted(chapter) ? 3 : 2)
+                  .height(this.isChapterHighlighted(chapter) ? 12 : 8)
+                  .borderRadius(1.5)
+                  .backgroundColor(this.isChapterSnapped(chapter) || this.isChapterHighlighted(chapter) ? Tokens.accentOnDark : '#DDFFFFFF')
+                  .scale({
+                    x: this.isChapterSnapped(chapter) ? 1.5 : 1,
+                    y: this.isChapterSnapped(chapter) ? 1.6 : 1
+                  })
+                  .animation({ curve: Motion.springQuick })
+                  .position({ left: `${(chapter.timeMs / this.durMs()) * 100}%`, top: '50%' })
+                  .translate({
+                    x: this.isChapterHighlighted(chapter) ? -1.5 : -1,
+                    y: this.isChapterHighlighted(chapter) ? -6 : -4
+                  })
+              }
+            }, (chapter: PlayerChapter) => `tick-${chapter.index}-${chapter.timeMs}`)
+          }
+          .width('100%')
+          .height(16)
+          .padding({ left: 8, right: 8 })
+          .hitTestBehavior(HitTestMode.None)
+        }
+        Stack({ alignContent: Alignment.Start }) {
+          Stack({ alignContent: Alignment.Center }) {
+            Row()
+              .width(this.thumbWidthVp())
+              .height(this.thumbHeightVp())
+              .borderRadius(this.thumbHeightVp() / 2)
+              .backgroundColor(this.thumbBgColor())
+              .border(this.thumbBorder())
+              .shadow(this.thumbShadow())
+              .animation({ curve: Motion.springQuick })
+          }
+          .width(24)
+          .height(24)
+          .position({ left: `${this.displayRatio() * 100}%`, top: '50%' })
+          .translate({ x: -12 + this.magnetPullVp, y: -12 })
+          .animation(this.thumbSnapAnimating ? { curve: Motion.springQuick } : { duration: 0 })
+        }
+        .width('100%')
+        .height(16)
+        .padding({ left: 8, right: 8 })
+        .hitTestBehavior(HitTestMode.None)
+      }
+      .layoutWeight(1)
+      .height(32)
+      .onAreaChange((_old: Area, next: Area): void => {
+        const w: number = Number(next.width);
+        if (Number.isFinite(w) && w > 0) this.sliderWidthVp = w;
+      })
+      .onTouch((event: TouchEvent): void => {
+        const durationMs: number = this.durMs();
+        if (event.type === TouchType.Down) {
+          if (this.activeTouchId !== undefined) return;
+          if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
+          const touch: TouchObject | undefined = event.changedTouches.length > 0
+            ? event.changedTouches[0]
+            : (event.touches.length > 0 ? event.touches[0] : undefined);
+          if (touch === undefined) return;
+          event.stopPropagation();
+          this.activeTouchId = touch.id;
+          this.touchDownX = touch.x;
+          this.touchMoved = false;
+          const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+          const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+          const rawMs: number = (localX / effectiveWidth) * durationMs;
+          this.onSliderChange(rawMs, SliderChangeMode.Begin, this.sliderWidthVp);
+        } else if (event.type === TouchType.Move) {
+          if (this.activeTouchId === undefined) return;
+          const touch: TouchObject | undefined = event.touches.find((t: TouchObject): boolean => t.id === this.activeTouchId);
+          if (touch === undefined) return;
+          if (durationMs <= 0 || this.sliderWidthVp <= 16) return;
+          event.stopPropagation();
+          const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+          const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+          const rawMs: number = (localX / effectiveWidth) * durationMs;
+          if (Math.abs(touch.x - this.touchDownX) >= 4) {
+            this.touchMoved = true;
+          }
+          this.onSliderChange(rawMs, SliderChangeMode.Moving, this.sliderWidthVp);
+          if (this.snappedChapterIndex >= 0) {
+            const snappedX: number = (this.currentPosMs() / durationMs) * effectiveWidth;
+            this.magnetPullVp = Math.max(-3.5, Math.min(3.5, (localX - snappedX) * 0.16));
+          } else {
+            this.magnetPullVp = 0;
+          }
+        } else if (event.type === TouchType.Up) {
+          if (this.activeTouchId === undefined) return;
+          const touch: TouchObject | undefined = event.changedTouches.find((t: TouchObject): boolean => t.id === this.activeTouchId);
+          if (touch === undefined) return;
+          event.stopPropagation();
+          this.activeTouchId = undefined;
+          this.magnetPullVp = 0;
+          if (durationMs <= 0 || this.sliderWidthVp <= 16) {
+            this.onSliderCancel();
+            return;
+          }
+          const effectiveWidth: number = Math.max(1, this.sliderWidthVp - 16);
+          const localX: number = Math.max(0, Math.min(effectiveWidth, touch.x - 8));
+          const rawMs: number = (localX / effectiveWidth) * durationMs;
+          this.onSliderChange(rawMs, this.touchMoved ? SliderChangeMode.End : SliderChangeMode.Click, this.sliderWidthVp);
+        } else if (event.type === TouchType.Cancel) {
+          if (this.activeTouchId === undefined) return;
+          const matchesActive: boolean = event.changedTouches.length === 0 ||
+            event.changedTouches.some((t: TouchObject): boolean => t.id === this.activeTouchId);
+          if (!matchesActive) return;
+          event.stopPropagation();
+          this.activeTouchId = undefined;
+          this.magnetPullVp = 0;
+          this.onSliderCancel();
+        }
+      })
+      Text(this.durMs() > 0 ? formatPlaybackTime(this.durMs()) : '--:--')
+        .fontSize(Tokens.fontCaption)
+        .fontColor(Color.White)
+        .fontFeature("'tnum' 1")
+        .maxLines(1)
+        .constraintSize({ minWidth: this.narrowPhone ? 42 : 56 })
+        .textAlign(TextAlign.End)
+    }
+    .width('100%')
   }
 }

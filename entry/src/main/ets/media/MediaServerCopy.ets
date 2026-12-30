@@ -66,7 +66,7 @@ function buildSubtitleFileName(
   return `${stem}.${tagParts.join('.')}.${format}`;
 }
 
-async function downloadExternalSubtitlesBestEffort(
+export async function downloadExternalSubtitlesBestEffort(
   server: SavedServer,
   token: string,
   baseUrl: string,
@@ -80,7 +80,7 @@ async function downloadExternalSubtitlesBestEffort(
   if (source === undefined || source.subtitleStreams.length === 0) return;
   let ordinal: number = 0;
   for (let i: number = 0; i < source.subtitleStreams.length; i++) {
-    if (task.isCancelled()) return;
+    if (task.isStopped()) return;
     const stream: MediaServerSubtitleStream = source.subtitleStreams[i];
     if (!stream.isExternal) continue;
     const format: string = stream.format.trim().toLowerCase();
@@ -95,7 +95,7 @@ async function downloadExternalSubtitlesBestEffort(
       }
       const subUrl: string = buildExternalSubtitleUrl(baseUrl, item.id, source.id, stream);
       const bytes: ArrayBuffer = await client.downloadBinary(server, token, subUrl, SUBTITLE_MAX_BYTES);
-      if (bytes.byteLength <= 0 || bytes.byteLength > SUBTITLE_MAX_BYTES || task.isCancelled()) {
+      if (bytes.byteLength <= 0 || bytes.byteLength > SUBTITLE_MAX_BYTES || task.isStopped()) {
         continue;
       }
       const tempPath: string = makeTempPartPath(destinationDirPath);
@@ -115,7 +115,7 @@ async function downloadExternalSubtitlesBestEffort(
         } finally {
           await fs.close(output);
         }
-        if (task.isCancelled() || await fs.access(targetPath)) {
+        if (task.isStopped() || await fs.access(targetPath)) {
           continue;
         }
         await fs.rename(tempPath, targetPath);
@@ -141,7 +141,8 @@ export async function copyMediaServerItemsToLocal(
   token: string,
   items: ReadonlyArray<MediaServerItem>,
   destinationDirPath: string,
-  client?: MediaServerClient
+  client?: MediaServerClient,
+  ownerKey?: string
 ): Promise<void> {
   if (items.length === 0) return;
   const effectiveClient: MediaServerClient = client ?? new MediaServerClient();
@@ -271,5 +272,5 @@ export async function copyMediaServerItemsToLocal(
       }
       throw error instanceof Error ? error : new Error('MEDIA_SERVER_COPY_FAILED');
     }
-  });
+  }, ownerKey);
 }

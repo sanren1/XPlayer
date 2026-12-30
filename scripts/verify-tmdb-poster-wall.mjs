@@ -66,7 +66,7 @@ assert.ok(!/relativePath|\.path\b/.test(wall)); // and never a path
 assert.match(wall, /store\.set\(key,/);
 assert.ok(!/store\.set\([^k)]/.test(wall));
 assert.ok(wall.includes("'folder_fill'") || wall.includes('sys.symbol.folder_fill'));
-assert.match(wall, /onVisibleAreaChange/);
+assert.match(rd('components/home/PosterWallView.ets'), /onVisibleAreaChange/);
 assert.ok(!/borderWidth|\.border\(/.test(wall)); // cards carry no outline
 assert.match(wall, /aspectRatio\(2 \/ 3\)/);
 assert.match(wall, /sourceSize\(\{\s*width:\s*500,\s*height:\s*750\s*\}\)/, 'PosterTile must decode poster at 500x750');

@@ -127,8 +127,21 @@ const Manager = runInNewContext(stripTypeScriptTypes(managerSource.replace(/^imp
     getMetadata: async id => ({ infoHash: 'a'.repeat(40),
       files: id === 'magnet:seasons' ? seasonFiles : partialFiles.slice().reverse() }),
     selectFiles: (_id, indices) => selections.push(Array.from(indices)),
-    pauseTask() {}, resumeTask() {}, removeTask() {},
-    createDownloadPart: () => 4, finishDownloadPart: (_part, dest) => {
+    selectFilesAsync: async (_id, indices) => { selections.push(Array.from(indices)); return true; },
+    addSourceAsync: async source => { starts.push(source); return source.magnet; },
+    getStatusAsync: async () => undefined,
+    getContiguousEndOffsetAsync: async () => 0,
+    prioritizeAheadAsync: async () => true,
+    allocatedFileSizeAsync: async () => 0,
+    pauseTask() {}, resumeTask() {}, resumeTaskAsync: async () => {},
+    removeTask() {}, removeTaskAsync: async () => {},
+    createDownloadPart: () => 4, createDownloadPartAsync: async () => 4,
+    finishDownloadPartAsync: async (_part, dest) => {
+      if (files.has(dest)) return false;
+      if (replaceOnPublish) replacements.add(replaceOnPublish);
+      published.push(dest); files.add(dest); return true;
+    },
+    finishDownloadPart: (_part, dest) => {
       if (files.has(dest)) return false;
       if (replaceOnPublish) replacements.add(replaceOnPublish);
       published.push(dest); files.add(dest); return true;

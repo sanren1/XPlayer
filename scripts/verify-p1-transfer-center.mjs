@@ -48,7 +48,7 @@ assert.doesNotMatch(destinations, /struct LocalTargetDialog/);
 assert.match(destinations, /authorization-lost[\s\S]*?\.enabled\(/);
 const downloads = read('components/bt/BtDownloadContent.ets');
 assert.equal((downloads.match(/\.key\(\(row: BtDownloadTaskView\): string => row\.taskId\)/g) ?? []).length, 3);
-assert.match(downloads, /Repeat<BtDownloadTaskView>\(this\.activeRows\(waiting\)\)[\s\S]*?this\.taskRow\(task\)/);
+assert.match(downloads, /Repeat<BtDownloadTaskView>\(this\.activeRows\(\)\)[\s\S]*?this\.taskRow\(task\)/);
 assert.doesNotMatch(downloads, /\.swipeAction\(/);
 for (const label of ['暂停下载', '继续下载', '重试下载']) assert.ok(downloads.includes("a11yLabel: '" + label + "'"));
 assert.match(downloads, /Progress\(\{ value: (?:task\.item|this\.latestRow\(task\.item\))\.progress \* 100[\s\S]*?\.backgroundColor\(Tokens\.separator\)/);

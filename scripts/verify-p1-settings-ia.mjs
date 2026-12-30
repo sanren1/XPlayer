@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 const read = (path) => readFileSync(new URL(`../entry/src/main/ets/${path}`, import.meta.url), 'utf8');
 
 const panel = read('components/settings/SettingsPanel.ets');
-assert.match(panel, /CATEGORY_TITLES:\s*string\[\]\s*=\s*\['外观与通用',\s*'播放与控制',\s*'画质与声音',\s*'字幕',\s*'海报墙',\s*'BT 与下载',\s*'存储与数据',\s*'关于'\]/, '存储与数据 and 关于 must be the final categories');
+assert.match(panel, /CATEGORY_TITLES:\s*string\[\]\s*=\s*\['外观与通用',\s*'播放与控制',\s*'画质与声音',\s*'字幕',\s*'海报墙',\s*'资源与下载',\s*'存储与数据',\s*'关于'\]/, '存储与数据 and 关于 must be the final categories');
 
 const general = read('components/settings/pages/GeneralSettingsPage.ets');
 assert.match(general, /默认视图|默认布局/);

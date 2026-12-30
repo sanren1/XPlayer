@@ -12,6 +12,8 @@ export interface OpenedMediaSource {
   readonly offset?: number;
   /** Byte length within fd, when supplied. Defaults to the source length. */
   readonly length?: number;
+  /** Optional allowlisted HTTP headers for direct online streams (Referer / User-Agent / Origin). */
+  readonly httpHeaders?: Record<string, string>;
   /** If true, the engine owns and closes fd after open is called, including failure. */
   readonly closeFd: boolean;
   /** Required when closeFd=true; omitted for resolver-owned leases. */

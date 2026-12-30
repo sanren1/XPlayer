@@ -171,6 +171,26 @@ export function createEmptyPlayerControlsSnapshot(): PlayerControlsSnapshot {
   return initialControlsSnapshot(false);
 }
 
+export function isClockOnlySnapshotDiff(prev: PlayerControlsSnapshot, next: PlayerControlsSnapshot): boolean {
+  return prev.phase === next.phase &&
+    prev.engineId === next.engineId &&
+    prev.playbackRate === next.playbackRate &&
+    prev.previewOnly === next.previewOnly &&
+    prev.mediaTitle === next.mediaTitle &&
+    prev.mediaFileName === next.mediaFileName &&
+    prev.locked === next.locked &&
+    prev.controlsVisible === next.controlsVisible &&
+    prev.volumePercent === next.volumePercent &&
+    prev.brightnessPercent === next.brightnessPercent &&
+    prev.orientation === next.orientation &&
+    prev.fullscreen === next.fullscreen &&
+    prev.volumeStatus === next.volumeStatus &&
+    prev.brightnessStatus === next.brightnessStatus &&
+    prev.displayStatus === next.displayStatus &&
+    prev.errorMessage === next.errorMessage &&
+    prev.canRetryWithMpv === next.canRetryWithMpv;
+}
+
 function patchControlsSnapshot(snapshot: PlayerControlsSnapshot, patch: Partial<PlayerControlsSnapshot>,
   clearPreview: boolean = false): PlayerControlsSnapshot {
   return {

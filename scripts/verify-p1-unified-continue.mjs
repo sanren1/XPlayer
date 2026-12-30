@@ -121,7 +121,7 @@ assert.match(playerMethod('persistNetworkProgress'), /\{\s*if \(!this\.prefs\.re
   'disable automatic network writes, including locator persistence, before looking up a lease');
 assert.match(playerMethod('networkResume'), /\{\s*if \(!this\.prefs\.rememberPlaybackPosition\) return undefined;[\s\S]*?store\.load\(/,
   'disable automatic network resume from saved progress');
-assert.match(player, /let resumeMs: number \| undefined = this\.routeResumePositionMs;[\s\S]*?await this\.preferencesLoaded;[\s\S]*?resumeMs = resumeMs \?\? await this\.networkResume\(media\)/,
+assert.match(player, /let resumeMs: number \| undefined = this\.routeResumePositionMs;[\s\S]*?this\.preferencesLoaded\.then\(\(\): Promise<number \| undefined> => this\.networkResume\(media\)\)[\s\S]*?resumeMs = resumeMs \?\? /,
   'an explicit route position takes precedence over the optional saved network position');
 
 console.log('P1-1 unified continue watching: ordering, filtering, limits, privacy, routing and history removal passed.');
