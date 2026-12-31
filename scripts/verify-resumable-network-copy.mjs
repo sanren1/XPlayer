@@ -222,7 +222,8 @@ assert.doesNotMatch(copyStatus, /\.border\(/);
 
 const downloads = read('components/bt/BtDownloadContent.ets');
 assert.match(downloads, /@StorageProp\('networkCopyQueue'\)/);
-assert.match(downloads, /arrow_clockwise_circle_fill/);
+assert.match(downloads, /arrow_clockwise/);
+assert.doesNotMatch(downloads, /arrow_clockwise_circle_fill/);
 assert.match(downloads, /NetworkCopyQueue\.get\(this\.context\(\)\)\.pause\(view\.taskId\)/);
 assert.match(downloads, /NetworkCopyQueue\.get\(this\.context\(\)\)\.resume\(view\.taskId\)/);
 assert.match(downloads, /NetworkCopyQueue\.get\(this\.context\(\)\)\.retry\(view\.taskId\)/);

@@ -12,7 +12,7 @@ import { LoopbackBtRangeProxy } from './LoopbackBtRangeProxy';
 import { compareBtFilePaths } from '../components/bt/BtFileOrder';
 import { BtProgressStore } from '../data/BtProgressStore';
 import type { BtProgressEntry } from '../data/UnifiedContinueModel';
-import { ActiveBtStreamAdapter, BtBufferProgressSnapshot, BtStreamPlayback, registerExternalBtStream, unregisterExternalBtStream } from './BtStreamSession';
+import { ActiveBtStreamAdapter, BtBufferProgressSnapshot, BtStreamPlayback, currentBtListenPort, registerExternalBtStream, unregisterExternalBtStream } from './BtStreamSession';
 import { planBtSavePaths, splitBtRelativePath } from './BtFileTreeModel';
 import { BtResourceLocation } from './BtRssModel';
 import { MikanClient } from './MikanClient';
@@ -65,6 +65,8 @@ export interface BtDownloadTaskView {
   readonly targetFolderName: string;
   readonly state: BtDownloadState;
   readonly progress: number;
+  readonly checking?: boolean;
+  readonly checkingProgress?: number;
   readonly downloadRate: number;
   readonly numPeers: number;
   readonly downloadedBytes?: number;
@@ -93,6 +95,8 @@ export interface BtDownloadTaskDetail {
   readonly numSeeds: number;
   readonly numTrackers: number;
   readonly workingTrackers: number;
+  readonly listenPort?: number;
+  readonly hasIncoming?: boolean;
 }
 
 export interface BtSavedDownloadFile {
@@ -251,10 +255,14 @@ class DownloadJob {
   }
 
   view(): BtDownloadTaskView {
+    const checking: boolean = this.state === 'downloading' && this.lastStatus?.state === 'checking';
+    const checkingProgress: number | undefined = checking
+      ? Math.max(0, Math.min(1, this.lastStatus?.progress ?? 0))
+      : undefined;
     return {
       move: this.move,
       taskId: this.taskId, title: this.title, targetFolderName: this.targetFolderName,
-      state: this.state, progress: this.progress, downloadRate: this.downloadRate, numPeers: this.numPeers,
+      state: this.state, progress: this.progress, checking, checkingProgress, downloadRate: this.downloadRate, numPeers: this.numPeers,
       downloadedBytes: this.downloadedBytes, totalBytes: this.totalBytes,
       savedLocalPath: this.savedFiles[0]?.uri, savedLocalPaths: this.savedLocalPaths, errorMessage: this.errorMessage,
       playableFileIndices: this.playableFileIndices.slice(),
@@ -1065,9 +1073,14 @@ export class BtDownloadManager {
     const status: TorrentStatus | undefined = job.lastStatus;
     const useStatusProgress: boolean = connected && status !== undefined &&
       ((status.state !== 'checking' && status.totalBytes > 0) || status.downloadedBytes >= job.downloadedBytes);
+    const checking: boolean = connected && status !== undefined && status.state === 'checking';
+    const checkingProgress: number | undefined = checking && status !== undefined
+      ? Math.max(0, Math.min(1, status.progress))
+      : undefined;
     const view: BtDownloadTaskView = connected && status !== undefined ? {
       taskId: job.taskId, title: job.title, targetFolderName: job.targetFolderName,
       state: job.state, progress: useStatusProgress ? status.progress : job.progress,
+      checking, checkingProgress,
       downloadRate: status.downloadRate, numPeers: status.numPeers,
       downloadedBytes: useStatusProgress ? status.downloadedBytes : job.downloadedBytes,
       totalBytes: status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
@@ -1103,7 +1116,9 @@ export class BtDownloadManager {
       totalBytes: connected && status !== undefined && status.totalBytes > 0 ? status.totalBytes : job.totalBytes,
       uploadRate: connected ? status?.uploadRate ?? 0 : 0,
       numSeeds: connected ? status?.numSeeds ?? 0 : 0, numTrackers: status?.numTrackers ?? 0,
-      workingTrackers: connected ? status?.workingTrackers ?? 0 : 0 };
+      workingTrackers: connected ? status?.workingTrackers ?? 0 : 0,
+      listenPort: connected ? status?.listenPort : undefined,
+      hasIncoming: connected ? status?.hasIncoming : undefined };
   }
 
   activeCount(): number {
@@ -1183,7 +1198,7 @@ export class BtDownloadManager {
       const trackers: Array<string> = await TrackerListService.forCache(this.context.cacheDir)
         .getTrackers(input.trackerUrl ?? DEFAULT_TRACKER_LIST_URL);
       await this.waitForSlot(job);
-      torrentNapi.initSession(this.context.cacheDir);
+      torrentNapi.initSession(this.context.cacheDir, currentBtListenPort());
       let files: Array<TorrentFileInfo> = [];
       for (let attempt: number = 0; ; attempt++) {
         const alternate: BtResourceLocation | undefined = input.alternativeLocations?.[attempt - 1];
@@ -1321,6 +1336,9 @@ export class BtDownloadManager {
       if (!job.hasSlot || job.slotVersion !== polledVersion) continue;
       if (status === undefined || status.state === 'error') throw new Error('BT_DOWNLOAD_FAILED');
       job.lastStatus = status;
+      if (status.state === 'checking') {
+        this.emit();
+      }
       if (status.state !== 'metadata' && status.state !== 'paused') {
         return torrentNapi.getMetadata(job.nativeId, METADATA_TIMEOUT_MS);
       }
@@ -1332,6 +1350,7 @@ export class BtDownloadManager {
   private async waitForFiles(job: DownloadJob): Promise<void> {
     let slotVersion: number = 0;
     let idleDeadline: number = 0;
+    let midIdleRefreshed: boolean = false;
     for (;;) {
       await this.waitForSlot(job);
       const polledVersion = job.slotVersion;
@@ -1344,8 +1363,19 @@ export class BtDownloadManager {
       if (slotVersion !== job.slotVersion || waitingForCheck || status.downloadedBytes > job.downloadedBytes) {
         slotVersion = job.slotVersion;
         idleDeadline = Date.now() + FILE_IDLE_TIMEOUT_MS;
-      } else if (status.numPeers === 0 && Date.now() >= idleDeadline) {
-        throw new Error('BT_NO_PEERS');
+        midIdleRefreshed = false;
+      } else if (status.numPeers === 0) {
+        const remainingMs: number = idleDeadline - Date.now();
+        if (!midIdleRefreshed && remainingMs <= FILE_IDLE_TIMEOUT_MS / 2) {
+          midIdleRefreshed = true;
+          try {
+            torrentNapi.refreshPeers(job.nativeId);
+          } catch (_) {
+            // Best-effort peer refresh before declaring BT_NO_PEERS.
+          }
+        } else if (remainingMs <= 0) {
+          throw new Error('BT_NO_PEERS');
+        }
       }
       job.lastStatus = status;
       if (!waitingForCheck || status.downloadedBytes >= job.downloadedBytes) {

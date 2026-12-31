@@ -118,6 +118,7 @@ const Manager = runInNewContext(stripTypeScriptTypes(managerSource.replace(/^imp
   DEFAULT_TRACKER_LIST_URL: 'test',
   TrackerListService: { forCache: () => ({ getTrackers: async () => [] }) },
   isBtTransferActive: state => state === 'queued' || state === 'downloading' || state === 'copying',
+  currentBtListenPort: () => 51413,
   planBtSavePaths, splitBtRelativePath,
   torrentNapi: {
     initSession() {}, addSource(source) { starts.push(source); return source.magnet; },

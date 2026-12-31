@@ -4,13 +4,16 @@
 #include <libtorrent/announce_entry.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/error_code.hpp>
+#include <libtorrent/fingerprint.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/posix_disk_io.hpp>
+#include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/span.hpp>
 #include <libtorrent/torrent_info.hpp>
+#include <libtorrent/write_resume_data.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -40,17 +43,25 @@
 // local player proxy remain on their own NetworkKit sockets.
 static std::atomic<bool> allowSystemProxy{false};
 
+static std::mutex gDirectNetworkMutex;
+static std::chrono::steady_clock::time_point gDirectNetworkExpires;
+static int gDirectNetworkCached = -1;
+
+static void InvalidateDirectNetworkCache()
+{
+    std::lock_guard<std::mutex> lock(gDirectNetworkMutex);
+    gDirectNetworkExpires = std::chrono::steady_clock::time_point{};
+    gDirectNetworkCached = -1;
+}
+
 static int DirectNetwork()
 {
     using namespace std::chrono;
-    static std::mutex mutex;
-    static steady_clock::time_point expires;
-    static int cached = -1;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock(gDirectNetworkMutex);
     const auto now = steady_clock::now();
-    if (now < expires) return cached;
-    cached = -1;
-    expires = now + seconds(2);
+    if (now < gDirectNetworkExpires) return gDirectNetworkCached;
+    gDirectNetworkCached = -1;
+    gDirectNetworkExpires = now + seconds(2);
     NetConn_NetHandleList nets{};
     if (OH_NetConn_GetAllNets(&nets) != 0) return -1;
     NetConn_NetHandle primary{};
@@ -74,10 +85,10 @@ static int DirectNetwork()
             (has(NETCONN_NET_CAPABILITY_VALIDATED) ? 2 : 0) + (bearer(NETCONN_BEARER_CELLULAR) ? 0 : 1);
         if (rank > best) {
             best = rank;
-            cached = net.netId;
+            gDirectNetworkCached = net.netId;
         }
     }
-    return cached;
+    return gDirectNetworkCached;
 }
 
 extern "C" int __real_socket(int, int, int);
@@ -98,6 +109,146 @@ namespace lt = libtorrent;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr int UploadBudget = 512 * 1024;
+constexpr int DefaultListenPort = 51413;
+constexpr const char* FastResumeFileName = "task.fastresume";
+constexpr off_t MaxFastResumeBytes = 2 * 1024 * 1024;
+constexpr auto FastResumeSaveInterval = std::chrono::seconds(60);
+constexpr auto DhtPeriodicSaveInterval = std::chrono::seconds(300);
+constexpr auto NetworkRefreshDebounce = std::chrono::milliseconds(1500);
+constexpr size_t MaxTrackerHealthEntries = 512;
+
+int NormalizeListenPort(int64_t raw)
+{
+    if (raw == 0 || (raw >= 1024 && raw <= 65535)) {
+        return static_cast<int>(raw);
+    }
+    return DefaultListenPort;
+}
+
+int UnchokeSlotsForUpload(int uploadBytes)
+{
+    if (uploadBytes <= 0 || uploadBytes >= 2 * 1024 * 1024) {
+        return 16;
+    }
+    if (uploadBytes >= 1024 * 1024) {
+        return 10;
+    }
+    return 8;
+}
+
+bool IsHttpsUrl(const std::string& url)
+{
+    if (url.size() < 9) {
+        return false;
+    }
+    static constexpr char prefix[] = "https://";
+    for (size_t i = 0; i < 8; ++i) {
+        if (std::tolower(static_cast<unsigned char>(url[i])) != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AppendUniqueUrl(std::vector<std::string>& out, const std::string& url)
+{
+    if (std::find(out.begin(), out.end(), url) == out.end()) {
+        out.push_back(url);
+    }
+}
+
+void FilterHttpsWebSeeds(lt::add_torrent_params& params)
+{
+    std::vector<std::string> keptUrlSeeds;
+    for (const auto& url : params.url_seeds) {
+        if (IsHttpsUrl(url)) {
+            AppendUniqueUrl(keptUrlSeeds, url);
+        }
+    }
+    std::vector<std::string> keptHttpSeeds;
+    for (const auto& url : params.http_seeds) {
+        if (IsHttpsUrl(url)) {
+            AppendUniqueUrl(keptHttpSeeds, url);
+        }
+    }
+    bool droppedTorrentWebSeed = false;
+    std::vector<std::string> tiUrlSeeds;
+    std::vector<std::string> tiHttpSeeds;
+    if (params.ti) {
+        for (const auto& seed : params.ti->web_seeds()) {
+            if (!IsHttpsUrl(seed.url)) {
+                droppedTorrentWebSeed = true;
+                continue;
+            }
+            if (seed.type == lt::web_seed_entry::url_seed) {
+                AppendUniqueUrl(tiUrlSeeds, seed.url);
+            } else {
+                AppendUniqueUrl(tiHttpSeeds, seed.url);
+            }
+        }
+    }
+    if (droppedTorrentWebSeed) {
+        for (const auto& url : tiUrlSeeds) {
+            AppendUniqueUrl(keptUrlSeeds, url);
+        }
+        for (const auto& url : tiHttpSeeds) {
+            AppendUniqueUrl(keptHttpSeeds, url);
+        }
+        params.flags |= lt::torrent_flags::override_web_seeds;
+    } else {
+        params.flags &= ~lt::torrent_flags::override_web_seeds;
+    }
+    params.url_seeds = std::move(keptUrlSeeds);
+    params.http_seeds = std::move(keptHttpSeeds);
+}
+
+bool InfoHashesMatch(const lt::info_hash_t& expected, const lt::info_hash_t& actual)
+{
+    if (expected == actual) {
+        return true;
+    }
+    if (expected.has_v1() && actual.has_v1() && expected.v1 == actual.v1) {
+        return true;
+    }
+    if (expected.has_v2() && actual.has_v2() && expected.v2 == actual.v2) {
+        return true;
+    }
+    return false;
+}
+
+bool WriteAtomicFile(const std::string& path, const std::vector<char>& buf, const char* tmpSuffix)
+{
+    const auto part = path + tmpSuffix;
+    const int fd = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    size_t done = 0;
+    while (done < buf.size()) {
+        const auto count = write(fd, buf.data() + done, buf.size() - done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            close(fd);
+            unlink(part.c_str());
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    close(fd);
+    if (rename(part.c_str(), path.c_str()) != 0) {
+        unlink(part.c_str());
+        return false;
+    }
+    return true;
+}
+
+struct TrackerHealth {
+    uint32_t successes = 0;
+    uint32_t failures = 0;
+    uint32_t consecutiveFails = 0;
+};
 
 struct Task {
     std::string infoHash;
@@ -105,6 +256,10 @@ struct Task {
     lt::torrent_handle handle;
     std::shared_ptr<lt::session> isolatedSession;
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> suppressResumeSave{false};
+    bool isDownloadTask = false;
+    bool isPrivate = false;
+    Clock::time_point lastResumeSave{};
     bool removing = false;
     std::shared_mutex workers;
     mutable std::mutex deadlineMutex;
@@ -123,32 +278,56 @@ struct Task {
     mutable std::unordered_map<int, int> protectedHeadTailDeadlines;
 };
 
+class Engine;
+static std::atomic<Engine*> gActiveEngine{nullptr};
+
 class Engine {
 public:
     ~Engine() { Shutdown(); }
 
     void Start(std::string cacheDir, int port)
     {
+        const int normalizedPort = NormalizeListenPort(port);
         {
             std::lock_guard<std::mutex> lock(engineMutex_);
             if (session_) {
                 return;
             }
             cacheDir_ = std::move(cacheDir);
-            session_ = OpenSession(port, false);
+            listenPort_.store(normalizedPort, std::memory_order_relaxed);
+            session_ = OpenSession(normalizedPort, false);
             stopping_ = false;
+            netRefreshRequested_.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> dhtLock(dhtMutex_);
+                lastDhtSave_ = Clock::now();
+            }
+            gActiveEngine.store(this, std::memory_order_release);
+            RegisterNetworkCallbackLocked();
         }
         SetDiscovery(true);
         alerts_ = std::thread([this] {
             std::vector<lt::alert*> batch;
+            auto lastPeriodicCheck = Clock::now();
             while (!stopping_) {
                 session_->wait_for_alert(150ms);
+                if (netRefreshRequested_.exchange(false, std::memory_order_acq_rel) && !stopping_) {
+                    RefreshNetwork();
+                }
                 session_->pop_alerts(&batch);
                 bool shouldWake = false;
                 for (lt::alert* item : batch) {
                     if (lt::alert_cast<lt::metadata_received_alert>(item) ||
                         lt::alert_cast<lt::piece_finished_alert>(item)) {
                         shouldWake = true;
+                        continue;
+                    }
+                    if (auto* rd = lt::alert_cast<lt::save_resume_data_alert>(item)) {
+                        HandleSaveResumeDataAlert(*rd);
+                        continue;
+                    }
+                    if (lt::alert_cast<lt::save_resume_data_failed_alert>(item)) {
+                        CompletePendingResumeSave();
                         continue;
                     }
                     if (auto* sc = lt::alert_cast<lt::state_changed_alert>(item)) {
@@ -171,8 +350,177 @@ public:
                 if (shouldWake) {
                     Wake();
                 }
+                const auto now = Clock::now();
+                if (!stopping_ && now - lastPeriodicCheck >= 5s) {
+                    lastPeriodicCheck = now;
+                    TriggerPeriodicSaves(now);
+                }
             }
         });
+    }
+
+    void ScheduleNetworkRefresh()
+    {
+        netRefreshRequested_.store(true, std::memory_order_release);
+    }
+
+    int ListenPort() const
+    {
+        std::lock_guard<std::mutex> lock(engineMutex_);
+        if (session_) {
+            return static_cast<int>(session_->listen_port());
+        }
+        return listenPort_.load(std::memory_order_relaxed);
+    }
+
+    void RefreshNetwork()
+    {
+        const auto now = Clock::now();
+        {
+            std::lock_guard<std::mutex> lock(networkRefreshMutex_);
+            if (lastNetworkRefresh_ != Clock::time_point{} &&
+                now - lastNetworkRefresh_ < NetworkRefreshDebounce) {
+                return;
+            }
+            lastNetworkRefresh_ = now;
+        }
+        InvalidateDirectNetworkCache();
+        if (allowSystemProxy.load(std::memory_order_relaxed)) {
+            RefreshSystemProxyFromOs(true);
+        }
+        std::vector<std::shared_ptr<Task>> snapshot;
+        std::vector<std::shared_ptr<lt::session>> isolatedSnapshot;
+        lt::session* baseSession = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            if (!session_ || stopping_) {
+                return;
+            }
+            ++activeEngineOps_;
+            baseSession = session_.get();
+            snapshot.reserve(tasks_.size());
+            for (const auto& item : tasks_) {
+                snapshot.push_back(item.second);
+                if (item.second->isolatedSession) {
+                    isolatedSnapshot.push_back(item.second->isolatedSession);
+                }
+            }
+        }
+        OpGuard opGuard(*this);
+        baseSession->reopen_network_sockets();
+        RefreshRoute(*baseSession);
+        for (const auto& iso : isolatedSnapshot) {
+            iso->reopen_network_sockets();
+            RefreshRoute(*iso);
+        }
+        const bool dhtEnabled = enableDht_.load(std::memory_order_relaxed);
+        for (const auto& item : snapshot) {
+            item->handle.force_reannounce(0, -1, lt::torrent_handle::ignore_min_interval);
+            if (dhtEnabled) {
+                item->handle.force_dht_announce();
+            }
+        }
+    }
+
+    void TriggerResumeSaveIfEligible(Task& task)
+    {
+        if (!task.isDownloadTask || task.isolatedSession || task.suppressResumeSave.load(std::memory_order_acquire)) {
+            return;
+        }
+        try {
+            const auto st = task.handle.status(lt::status_flags_t{});
+            if (!st.has_metadata ||
+                st.state == lt::torrent_status::checking_files ||
+                st.state == lt::torrent_status::checking_resume_data) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(engineMutex_);
+                if (!session_ || stopping_ || task.removing) {
+                    return;
+                }
+                task.lastResumeSave = Clock::now();
+            }
+            task.handle.save_resume_data(lt::torrent_handle::save_info_dict);
+        } catch (...) {
+            // Best-effort resume data trigger must never interrupt pause.
+        }
+    }
+
+    void RecordTrackerHealth(const std::vector<lt::announce_entry>& trackers)
+    {
+        std::lock_guard<std::mutex> lock(trackerHealthMutex_);
+        for (const auto& tracker : trackers) {
+            bool anyOk = false;
+            bool anyFail = false;
+            for (const auto& endpoint : tracker.endpoints) {
+                for (const auto& hash : endpoint.info_hashes) {
+                    if (hash.start_sent && hash.fails == 0) {
+                        anyOk = true;
+                    } else if (hash.fails > 0) {
+                        anyFail = true;
+                    }
+                }
+            }
+            if (!anyOk && !anyFail) {
+                continue;
+            }
+            auto it = trackerHealth_.find(tracker.url);
+            if (it == trackerHealth_.end()) {
+                if (trackerHealth_.size() >= MaxTrackerHealthEntries) {
+                    continue;
+                }
+                it = trackerHealth_.emplace(tracker.url, TrackerHealth{}).first;
+            }
+            if (anyOk) {
+                ++it->second.successes;
+                it->second.consecutiveFails = 0;
+            } else {
+                ++it->second.failures;
+                ++it->second.consecutiveFails;
+            }
+        }
+    }
+
+    void RankTrackersByHealth(const std::vector<std::string>& candidates,
+        std::vector<std::string>& healthy,
+        std::vector<std::string>& normal,
+        std::vector<std::string>& degraded) const
+    {
+        struct ScoredTracker {
+            std::string url;
+            double rate;
+            uint32_t successes;
+        };
+        std::vector<ScoredTracker> healthyScored;
+        {
+            std::lock_guard<std::mutex> lock(trackerHealthMutex_);
+            for (const auto& url : candidates) {
+                const auto it = trackerHealth_.find(url);
+                if (it == trackerHealth_.end()) {
+                    normal.push_back(url);
+                    continue;
+                }
+                const auto& h = it->second;
+                if (h.successes > 0 && h.consecutiveFails < 3) {
+                    const double total = static_cast<double>(h.successes + h.failures);
+                    healthyScored.push_back({url, total > 0.0 ? static_cast<double>(h.successes) / total : 1.0, h.successes});
+                } else if (h.consecutiveFails >= 3) {
+                    degraded.push_back(url);
+                } else {
+                    normal.push_back(url);
+                }
+            }
+        }
+        std::stable_sort(healthyScored.begin(), healthyScored.end(),
+            [](const ScoredTracker& a, const ScoredTracker& b) {
+                if (a.rate != b.rate) return a.rate > b.rate;
+                return a.successes > b.successes;
+            });
+        healthy.reserve(healthyScored.size());
+        for (auto& item : healthyScored) {
+            healthy.push_back(std::move(item.url));
+        }
     }
 
     struct OpGuard {
@@ -198,12 +546,13 @@ public:
         const std::string infoHash = HashToHex(hash);
         std::string id;
         bool stream = false;
+        bool download = false;
         lt::session* baseSession = nullptr;
         {
             std::lock_guard<std::mutex> lock(engineMutex_);
             stream = root == cacheDir_ + "/bt-stream";
             const auto downloadPrefix = cacheDir_ + "/bt-download/";
-            const bool download = root.rfind(downloadPrefix, 0) == 0 &&
+            download = root.rfind(downloadPrefix, 0) == 0 &&
                 root.size() == downloadPrefix.size() + 36 &&
                 root.find_first_not_of("0123456789abcdef-", downloadPrefix.size()) == std::string::npos;
             if (!session_ || stopping_ || (!stream && !download)) {
@@ -232,10 +581,19 @@ public:
         auto task = std::make_shared<Task>();
         task->infoHash = infoHash;
         task->directory = stream ? root + "/" + id : root;
+        task->isDownloadTask = download;
+        task->isPrivate = params.ti && params.ti->priv();
+        task->lastResumeSave = Clock::now();
         params.save_path = task->directory;
         params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
-        params.flags |= lt::torrent_flags::default_dont_download | lt::torrent_flags::duplicate_is_error |
-            lt::torrent_flags::override_trackers | lt::torrent_flags::override_web_seeds;
+        params.flags |= lt::torrent_flags::default_dont_download | lt::torrent_flags::duplicate_is_error;
+        if (!task->isPrivate) {
+            params.flags |= lt::torrent_flags::override_trackers;
+        }
+        FilterHttpsWebSeeds(params);
+        if (download) {
+            LoadFastResume(task->directory + "/" + FastResumeFileName, hash, params);
+        }
         lt::error_code error;
         task->handle = baseSession->add_torrent(params, error);
         if (error == lt::errors::duplicate_torrent) {
@@ -290,7 +648,7 @@ public:
         return item == tasks_.end() ? nullptr : item->second;
     }
 
-    void UpdateSettings(int upload, int download, bool dht, bool lsd, bool proxy)
+    void UpdateSettings(int upload, int download, bool dht, bool lsd, bool proxy, int listenPort = -1)
     {
         uploadLimitBytes_.store(upload, std::memory_order_relaxed);
         downloadLimitBytes_.store(download, std::memory_order_relaxed);
@@ -303,6 +661,13 @@ public:
             hasSession = static_cast<bool>(session_);
         }
         if (hasSession) {
+            if (listenPort >= 0) {
+                const int normalized = NormalizeListenPort(listenPort);
+                if (normalized != listenPort_.load(std::memory_order_relaxed)) {
+                    listenPort_.store(normalized, std::memory_order_relaxed);
+                    ApplyListenPort(normalized);
+                }
+            }
             UpdateUploadBudget(false);
             SetDiscovery(true);
         }
@@ -349,6 +714,9 @@ public:
             auto& task = *item;
             task.handle.clear_peers();
             task.handle.force_reannounce();
+            if (enableDht_.load(std::memory_order_relaxed)) {
+                task.handle.force_dht_announce();
+            }
         }
     }
 
@@ -397,8 +765,18 @@ public:
             isolatedCopy = task->isolatedSession;
         }
         const bool isolated = static_cast<bool>(isolatedCopy);
+        if (deleteFiles) {
+            task->suppressResumeSave.store(true, std::memory_order_release);
+        } else if (!isolated && task->isDownloadTask) {
+            TriggerResumeSaveAndWait({task}, 400ms);
+        }
         auto& session = isolated ? *isolatedCopy : *session_;
         session.remove_torrent(task->handle, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
+        if (deleteFiles && task->isDownloadTask) {
+            const std::string resumePath = task->directory + "/" + FastResumeFileName;
+            unlink(resumePath.c_str());
+            unlink((resumePath + ".tmp").c_str());
+        }
         bool empty = false;
         {
             std::lock_guard<std::mutex> engineLock(engineMutex_);
@@ -433,11 +811,31 @@ public:
 
     void Shutdown()
     {
+        std::vector<std::shared_ptr<Task>> saveTargets;
+        bool hadSession = false;
         {
             std::lock_guard<std::mutex> lock(engineMutex_);
             if (!session_) {
                 return;
             }
+            hadSession = true;
+            for (const auto& item : tasks_) {
+                if (item.second->isDownloadTask && !item.second->isolatedSession &&
+                    !item.second->suppressResumeSave.load(std::memory_order_acquire)) {
+                    saveTargets.push_back(item.second);
+                }
+            }
+        }
+        if (hadSession && !saveTargets.empty()) {
+            TriggerResumeSaveAndWait(saveTargets, 500ms);
+        }
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            if (!session_) {
+                return;
+            }
+            gActiveEngine.store(nullptr, std::memory_order_release);
+            UnregisterNetworkCallbackLocked();
             stopping_ = true;
             for (auto& item : tasks_) {
                 item.second->cancelled = true;
@@ -521,6 +919,310 @@ public:
     }
 
 private:
+    static void OnNetworkAvailableCb(NetConn_NetHandle*)
+    {
+        InvalidateDirectNetworkCache();
+        if (auto* active = gActiveEngine.load(std::memory_order_acquire)) {
+            active->ScheduleNetworkRefresh();
+        }
+    }
+
+    static void OnNetCapabilitiesChangeCb(NetConn_NetHandle*, NetConn_NetCapabilities*)
+    {
+        InvalidateDirectNetworkCache();
+        if (auto* active = gActiveEngine.load(std::memory_order_acquire)) {
+            active->ScheduleNetworkRefresh();
+        }
+    }
+
+    static void OnConnectionPropertiesCb(NetConn_NetHandle*, NetConn_ConnectionProperties*)
+    {
+        InvalidateDirectNetworkCache();
+        if (auto* active = gActiveEngine.load(std::memory_order_acquire)) {
+            active->ScheduleNetworkRefresh();
+        }
+    }
+
+    static void OnNetLostCb(NetConn_NetHandle*)
+    {
+        InvalidateDirectNetworkCache();
+    }
+
+    static void OnNetUnavailableCb()
+    {
+        InvalidateDirectNetworkCache();
+    }
+
+    static void OnNetBlockStatusChangeCb(NetConn_NetHandle*, bool blocked)
+    {
+        InvalidateDirectNetworkCache();
+        if (!blocked) {
+            if (auto* active = gActiveEngine.load(std::memory_order_acquire)) {
+                active->ScheduleNetworkRefresh();
+            }
+        }
+    }
+
+    void RegisterNetworkCallbackLocked()
+    {
+        if (netCallbackRegistered_) {
+            return;
+        }
+        static NetConn_NetConnCallback callback = {
+            OnNetworkAvailableCb,
+            OnNetCapabilitiesChangeCb,
+            OnConnectionPropertiesCb,
+            OnNetLostCb,
+            OnNetUnavailableCb,
+            OnNetBlockStatusChangeCb
+        };
+        uint32_t callbackId = 0;
+        if (OH_NetConn_RegisterDefaultNetConnCallback(&callback, &callbackId) == 0) {
+            netCallbackId_ = callbackId;
+            netCallbackRegistered_ = true;
+        }
+    }
+
+    void UnregisterNetworkCallbackLocked()
+    {
+        if (!netCallbackRegistered_) {
+            return;
+        }
+        OH_NetConn_UnregisterNetConnCallback(netCallbackId_);
+        netCallbackRegistered_ = false;
+        netCallbackId_ = 0;
+    }
+
+    void RefreshSystemProxyFromOs(bool allow)
+    {
+        std::string host;
+        int port = 0;
+        if (allow) {
+            auto proxy = std::make_unique<NetConn_HttpProxy>();
+            if (OH_NetConn_GetDefaultHttpProxy(proxy.get()) == 0 && proxy->host[0] && proxy->port) {
+                host = proxy->host;
+                port = proxy->port;
+            }
+        }
+        std::lock_guard<std::mutex> lock(routeMutex_);
+        proxyHost_ = std::move(host);
+        proxyPort_ = port;
+    }
+
+    void ApplyListenPort(int port)
+    {
+        std::vector<std::shared_ptr<Task>> snapshot;
+        lt::session* baseSession = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            if (!session_ || stopping_) {
+                return;
+            }
+            ++activeEngineOps_;
+            baseSession = session_.get();
+            snapshot.reserve(tasks_.size());
+            for (const auto& item : tasks_) {
+                snapshot.push_back(item.second);
+            }
+        }
+        OpGuard opGuard(*this);
+        lt::settings_pack pack;
+        pack.set_str(lt::settings_pack::listen_interfaces,
+            "0.0.0.0:" + std::to_string(port) + ",[::]:" + std::to_string(port));
+        baseSession->apply_settings(pack);
+        const bool dhtEnabled = enableDht_.load(std::memory_order_relaxed);
+        for (const auto& item : snapshot) {
+            item->handle.force_reannounce(0, -1, lt::torrent_handle::ignore_min_interval);
+            if (dhtEnabled) {
+                item->handle.force_dht_announce();
+            }
+        }
+    }
+
+    static void LoadFastResume(const std::string& resumePath, const lt::info_hash_t& expectedHash,
+        lt::add_torrent_params& params)
+    {
+        const int fd = open(resumePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            return;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > MaxFastResumeBytes) {
+            close(fd);
+            unlink(resumePath.c_str());
+            return;
+        }
+        std::vector<char> buf(static_cast<size_t>(st.st_size));
+        size_t done = 0;
+        while (done < buf.size()) {
+            const auto count = read(fd, buf.data() + done, buf.size() - done);
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                close(fd);
+                unlink(resumePath.c_str());
+                return;
+            }
+            done += static_cast<size_t>(count);
+        }
+        close(fd);
+        try {
+            lt::error_code ec;
+            auto resumed = lt::read_resume_data(
+                lt::span<char const>(buf.data(), static_cast<std::ptrdiff_t>(buf.size())), ec);
+            if (ec || !InfoHashesMatch(expectedHash, resumed.info_hashes)) {
+                unlink(resumePath.c_str());
+                return;
+            }
+            params.peers = std::move(resumed.peers);
+            params.banned_peers = std::move(resumed.banned_peers);
+            params.have_pieces = std::move(resumed.have_pieces);
+            params.unfinished_pieces = std::move(resumed.unfinished_pieces);
+            params.verified_pieces = std::move(resumed.verified_pieces);
+            params.piece_priorities = std::move(resumed.piece_priorities);
+            params.file_priorities = std::move(resumed.file_priorities);
+            params.merkle_trees = std::move(resumed.merkle_trees);
+            params.merkle_tree_mask = std::move(resumed.merkle_tree_mask);
+            params.verified_leaf_hashes = std::move(resumed.verified_leaf_hashes);
+            params.total_uploaded = resumed.total_uploaded;
+            params.total_downloaded = resumed.total_downloaded;
+            params.active_time = resumed.active_time;
+            params.finished_time = resumed.finished_time;
+            params.seeding_time = resumed.seeding_time;
+            params.added_time = resumed.added_time;
+            params.completed_time = resumed.completed_time;
+            params.last_seen_complete = resumed.last_seen_complete;
+            params.last_download = resumed.last_download;
+            params.last_upload = resumed.last_upload;
+        } catch (...) {
+            unlink(resumePath.c_str());
+        }
+    }
+
+    void CompletePendingResumeSave()
+    {
+        std::lock_guard<std::mutex> lock(resumeSaveMutex_);
+        if (pendingResumeSaves_ > 0) {
+            --pendingResumeSaves_;
+        }
+        if (pendingResumeSaves_ == 0) {
+            resumeSaveCv_.notify_all();
+        }
+    }
+
+    void HandleSaveResumeDataAlert(const lt::save_resume_data_alert& alert)
+    {
+        std::string targetDir;
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            for (const auto& item : tasks_) {
+                if (item.second->handle == alert.handle) {
+                    if (item.second->isDownloadTask && !item.second->isolatedSession &&
+                        !item.second->suppressResumeSave.load(std::memory_order_acquire)) {
+                        targetDir = item.second->directory;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!targetDir.empty()) {
+            try {
+                auto buf = lt::write_resume_data_buf(alert.params);
+                if (!buf.empty() && buf.size() <= static_cast<size_t>(MaxFastResumeBytes)) {
+                    (void)WriteAtomicFile(targetDir + "/" + FastResumeFileName, buf, ".tmp");
+                }
+            } catch (...) {
+                // Best-effort persistence must never interrupt the alert loop.
+            }
+        }
+        CompletePendingResumeSave();
+    }
+
+    void TriggerResumeSaveAndWait(const std::vector<std::shared_ptr<Task>>& targets,
+        std::chrono::milliseconds timeout)
+    {
+        if (!alerts_.joinable() || targets.empty()) {
+            return;
+        }
+        int triggered = 0;
+        for (const auto& task : targets) {
+            if (!task || !task->isDownloadTask || task->isolatedSession ||
+                task->suppressResumeSave.load(std::memory_order_acquire)) {
+                continue;
+            }
+            bool counted = false;
+            try {
+                const auto st = task->handle.status(lt::status_flags_t{});
+                if (!st.has_metadata ||
+                    st.state == lt::torrent_status::checking_files ||
+                    st.state == lt::torrent_status::checking_resume_data) {
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(resumeSaveMutex_);
+                    ++pendingResumeSaves_;
+                }
+                counted = true;
+                task->handle.save_resume_data(lt::torrent_handle::save_info_dict);
+                ++triggered;
+            } catch (...) {
+                if (counted) {
+                    CompletePendingResumeSave();
+                }
+            }
+        }
+        if (triggered > 0) {
+            std::unique_lock<std::mutex> lock(resumeSaveMutex_);
+            resumeSaveCv_.wait_for(lock, timeout, [this] { return pendingResumeSaves_ == 0; });
+        }
+    }
+
+    void TriggerPeriodicSaves(Clock::time_point now)
+    {
+        std::vector<lt::torrent_handle> resumeHandles;
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            if (!session_ || stopping_) {
+                return;
+            }
+            for (const auto& item : tasks_) {
+                auto& task = *item.second;
+                if (!task.isDownloadTask || task.isolatedSession || task.removing ||
+                    task.suppressResumeSave.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                if (now - task.lastResumeSave < FastResumeSaveInterval) {
+                    continue;
+                }
+                task.lastResumeSave = now;
+                resumeHandles.push_back(task.handle);
+            }
+        }
+        for (const auto& handle : resumeHandles) {
+            try {
+                const auto st = handle.status(lt::status_flags_t{});
+                if (!st.has_metadata ||
+                    st.state == lt::torrent_status::checking_files ||
+                    st.state == lt::torrent_status::checking_resume_data) {
+                    continue;
+                }
+                handle.save_resume_data(lt::torrent_handle::save_info_dict);
+            } catch (...) {
+                // Ignore invalid or concurrently removed handles.
+            }
+        }
+        bool shouldSaveDht = false;
+        {
+            std::lock_guard<std::mutex> dhtLock(dhtMutex_);
+            shouldSaveDht = lastDhtSave_ == Clock::time_point{} ||
+                now - lastDhtSave_ >= DhtPeriodicSaveInterval;
+        }
+        if (shouldSaveDht) {
+            SaveDhtState(true);
+        }
+    }
+
     static std::string HashToHex(const lt::info_hash_t& hash)
     {
         return lt::aux::to_hex(hash.has_v1() ? hash.v1.to_string() : hash.v2.to_string());
@@ -725,7 +1427,9 @@ private:
         settings.set_bool(lt::settings_pack::listen_system_port_fallback, true);
         settings.set_bool(lt::settings_pack::validate_https_trackers, false);
         settings.set_bool(lt::settings_pack::no_connect_privileged_ports, false);
-        settings.set_bool(lt::settings_pack::prefer_rc4, false);
+        settings.set_bool(lt::settings_pack::prefer_rc4, true);
+        settings.set_str(lt::settings_pack::user_agent, "XPlayer/1.3.1");
+        settings.set_str(lt::settings_pack::peer_fingerprint, lt::generate_fingerprint("XP", 1, 3, 1, 0));
         settings.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
         settings.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_enabled);
         settings.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
@@ -733,14 +1437,20 @@ private:
         settings.set_int(lt::settings_pack::active_downloads, 16);
         settings.set_int(lt::settings_pack::active_seeds, 8);
         settings.set_int(lt::settings_pack::active_limit, 32);
-        settings.set_int(lt::settings_pack::unchoke_slots_limit, 16);
+        settings.set_int(lt::settings_pack::unchoke_slots_limit,
+            UnchokeSlotsForUpload(uploadLimitBytes_.load(std::memory_order_relaxed)));
         settings.set_int(lt::settings_pack::dht_upload_rate_limit, 32000);
+        settings.set_int(lt::settings_pack::dht_search_branching, 8);
+        settings.set_int(lt::settings_pack::dht_max_peers_reply, 100);
+        settings.set_int(lt::settings_pack::dht_max_dht_items, 700);
+        settings.set_bool(lt::settings_pack::dht_aggressive_lookups, true);
         settings.set_int(lt::settings_pack::peer_turnover, 8);
         settings.set_int(lt::settings_pack::peer_turnover_cutoff, 75);
         settings.set_int(lt::settings_pack::peer_turnover_interval, 15);
         settings.set_int(lt::settings_pack::min_reconnect_time, 3);
         settings.set_int(lt::settings_pack::peer_timeout, 25);
         settings.set_int(lt::settings_pack::connections_limit, 500);
+        settings.set_int(lt::settings_pack::half_open_limit, 64);
         settings.set_int(lt::settings_pack::connection_speed, 120);
         settings.set_int(lt::settings_pack::torrent_connect_boost, 100);
         settings.set_int(lt::settings_pack::peer_connect_timeout, 8);
@@ -749,7 +1459,7 @@ private:
         settings.set_int(lt::settings_pack::piece_timeout, 8);
         settings.set_int(lt::settings_pack::whole_pieces_threshold, 10);
         settings.set_int(lt::settings_pack::inactivity_timeout, 30);
-        settings.set_int(lt::settings_pack::max_failcount, 5);
+        settings.set_int(lt::settings_pack::max_failcount, 10);
         settings.set_int(lt::settings_pack::max_peerlist_size, 4000);
         settings.set_int(lt::settings_pack::max_paused_peerlist_size, 1000);
         settings.set_int(lt::settings_pack::max_out_request_queue, 1500);
@@ -770,11 +1480,10 @@ private:
         ConfigureProxy(settings);
         settings.set_int(lt::settings_pack::alert_mask,
             static_cast<int>(lt::alert_category::error | lt::alert_category::status |
-                lt::alert_category::piece_progress));
+                lt::alert_category::piece_progress | lt::alert_category::storage));
         lt::session_params params(std::move(settings));
-        if (!isolated) {
-            LoadDhtState(params);
-        }
+        (void)isolated;
+        LoadDhtState(params);
         params.disk_io_constructor = lt::posix_disk_io_constructor;
         return std::make_unique<lt::session>(std::move(params));
     }
@@ -796,9 +1505,10 @@ private:
             }
         }
         const int isolated = static_cast<int>(isolatedSessions.size());
+        const int effectiveUpload = uploadLimitBytes_.load(std::memory_order_relaxed) == 0 ? 0 : std::max(1, uploadLimitBytes_.load(std::memory_order_relaxed) / (1 + isolated));
         lt::settings_pack settings;
-        settings.set_int(lt::settings_pack::upload_rate_limit,
-            uploadLimitBytes_.load(std::memory_order_relaxed) == 0 ? 0 : std::max(1, uploadLimitBytes_.load(std::memory_order_relaxed) / (1 + isolated)));
+        settings.set_int(lt::settings_pack::upload_rate_limit, effectiveUpload);
+        settings.set_int(lt::settings_pack::unchoke_slots_limit, UnchokeSlotsForUpload(effectiveUpload));
         settings.set_int(lt::settings_pack::download_rate_limit,
             downloadLimitBytes_.load(std::memory_order_relaxed) == 0 ? 0 : std::max(1, downloadLimitBytes_.load(std::memory_order_relaxed) / (1 + isolated)));
         const auto apply = [&](lt::session& session) {
@@ -854,6 +1564,7 @@ private:
     int proxyPort_ = 0;
     std::atomic<int> uploadLimitBytes_{UploadBudget};
     std::atomic<int> downloadLimitBytes_{0};
+    std::atomic<int> listenPort_{DefaultListenPort};
     std::atomic<bool> enableDht_{true};
     std::atomic<bool> enableLsd_{true};
     mutable std::mutex engineMutex_;
@@ -863,6 +1574,16 @@ private:
     std::unique_ptr<lt::session> session_;
     std::unordered_map<std::string, std::shared_ptr<Task>> tasks_;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> netRefreshRequested_{false};
+    bool netCallbackRegistered_ = false;
+    uint32_t netCallbackId_ = 0;
+    std::mutex networkRefreshMutex_;
+    Clock::time_point lastNetworkRefresh_{};
+    std::mutex resumeSaveMutex_;
+    std::condition_variable resumeSaveCv_;
+    int pendingResumeSaves_ = 0;
+    mutable std::mutex trackerHealthMutex_;
+    std::unordered_map<std::string, TrackerHealth> trackerHealth_;
     std::thread alerts_;
     std::mutex signalMutex_;
     std::condition_variable signal_;
@@ -1646,7 +2367,9 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
 napi_value InitSession(const Args& args)
 {
     const auto root = args.String(args.values[0]);
-    const int port = args.Present(args.values[1]) ? args.Integer(args.values[1], 65535) : 0;
+    const int port = args.Present(args.values[1])
+        ? NormalizeListenPort(args.Integer(args.values[1], 65535))
+        : DefaultListenPort;
     // A visible physical network can still reject binding under a VPN policy.
     // Probe before adding the torrent, without sending a packet.
     if (allowSystemProxy.load()) {
@@ -1663,16 +2386,30 @@ napi_value InitSession(const Args& args)
 napi_value UpdateSettings(const Args& args)
 {
     const auto options = args.values[0];
+    int listenPort = -1;
+    const auto listenPortVal = args.Property(options, "listenPort");
+    if (args.Present(listenPortVal)) {
+        listenPort = NormalizeListenPort(args.Integer(listenPortVal, 65535));
+    }
     engine.UpdateSettings(args.Integer(args.Property(options, "uploadLimitBytes"), INT32_MAX),
         args.Integer(args.Property(options, "downloadLimitBytes"), INT32_MAX),
         args.Boolean(args.Property(options, "enableDht")), args.Boolean(args.Property(options, "enableLsd")),
-        args.Boolean(args.Property(options, "allowSystemProxy")));
+        args.Boolean(args.Property(options, "allowSystemProxy")), listenPort);
+    return nullptr;
+}
+
+napi_value RefreshNetwork(const Args&)
+{
+    engine.RefreshNetwork();
     return nullptr;
 }
 
 void ApplyTrackers(lt::add_torrent_params& params, const std::vector<std::string>& trackers,
     std::vector<std::string>& extraTrackers)
 {
+    if (params.ti && params.ti->priv()) {
+        return;
+    }
     constexpr size_t MaxTrackers = 150;
     constexpr size_t ReservedFallbackCount = 36;
     const auto isValidTracker = [](const std::string& url) {
@@ -1687,6 +2424,17 @@ void ApplyTrackers(lt::add_torrent_params& params, const std::vector<std::string
             reservedTail.push_back(std::move(extraTrackers[i]));
         }
     }
+    std::vector<std::string> externalHead;
+    externalHead.reserve(tailStart);
+    for (size_t i = 0; i < tailStart; ++i) {
+        if (isValidTracker(extraTrackers[i])) {
+            externalHead.push_back(std::move(extraTrackers[i]));
+        }
+    }
+    std::vector<std::string> healthyExternal;
+    std::vector<std::string> normalExternal;
+    std::vector<std::string> degradedExternal;
+    engine.RankTrackersByHealth(externalHead, healthyExternal, normalExternal, degradedExternal);
     params.trackers.clear();
     params.tracker_tiers.clear();
     const auto appendUnique = [&](const std::string& url) {
@@ -1695,20 +2443,28 @@ void ApplyTrackers(lt::add_torrent_params& params, const std::vector<std::string
         params.trackers.push_back(url);
         params.tracker_tiers.push_back(static_cast<int>(params.tracker_tiers.size()));
     };
-    // Reserve slots so trailing built-in fallback trackers are never truncated by long external lists.
+    // Priority: 1) torrent/magnet original trackers, 2) healthy session trackers,
+    // 3) reserved built-in fallback tail, 4) remaining external trackers, 5) degraded last.
     const size_t nonReservedBudget = MaxTrackers > reservedTail.size() ? MaxTrackers - reservedTail.size() : 0;
     for (const auto& tracker : trackers) {
+        if (params.trackers.size() >= nonReservedBudget) break;
+        appendUnique(tracker);
+    }
+    for (const auto& tracker : healthyExternal) {
         if (params.trackers.size() >= nonReservedBudget) break;
         appendUnique(tracker);
     }
     for (const auto& tracker : reservedTail) {
         appendUnique(tracker);
     }
-    for (size_t i = 0; i < tailStart && params.trackers.size() < MaxTrackers; ++i) {
-        appendUnique(extraTrackers[i]);
+    for (const auto& tracker : normalExternal) {
+        if (params.trackers.size() >= MaxTrackers) break;
+        appendUnique(tracker);
     }
-    params.url_seeds.clear();
-    params.http_seeds.clear();
+    for (const auto& tracker : degradedExternal) {
+        if (params.trackers.size() >= MaxTrackers) break;
+        appendUnique(tracker);
+    }
 }
 
 std::vector<std::string> ReadExtraTrackers(const Args& args, napi_value options)
@@ -1758,7 +2514,9 @@ napi_value AddSource(const Args& args)
         throw "BT_INVALID_SOURCE";
     }
     auto extraTrackers = ReadExtraTrackers(args, options);
-    ApplyTrackers(params, trackers, extraTrackers);
+    if (!(params.ti && params.ti->priv())) {
+        ApplyTrackers(params, trackers, extraTrackers);
+    }
     if (args.Boolean(args.Property(options, "sequential"))) {
         params.flags |= lt::torrent_flags::sequential_download;
     }
@@ -1812,7 +2570,9 @@ napi_value AddSourceAsync(const Args& args)
         if (error) {
             throw "BT_INVALID_SOURCE";
         }
-        ApplyTrackers(params, trackers, *extraTrackers);
+        if (!(params.ti && params.ti->priv())) {
+            ApplyTrackers(params, trackers, *extraTrackers);
+        }
         if (sequential) {
             params.flags |= lt::torrent_flags::sequential_download;
         }
@@ -2190,6 +2950,8 @@ struct StatusSnapshot {
     bool hasPlayable = false;
     int trackerCount = 0;
     int workingCount = 0;
+    int listenPort = 0;
+    bool hasIncoming = false;
 
     void Read(const std::shared_ptr<Task>& task, bool includeFiles, bool includeTrackers)
     {
@@ -2198,6 +2960,8 @@ struct StatusSnapshot {
         } else {
             status = task->handle.status(lt::status_flags_t{});
         }
+        listenPort = engine.ListenPort();
+        hasIncoming = status.has_incoming;
         hasPlayable = includeTrackers;
         playableFileIndices.clear();
         if (status.has_metadata && includeFiles) task->handle.file_progress(bytes);
@@ -2243,6 +3007,7 @@ struct StatusSnapshot {
         }
         if (includeTrackers) {
             const auto trackers = task->handle.trackers();
+            engine.RecordTrackerHealth(trackers);
             const auto working = std::count_if(trackers.begin(), trackers.end(), [](const lt::announce_entry& tracker) {
                 return std::any_of(tracker.endpoints.begin(), tracker.endpoints.end(), [](const lt::announce_endpoint& endpoint) {
                     return std::any_of(endpoint.info_hashes.begin(), endpoint.info_hashes.end(), [](const lt::announce_infohash& hash) {
@@ -2296,6 +3061,8 @@ struct StatusSnapshot {
         value.Set(result, "listPeers", value.Number(status.list_peers));
         value.Set(result, "listSeeds", value.Number(status.list_seeds));
         value.Set(result, "connectCandidates", value.Number(status.connect_candidates));
+        value.Set(result, "listenPort", value.Number(listenPort));
+        value.Set(result, "hasIncoming", value.Boolean(hasIncoming));
         if (hasPlayable) {
             napi_value playableList;
             Check(napi_create_array_with_length(value.env, playableFileIndices.size(), &playableList));
@@ -2348,7 +3115,9 @@ napi_value GetDownloadStatus(const Args& args)
 
 napi_value PauseTask(const Args& args)
 {
-    args.RequireTask()->handle.pause();
+    const auto task = args.RequireTask();
+    task->handle.pause();
+    engine.TriggerResumeSaveIfEligible(*task);
     return nullptr;
 }
 
@@ -2619,6 +3388,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"resumeTask", nullptr, Call<ResumeTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resumeTaskAsync", nullptr, Call<ResumeTaskAsync>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"refreshPeers", nullptr, Call<RefreshPeers>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"refreshNetwork", nullptr, Call<RefreshNetwork>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reconnectTask", nullptr, Call<ReconnectTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"removeTask", nullptr, Call<RemoveTask>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"removeTaskAsync", nullptr, Call<RemoveTaskAsync>, nullptr, nullptr, nullptr, napi_default, nullptr},

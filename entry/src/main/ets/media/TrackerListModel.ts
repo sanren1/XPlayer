@@ -45,18 +45,32 @@ export const FALLBACK_TRACKERS: ReadonlyArray<string> = [
   'udp://p4p.arenabg.com:1337/announce',
   'udp://tracker.leechers-paradise.org:6969/announce',
   'udp://retracker01-msk-virt.corbina.net:80/announce',
-  'udp://tracker.qu.ax:6969/announce'
+  'udp://tracker.qu.ax:6969/announce',
+  'https://tracker.opentrackr.org:443/announce',
+  'udp://tracker.srv00.com:6969/announce',
+  'udp://tracker.fnix.net:6969/announce'
 ];
+
+export function normalizeTrackerUrlKey(url: string): string {
+  const match: RegExpMatchArray | null = /^(https?|udp):\/\/([^/?#]+)(.*)$/i.exec(url);
+  if (match === null) return url.toLowerCase();
+  return match[1].toLowerCase() + '://' + match[2].toLowerCase() + match[3];
+}
 
 export function parseTrackerList(rawText: string, maxCount: number = 150): Array<string> {
   const limit: number = Math.min(150, Math.floor(maxCount));
-  const urls: Set<string> = new Set<string>();
+  const seen: Set<string> = new Set<string>();
+  const urls: Array<string> = [];
   for (const line of rawText.split(/\r?\n/)) {
-    if (urls.size >= limit) break;
+    if (urls.length >= limit) break;
     const value: string = line.trim();
-    if (/^(?:https?|udp):\/\/[^\s\u0000-\u001f\u007f]+$/.test(value)) urls.add(value);
+    if (!/^(?:https?|udp):\/\/[^\s\u0000-\u001f\u007f]+$/i.test(value)) continue;
+    const key: string = normalizeTrackerUrlKey(value);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    urls.push(value);
   }
-  return Array.from(urls);
+  return urls;
 }
 
 export function sanitizeBtBaseUrl(raw: string | undefined, fallback: string): string {

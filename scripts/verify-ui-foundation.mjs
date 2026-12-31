@@ -16,7 +16,7 @@ assert.match(glass, /materialType: hdsMaterial\.MaterialType\.IMMERSIVE/);
 assert.match(touch, /hdsFloatingStyle\(this\.materialLevel\)/);
 assert.match(touch, /\.barOverlap\(true\)\.barPosition\(BarPosition\.End\)/);
 assert.match(touch, /\.responseRegion\(\{ x: BAR_INSET, y: BAR_INSET, width: widthVp, height: this\.fixedHeight \}\)/);
-assert.match(touch, /\.onTabBarClick\([\s\S]*?if \(this\.isEnabled\) this\.onTap\(\)/);
+assert.match(touch, /\.onTabBarClick\([\s\S]*?if \(this\.isEnabled && this\.interactive\) this\.onTap\(\)/);
 assert.match(touch, /canUseMaterial\(this\.materialEnabled, this\.materialLevel\)[\s\S]*?else \{\s*Button\([\s\S]*?Tokens.surface/);
 assert.equal((glass.match(/\.attributeModifier\(this\.ensureTouchFeedback\(\)\)/g) ?? []).length, 2);
 assert.doesNotMatch(glass, /\.attributeModifier\(new TouchFeedback\(/);

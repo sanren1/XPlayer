@@ -923,6 +923,7 @@ export struct SettingsContent {
         downloadLimit: this.settings.btDownloadLimitKbps ?? 0,
         enableDht: this.settings.btEnableDht ?? true, enableLsd: this.settings.btEnableLsd ?? true,
         useSystemProxy: this.settings.btUseSystemProxy ?? false,
+        listenPort: this.settings.btListenPort ?? 51413,
         prebufferMb: this.settings.btPrebufferMb ?? 2,
         subsection: this.subsection,
         narrow: this.narrow, topClearance: this.topClearance, bottomClearance: this.bottomClearance,

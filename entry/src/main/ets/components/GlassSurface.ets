@@ -160,6 +160,7 @@ export struct TouchLightButton {
   @Prop horizontalPadding: number = 0;
   @Prop darkGlass: boolean = false;
   @Prop isEnabled: boolean = true;
+  @Prop interactive: boolean = true;
   @Prop a11yLabel: string = '';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
@@ -201,8 +202,9 @@ export struct TouchLightButton {
     .responseRegion({ x: BAR_INSET, y: BAR_INSET, width: widthVp, height: this.fixedHeight })
     .clip(false)
     .enabled(this.isEnabled)
+    .hitTestBehavior(this.interactive ? HitTestMode.Default : HitTestMode.None)
     .accessibilityText(this.a11yLabel)
-    .onTabBarClick((): void => { if (this.isEnabled) this.onTap(); })
+    .onTabBarClick((): void => { if (this.isEnabled && this.interactive) this.onTap(); })
   }
 
   build() {
@@ -249,17 +251,19 @@ export struct TouchLightButton {
         }
       }
       .width(this.resolvedWidth()).height(this.fixedHeight)
+      .hitTestBehavior(this.interactive ? HitTestMode.Default : HitTestMode.None)
       .clip(false)
     } else {
       Button({ type: ButtonType.Capsule }) {
         this.content()
       }
       .width(this.fixedWidth).height(this.fixedHeight)
-      .padding(this.horizontalPadding > 0 ? { left: this.horizontalPadding, right: this.horizontalPadding } : 0)
+      .padding(this.horizontalPadding > 0 ? { left: this.horizontalPadding, right: this.horizontalPadding, top: 0, bottom: 0 } : 0)
       .backgroundColor(this.darkGlass ? '#141A24' : Tokens.surface)
       .enabled(this.isEnabled)
+      .hitTestBehavior(this.interactive ? HitTestMode.Default : HitTestMode.None)
       .accessibilityText(this.a11yLabel)
-      .onClick((): void => this.onTap())
+      .onClick((): void => { if (this.interactive) this.onTap(); })
     }
   }
 }

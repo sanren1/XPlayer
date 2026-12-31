@@ -344,12 +344,17 @@ struct KeywordPickerDialog {
       if (this.keywords.length > 0) {
         Flex({ wrap: FlexWrap.Wrap }) {
           ForEach(this.keywords, (kw: string) => {
-            Button(kw, { type: ButtonType.Capsule })
+            Button({ type: ButtonType.Capsule }) {
+              Text(kw)
+                .fontSize(Tokens.fontCaption)
+                .fontWeight(this.activeKeyword === kw ? FontWeight.Bold : FontWeight.Normal)
+                .fontColor(this.activeKeyword === kw ? Tokens.accent : Tokens.text)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
               .height(34)
-              .padding({ left: 12, right: 12 })
-              .fontSize(Tokens.fontCaption)
-              .fontWeight(this.activeKeyword === kw ? FontWeight.Bold : FontWeight.Normal)
-              .fontColor(this.activeKeyword === kw ? Tokens.accent : Tokens.text)
+              .constraintSize({ maxWidth: '100%' })
+              .padding({ left: 12, right: 12, top: 0, bottom: 0 })
               .backgroundColor(this.activeKeyword === kw ? Tokens.accentSoft : Tokens.card)
               .margin({ right: Tokens.space2, bottom: Tokens.space2 })
               .accessibilitySelected(this.activeKeyword === kw)
@@ -812,7 +817,7 @@ struct EpisodeSourcesSheet {
             }
           }) {
             Row({ space: 3 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(12).fontColor([Tokens.accent])
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(12).fontWeight(FontWeight.Bold).fontColor([Tokens.accent])
               Text('下载').fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.accent)
             }.padding({ left: 10, right: 10 })
           }
@@ -840,7 +845,7 @@ struct EpisodeSourcesSheet {
           .layoutWeight(1)
         Button('换关键词', { type: ButtonType.Capsule })
           .height(30)
-          .padding({ left: 10, right: 10 })
+          .padding({ left: 10, right: 10, top: 0, bottom: 0 })
           .fontSize(Tokens.fontCaption)
           .fontColor(Tokens.text)
           .backgroundColor(Tokens.card)
@@ -3563,7 +3568,7 @@ struct AggregateDetailPage {
         Blank()
         Button('换关键词', { type: ButtonType.Capsule })
           .height(32)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 12, right: 12, top: 0, bottom: 0 })
           .fontSize(Tokens.fontCaption)
           .fontColor(HERO_TEXT)
           .backgroundColor(HERO_CHIP_BG)
@@ -3757,7 +3762,7 @@ struct AggregateDetailPage {
             onTap: (): void => this.pickBt(item, 'download')
           }) {
             Row({ space: 3 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(12).fontColor([Tokens.accentOnDark])
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(12).fontWeight(FontWeight.Bold).fontColor([Tokens.accentOnDark])
               Text('下载').fontColor(Tokens.accentOnDark).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
             }.padding({ left: 12, right: 12 })
           }
@@ -3803,7 +3808,7 @@ struct AggregateDetailPage {
         .bindMenu(this.movieSortMenu(), { systemMaterial: immersiveMenuMaterial() })
         Button('换关键词', { type: ButtonType.Capsule })
           .height(30)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 12, right: 12, top: 0, bottom: 0 })
           .fontSize(Tokens.fontCaption)
           .fontColor(HERO_TEXT)
           .backgroundColor(HERO_CHIP_BG)
@@ -5220,7 +5225,7 @@ struct AggregateDetailPage {
         Blank()
         Button('换关键词', { type: ButtonType.Capsule })
           .height(30)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 12, right: 12, top: 0, bottom: 0 })
           .fontSize(Tokens.fontCaption)
           .fontColor(HERO_TEXT)
           .backgroundColor(HERO_CHIP_BG)
@@ -5420,7 +5425,7 @@ struct AggregateDetailPage {
         Blank()
         Button('换关键词', { type: ButtonType.Capsule })
           .height(30)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 12, right: 12, top: 0, bottom: 0 })
           .fontSize(Tokens.fontCaption)
           .fontColor(HERO_TEXT)
           .backgroundColor(HERO_CHIP_BG)
@@ -5732,7 +5737,7 @@ struct MovieBtItemCard {
             onTap: (): void => this.onDownload(this.row.item)
           }) {
             Row({ space: 3 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(12).fontColor([Tokens.accentOnDark])
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(12).fontWeight(FontWeight.Bold).fontColor([Tokens.accentOnDark])
               Text('下载').fontColor(Tokens.accentOnDark).fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium)
             }.padding({ left: 12, right: 12 })
           }
@@ -5833,7 +5838,7 @@ struct EpisodeBtItemRow {
             onTap: (): void => this.onDownload()
           }) {
             Row({ space: 3 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line_circle_fill')).fontSize(12).fontColor([Tokens.accent])
+              SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(12).fontWeight(FontWeight.Bold).fontColor([Tokens.accent])
               Text('下载').fontSize(Tokens.fontCaption).fontWeight(FontWeight.Medium).fontColor(Tokens.accent)
             }.padding({ left: 10, right: 10 })
           }

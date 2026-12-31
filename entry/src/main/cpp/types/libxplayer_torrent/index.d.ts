@@ -28,6 +28,8 @@ export interface TorrentStatus {
   readonly listPeers?: number;
   readonly listSeeds?: number;
   readonly connectCandidates?: number;
+  readonly listenPort?: number;
+  readonly hasIncoming?: boolean;
   readonly playableFileIndices?: Array<number>;
 }
 
@@ -37,6 +39,7 @@ export interface TorrentSessionSettings {
   readonly enableDht: boolean;
   readonly enableLsd: boolean;
   readonly allowSystemProxy: boolean;
+  readonly listenPort?: number;
 }
 
 export interface AddTorrentOptions {
@@ -72,6 +75,7 @@ export function pauseTask(taskId: string): void;
 export function resumeTask(taskId: string): void;
 export function resumeTaskAsync(taskId: string): Promise<void>;
 export function refreshPeers(taskId: string): boolean;
+export function refreshNetwork(): void;
 export function reconnectTask(taskId: string): boolean;
 export function removeTask(taskId: string, deleteFiles: boolean): void;
 export function removeTaskAsync(taskId: string, deleteFiles?: boolean): Promise<void>;

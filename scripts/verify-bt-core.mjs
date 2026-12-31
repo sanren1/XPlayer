@@ -377,6 +377,7 @@ const Manager = runInNewContext(stripTypeScriptTypes(downloads.replace(/^import\
   setTimeout: callback => { timers.push(callback); },
   DEFAULT_TRACKER_LIST_URL,
   isBtTransferActive: state => state === 'queued' || state === 'downloading' || state === 'copying',
+  currentBtListenPort: () => 51413,
   planBtSavePaths, splitBtRelativePath,
   TrackerListService: { forCache: () => ({ getTrackers: async () => [] }) },
   torrentNapi: {

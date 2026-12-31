@@ -6,7 +6,7 @@ import type { AddTorrentOptions, TorrentFileInfo, TorrentMetadata, TorrentStatus
 import { BtProgressStore } from '../data/BtProgressStore';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import type { BtProgressEntry } from '../data/UnifiedContinueModel';
-import type { AppPreferences, PreferencesPatch } from '../data/PreferencesModel';
+import { AppPreferences, DEFAULT_BT_LISTEN_PORT, PreferencesPatch, normalizeBtListenPort } from '../data/PreferencesModel';
 import { BtDownloadManager, cleanBtDownloadCache } from './BtDownloadManager';
 import { TrackerListService } from './TrackerListService';
 import { FALLBACK_TRACKERS } from './TrackerListModel';
@@ -68,19 +68,25 @@ export function unregisterExternalBtStream(key: string): void {
   externalActiveStreams.delete(key);
 }
 let cacheMaintenance: Promise<void> = Promise.resolve();
+let configuredListenPort: number = DEFAULT_BT_LISTEN_PORT;
+
+export function currentBtListenPort(): number {
+  return configuredListenPort;
+}
 
 export function applyBtNetworkPreferences(context: common.UIAbilityContext | undefined, settings: AppPreferences,
   patch?: PreferencesPatch): void {
   if (context === undefined) return;
   if (patch !== undefined && patch.btMaxConcurrentDownloads === undefined && patch.btUploadLimitKbps === undefined &&
     patch.btDownloadLimitKbps === undefined && patch.btEnableDht === undefined && patch.btEnableLsd === undefined &&
-    patch.btUseSystemProxy === undefined) return;
+    patch.btUseSystemProxy === undefined && patch.btListenPort === undefined) return;
   const uploadLimitBytes: number = (settings.btUploadLimitKbps ?? 512) * 1024;
   const downloadLimitBytes: number = (settings.btDownloadLimitKbps ?? 0) * 1024;
   const enableDht: boolean = settings.btEnableDht ?? true;
   const enableLsd: boolean = settings.btEnableLsd ?? true;
+  configuredListenPort = normalizeBtListenPort(settings.btListenPort);
   torrentNapi.updateSettings({ uploadLimitBytes, downloadLimitBytes, enableDht, enableLsd,
-    allowSystemProxy: settings.btUseSystemProxy ?? false });
+    allowSystemProxy: settings.btUseSystemProxy ?? false, listenPort: configuredListenPort });
   BtDownloadManager.get(context).setConcurrency(settings.btMaxConcurrentDownloads ?? 2);
 }
 
@@ -427,7 +433,7 @@ export class BtStreamSession {
       else await trimBtStreamCache(this.context.cacheDir, 0);
       this.checkOpen();
       const root: string = this.downloadPickerRoot || this.context.cacheDir + '/bt-stream';
-      torrentNapi.initSession(this.context.cacheDir);
+      torrentNapi.initSession(this.context.cacheDir, currentBtListenPort());
       const options: AddTorrentOptions = {
         magnet: source.magnet, torrentBytes: source.torrentBytes, saveDir: root, trackers, sequential: true
       };

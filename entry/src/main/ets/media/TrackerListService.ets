@@ -4,7 +4,7 @@ import { http } from '@kit.NetworkKit';
 import {
   DEFAULT_TRACKER_LIST_URL, DEFAULT_TRACKER_SOURCE_NAME, FALLBACK_TRACKERS, TRACKER_CACHE_TTL_MS,
   TRACKER_LIST_MIRRORS, TrackerListSource, decodeTrackerSources, defaultTrackerSources, encodeTrackerSources,
-  parseTrackerList, sanitizeBtTrackerUrl
+  normalizeTrackerUrlKey, parseTrackerList, sanitizeBtTrackerUrl
 } from './TrackerListModel';
 
 const TRACKER_TIMEOUT_MS: number = 5000;
@@ -187,15 +187,22 @@ export class TrackerListService {
   }
 
   private mergeWithFallbacks(networkTrackers: ReadonlyArray<string>): Array<string> {
-    const merged: Set<string> = new Set<string>();
+    const seen: Set<string> = new Set<string>();
+    const merged: Array<string> = [];
     for (const tracker of networkTrackers) {
-      if (merged.size >= MAX_MERGED_NETWORK_TRACKERS) break;
-      merged.add(tracker);
+      if (merged.length >= MAX_MERGED_NETWORK_TRACKERS) break;
+      const key: string = normalizeTrackerUrlKey(tracker);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(tracker);
     }
     for (const fallback of FALLBACK_TRACKERS) {
-      merged.add(fallback);
+      const key: string = normalizeTrackerUrlKey(fallback);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(fallback);
     }
-    return Array.from(merged);
+    return merged;
   }
 
   private async fetchAllEnabledSources(): Promise<TrackerRefreshResult> {
@@ -208,17 +215,21 @@ export class TrackerListService {
     const lists: Array<Array<string>> = await Promise.all(
       enabled.map((source: TrackerListSource): Promise<Array<string>> => this.fetchSourceWithMirrors(source.url))
     );
-    const mergedNetwork: Set<string> = new Set<string>();
+    const mergedNetworkSeen: Set<string> = new Set<string>();
+    const mergedNetwork: Array<string> = [];
     let sourceCount: number = 0;
     for (const list of lists) {
       if (list.length > 0) sourceCount += 1;
       for (const tracker of list) {
-        if (mergedNetwork.size >= MAX_MERGED_NETWORK_TRACKERS) break;
-        mergedNetwork.add(tracker);
+        if (mergedNetwork.length >= MAX_MERGED_NETWORK_TRACKERS) break;
+        const key: string = normalizeTrackerUrlKey(tracker);
+        if (mergedNetworkSeen.has(key)) continue;
+        mergedNetworkSeen.add(key);
+        mergedNetwork.push(tracker);
       }
     }
-    if (mergedNetwork.size > 0) {
-      const trackers: Array<string> = this.mergeWithFallbacks(Array.from(mergedNetwork));
+    if (mergedNetwork.length > 0) {
+      const trackers: Array<string> = this.mergeWithFallbacks(mergedNetwork);
       await this.write({ url: cacheKey, updatedMs: Date.now(), trackers });
       return { trackers, fromNetwork: true, sourceCount };
     }

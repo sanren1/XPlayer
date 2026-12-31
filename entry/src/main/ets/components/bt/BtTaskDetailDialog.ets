@@ -96,6 +96,10 @@ export struct BtTaskDetailDialog {
     if (task.state === 'copying') return '正在保存';
     if (task.state === 'completed') return '已完成';
     if (task.state === 'error') return task.errorMessage ?? '下载未完成';
+    if (task.checking === true) {
+      const pct: number = Math.min(99, Math.max(0, Math.floor((task.checkingProgress ?? 0) * 100)));
+      return pct > 0 ? `正在校验数据 ${pct}%` : '正在校验数据';
+    }
     return '下载中';
   }
 
@@ -215,6 +219,13 @@ export struct BtTaskDetailDialog {
             ListRow({ title: '做种节点', trailing: String(this.snapshot.numSeeds) })
             RowDivider()
             ListRow({ title: '有效 / 总 Tracker', trailing: this.snapshot.workingTrackers + ' / ' + this.snapshot.numTrackers })
+            if (this.snapshot.listenPort !== undefined && this.snapshot.listenPort > 0) {
+              RowDivider()
+              ListRow({
+                title: '监听端口',
+                trailing: `${this.snapshot.listenPort}${this.snapshot.hasIncoming === true ? ' · 已接收连入' : ''}`
+              })
+            }
             }
           }
           if (this.snapshot.files.length > 0) {

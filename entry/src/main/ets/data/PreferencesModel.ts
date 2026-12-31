@@ -60,6 +60,16 @@ export const BT_UPLOAD_LIMIT_OPTIONS: ReadonlyArray<number> = [0, 512, 1024, 204
 export const BT_DOWNLOAD_LIMIT_OPTIONS: ReadonlyArray<number> = [0, 5120, 10240, 20480];
 export const BT_PREBUFFER_OPTIONS: ReadonlyArray<number> = [1, 2, 4];
 export const BT_CACHE_LIMIT_OPTIONS: ReadonlyArray<number> = [512, 1024, 2048, 4096];
+export const DEFAULT_BT_LISTEN_PORT: number = 51413;
+
+export function isValidBtListenPort(value: Object | undefined): boolean {
+  return typeof value === 'number' && Number.isInteger(value) &&
+    (value === 0 || (value >= 1024 && value <= 65535));
+}
+
+export function normalizeBtListenPort(value: Object | undefined): number {
+  return isValidBtListenPort(value) ? value as number : DEFAULT_BT_LISTEN_PORT;
+}
 
 export function mpvHwdecValue(mode: DecodeMode | undefined): string {
   if (mode === 'sw') return 'no';
@@ -133,6 +143,7 @@ export interface AppPreferences {
   readonly btEnableDht?: boolean;
   readonly btEnableLsd?: boolean;
   readonly btUseSystemProxy?: boolean;
+  readonly btListenPort?: number;
   readonly btPrebufferMb?: number;
   readonly btStreamCacheLimitMb?: number;
   readonly defaultSpeed?: number;
@@ -210,6 +221,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   btEnableDht: true,
   btEnableLsd: true,
   btUseSystemProxy: false,
+  btListenPort: DEFAULT_BT_LISTEN_PORT,
   btPrebufferMb: 2,
   btStreamCacheLimitMb: 2048,
   defaultSpeed: 1.0,
@@ -314,6 +326,7 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.btEnableDht === undefined || typeof settings.btEnableDht === 'boolean') &&
     (settings.btEnableLsd === undefined || typeof settings.btEnableLsd === 'boolean') &&
     (settings.btUseSystemProxy === undefined || typeof settings.btUseSystemProxy === 'boolean') &&
+    (settings.btListenPort === undefined || isValidBtListenPort(settings.btListenPort)) &&
     (settings.btPrebufferMb === undefined || BT_PREBUFFER_OPTIONS.includes(settings.btPrebufferMb)) &&
     (settings.btStreamCacheLimitMb === undefined || BT_CACHE_LIMIT_OPTIONS.includes(settings.btStreamCacheLimitMb)) &&
     (settings.gesturesEnabled === undefined || typeof settings.gesturesEnabled === 'boolean') &&
@@ -398,6 +411,7 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     btEnableDht: settings.btEnableDht ?? true,
     btEnableLsd: settings.btEnableLsd ?? true,
     btUseSystemProxy: settings.btUseSystemProxy ?? false,
+    btListenPort: normalizeBtListenPort(settings.btListenPort),
     btPrebufferMb: settings.btPrebufferMb ?? 2,
     btStreamCacheLimitMb: settings.btStreamCacheLimitMb ?? 2048,
     defaultSpeed: settings.defaultSpeed ?? DEFAULT_PREFERENCES.defaultSpeed,
@@ -510,6 +524,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       btEnableDht: typeof data['btEnableDht'] === 'boolean' ? data['btEnableDht'] as boolean : true,
       btEnableLsd: typeof data['btEnableLsd'] === 'boolean' ? data['btEnableLsd'] as boolean : true,
       btUseSystemProxy: typeof data['btUseSystemProxy'] === 'boolean' ? data['btUseSystemProxy'] as boolean : false,
+      btListenPort: normalizeBtListenPort(data['btListenPort']),
       btPrebufferMb: pick(data['btPrebufferMb'], BT_PREBUFFER_OPTIONS, 2),
       btStreamCacheLimitMb: pick(data['btStreamCacheLimitMb'], BT_CACHE_LIMIT_OPTIONS, 2048),
       seekStepSeconds: pick(data['seekStepSeconds'], SEEK_STEPS, DEFAULT_PREFERENCES.seekStepSeconds),
@@ -652,6 +667,7 @@ export interface PreferencesPatch {
   readonly btEnableDht?: boolean;
   readonly btEnableLsd?: boolean;
   readonly btUseSystemProxy?: boolean;
+  readonly btListenPort?: number;
   readonly btPrebufferMb?: number;
   readonly btStreamCacheLimitMb?: number;
   readonly defaultSpeed?: number;
@@ -726,6 +742,7 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     btEnableDht: patch.btEnableDht ?? s.btEnableDht,
     btEnableLsd: patch.btEnableLsd ?? s.btEnableLsd,
     btUseSystemProxy: patch.btUseSystemProxy ?? s.btUseSystemProxy,
+    btListenPort: patch.btListenPort ?? s.btListenPort,
     btPrebufferMb: patch.btPrebufferMb ?? s.btPrebufferMb,
     btStreamCacheLimitMb: patch.btStreamCacheLimitMb ?? s.btStreamCacheLimitMb,
     defaultSpeed: patch.defaultSpeed !== undefined ? patch.defaultSpeed : s.defaultSpeed,

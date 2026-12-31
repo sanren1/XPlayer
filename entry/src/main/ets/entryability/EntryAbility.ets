@@ -4,6 +4,7 @@ import { WindowSystemControls, installWindowSystemControls } from '../player/Win
 import { beginDiagnosticSession, recordDiagnostic } from '../diagnostics/DiagnosticLog';
 import { setPlayerAbilityBackground } from '../player/PlayerAvSessionAdapter';
 import { cleanBtDownloadCache } from '../media/BtDownloadManager';
+import torrentNapi from 'libxplayer_torrent.so';
 
 export default class EntryAbility extends UIAbility {
   private windowSystemControls: WindowSystemControls | undefined = undefined;
@@ -46,6 +47,11 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     setPlayerAbilityBackground(false);
+    try {
+      torrentNapi.refreshNetwork();
+    } catch (_) {
+      // Safe no-op when torrent engine is not initialized.
+    }
   }
 
   onWindowStageDestroy(): void {

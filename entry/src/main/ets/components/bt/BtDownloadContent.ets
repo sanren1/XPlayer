@@ -496,22 +496,101 @@ export struct BtDownloadContent {
   private confirmCancel(row: BtDownloadTaskView): void {
     const current: BtDownloadTaskView = this.latestRow(row);
     const label: string = current.state === 'error' ? '移除任务' : '取消下载';
-    this.openConfirmation(label + '？', `「${current.title}」将从下载列表移除，已保存的本地文件会保留。`, label,
-      (): void => { void this.manager?.cancel(current.taskId); });
+    const savedCount: number = current.savedLocalPaths.length;
+    const message: string = savedCount > 0
+      ? `「${current.title}」将从下载列表移除，未完成的本地缓存会自动清理。`
+      : `「${current.title}」将从下载列表移除，已下载的本地缓存会自动清理。`;
+    this.openConfirmation(label + '？', message, label,
+      (deleteLocal: boolean): void => { void this.cancelDownloadTask(current.taskId, deleteLocal); }, savedCount);
+  }
+
+  private async cancelDownloadTask(taskId: string, deleteLocal: boolean): Promise<void> {
+    try {
+      await this.manager?.cancel(taskId, deleteLocal);
+    } catch (error) {
+      if (this.alive) {
+        this.getUIContext().getPromptAction().showToast({ message: formatBtErrorMessage(error as Error) });
+      }
+    }
   }
 
   private confirmClearCompleted(row?: BtDownloadTaskView): void {
-    const title: string = row ? '删除整个任务？' : '清除已完成记录？';
-    const message: string = row ? `「${row.title}」` : '已保存的本地文件会保留。';
-    this.openConfirmation(title, message, row ? '删除任务' : '清除记录', (deleteLocal: boolean): void => {
-      if (row !== undefined && deleteLocal) {
-        void this.deleteTaskFiles(row);
+    if (row !== undefined) {
+      const current: BtDownloadTaskView = this.latestRow(row);
+      this.openConfirmation('删除整个任务？', `「${current.title}」`, '删除任务', (deleteLocal: boolean): void => {
+        if (deleteLocal) {
+          void this.deleteTaskFiles(current);
+          return;
+        }
+        if (this.manager?.clearCompleted(current.taskId) === false) {
+          this.getUIContext().getPromptAction().showToast({ message: '正在处理文件，请稍后再试' });
+        }
+      }, current.savedLocalPaths.length);
+      return;
+    }
+    const completed: Array<BtDownloadTaskView> = this.rows.filter(
+      (item: BtDownloadTaskView): boolean => item.state === 'completed');
+    const totalFiles: number = completed.reduce(
+      (sum: number, item: BtDownloadTaskView): number => sum + item.savedLocalPaths.length, 0);
+    this.openConfirmation(
+      '清除已完成记录？',
+      totalFiles > 0 ? '将清除全部已完成下载记录。' : '已保存的本地文件会保留。',
+      '清除记录',
+      (deleteLocal: boolean): void => {
+      if (deleteLocal && totalFiles > 0) {
+        void this.deleteCompletedTasksFiles(completed);
         return;
       }
-      if (this.manager?.clearCompleted(row?.taskId) === false) {
+      if (this.manager?.clearCompleted() === false) {
         this.getUIContext().getPromptAction().showToast({ message: '正在处理文件，请稍后再试' });
       }
-    }, row?.savedLocalPaths.length ?? 0);
+    }, totalFiles);
+  }
+
+  private async deleteCompletedTasksFiles(rows: Array<BtDownloadTaskView>): Promise<void> {
+    const manager = this.manager;
+    if (manager === undefined || this.deletingTask) return;
+    const total: number = rows.reduce(
+      (sum: number, item: BtDownloadTaskView): number => sum + item.savedLocalPaths.length, 0);
+    let deleted = 0;
+    let missing = 0;
+    let failed = 0;
+    let historyFailures = 0;
+    let reason = '';
+    try {
+      for (const row of rows) {
+        if (row.savedLocalPaths.length === 0) {
+          manager.clearCompleted(row.taskId);
+          continue;
+        }
+        this.deletingTask = row.taskId;
+        for (const uri of row.savedLocalPaths) {
+          this.deletionProgress = '正在删除 ' + (deleted + missing + failed + historyFailures + 1) + '/' + total;
+          try {
+            const result = await manager.removeCompletedFile(row.taskId, uri, true);
+            if (result === 'missing') missing++;
+            else deleted++;
+          } catch (error) {
+            if ((error as Error).message === 'BT_HISTORY_FAILED') {
+              historyFailures++;
+              continue;
+            }
+            failed++;
+            if (!reason) reason = formatBtErrorMessage(error as Error);
+          }
+        }
+      }
+      if (!this.alive) return;
+      const summary = `已删除 ${deleted} 个文件` + (missing ? `，${missing} 个已不存在` : '') +
+        (historyFailures ? `，另有 ${historyFailures} 个文件已处理但观看记录清理失败` : '');
+      if (failed) {
+        this.getUIContext().showAlertDialog({ title: '部分文件未删除',
+          message: summary + `，保留 ${failed} 条记录。\n` + reason, confirm: { value: '知道了', action: () => {} } });
+      } else this.getUIContext().getPromptAction().showToast({ message: summary });
+    } finally {
+      this.deletingTask = '';
+      this.deletionProgress = '';
+    }
   }
 
   private async deleteTaskFiles(row: BtDownloadTaskView): Promise<void> {
@@ -650,8 +729,9 @@ export struct BtDownloadContent {
   }
 
   private ensureRowCaches(): void {
+    const currentRows: Array<BtDownloadTaskView> = this.rows;
     const q: string = this.query.trim().toLowerCase();
-    if (this.cachedRowsRef !== this.rows || this.cachedCompletedQuery !== q) {
+    if (this.cachedRowsRef !== currentRows || this.cachedCompletedQuery !== q) {
       this.rebuildRowCaches();
     }
   }
@@ -694,6 +774,12 @@ export struct BtDownloadContent {
     if (row.state === 'queued') return `等待下载 · ${size}`;
     if (row.state === 'copying') return `正在保存到本地目录… · ${size}`;
     if (row.state === 'error') return row.errorMessage ?? '下载未完成';
+    if (row.checking === true) {
+      const checkPct: number = Math.min(99, Math.max(0, Math.floor((row.checkingProgress ?? 0) * 100)));
+      const hasSize: boolean = (row.totalBytes ?? 0) > 0 || (row.downloadedBytes ?? 0) > 0;
+      const prefix: string = checkPct > 0 ? `正在校验数据 ${checkPct}%` : '正在校验数据…';
+      return hasSize ? `${prefix} · ${size}` : prefix;
+    }
     const eta: string = row.state === 'downloading' && row.totalBytes !== undefined &&
       row.downloadedBytes !== undefined && row.totalBytes > row.downloadedBytes && row.downloadRate > 0
       ? formatEta(row.totalBytes - row.downloadedBytes, row.downloadRate)
@@ -718,10 +804,15 @@ export struct BtDownloadContent {
   }
 
   private localFiles(taskId: string): Array<BtLocalFile> {
+    const currentRows: Array<BtDownloadTaskView> = this.rows;
+    if (this.cachedRowsRef !== currentRows) {
+      this.rebuildRowCaches();
+    }
     const detail: BtDownloadTaskDetail | undefined = this.manager?.detail(taskId);
     const savedList: Array<BtSavedDownloadFile> = detail?.savedFiles ?? [];
+    const signature: string = savedList.map((s: BtSavedDownloadFile): string => `${s.fileIndex}:${s.uri}:${s.relativePath}`).join('\n');
     const cached: CachedLocalFiles | undefined = this.localFilesCache.get(taskId);
-    if (cached !== undefined && cached.count === savedList.length) {
+    if (cached !== undefined && cached.signature === signature) {
       return cached.files;
     }
     const files: Array<BtLocalFile> = savedList.map((saved: BtSavedDownloadFile): BtLocalFile => {
@@ -730,7 +821,7 @@ export struct BtDownloadContent {
       return { uri: saved.uri, name, sourcePath: file?.path ?? saved.relativePath,
         isVideo: file?.isVideo ?? hasSupportedVideoSuffix(name) };
     }).sort((a: BtLocalFile, b: BtLocalFile): number => compareBtFilePaths(a.sourcePath, b.sourcePath));
-    this.localFilesCache.set(taskId, { count: savedList.length, files });
+    this.localFilesCache.set(taskId, { signature, files });
     return files;
   }
 
@@ -790,14 +881,14 @@ export struct BtDownloadContent {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph($r('sys.symbol.chevron_down'))
         .fontSize(18).fontWeight(FontWeight.Medium).fontColor([Tokens.text])
-        .rotate({ angle: this.filesVisible(task.item) ? 180 : 0 })
+        .rotate({ angle: this.filesVisible(this.latestRow(task.item)) ? 180 : 0 })
     }
     .attributeModifier(this.touchFeedback)
     .width(Tokens.touchMin).height(Tokens.touchMin).padding(0).backgroundColor(Color.Transparent)
-    .accessibilityText((this.filesVisible(task.item) ? '收起文件 ' : '展开文件 ') + task.item.title)
+    .accessibilityText((this.filesVisible(this.latestRow(task.item)) ? '收起文件 ' : '展开文件 ') + this.latestRow(task.item).title)
     .onClick((): void => {
       this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
-        this.toggleFiles(task.item);
+        this.toggleFiles(this.latestRow(task.item));
         this.persistFileVisibility();
       });
     })
@@ -859,35 +950,40 @@ export struct BtDownloadContent {
   }
 
   private latestRow(fallback: BtDownloadTaskView): BtDownloadTaskView {
+    const currentRows: Array<BtDownloadTaskView> = this.rows;
+    if (this.cachedRowsRef !== currentRows) {
+      this.rebuildRowCaches();
+    }
     return this.rowById.get(fallback.taskId) ?? fallback;
   }
 
-  @Builder private taskRow(task: RepeatItem<BtDownloadTaskView>) {
-    this.taskRowBody(task, this.latestRow(task.item))
+  private latestCopyItem(fallback: ResumableCopyTaskView): ResumableCopyTaskView {
+    const queue: Array<ResumableCopyTaskView> = this.copyQueue;
+    return queue.find((item: ResumableCopyTaskView): boolean => item.taskId === fallback.taskId) ?? fallback;
   }
 
-  @Builder private taskRowBody(task: RepeatItem<BtDownloadTaskView>, row: BtDownloadTaskView) {
+  @Builder private taskRow(task: RepeatItem<BtDownloadTaskView>) {
     Column() {
       Column({ space: Tokens.space2 }) {
         Row({ space: Tokens.space2 }) {
           Column() {
-            ListRow({ inset: false, onTap: (): void => this.showDetail(row) }) {
-              Text(row.title)
+            ListRow({ inset: false, onTap: (): void => this.showDetail(this.latestRow(task.item)) }) {
+              Text(this.latestRow(task.item).title)
                 .fontSize(Tokens.fontBody)
                 .fontColor(Tokens.text)
                 .fontWeight(FontWeight.Medium)
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               Row({ space: Tokens.space2 }) {
-                Text(this.status(row))
+                Text(this.status(this.latestRow(task.item)))
                   .fontSize(Tokens.fontCaption)
-                  .fontColor(row.state === 'error' ? Tokens.danger : Tokens.textSecondary)
+                  .fontColor(this.latestRow(task.item).state === 'error' ? Tokens.danger : Tokens.textSecondary)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .layoutWeight(1)
                 Row({ space: Tokens.space1 }) {
                   SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(12).fontColor([Tokens.textSecondary])
-                  Text(row.targetFolderName)
+                  Text(this.latestRow(task.item).targetFolderName)
                     .fontSize(Tokens.fontCaption)
                     .fontColor(Tokens.textSecondary)
                     .maxLines(1)
@@ -898,9 +994,9 @@ export struct BtDownloadContent {
             }
           }
           .layoutWeight(1)
-          .accessibilityText('详情：' + row.title + '，' + this.status(row) + '，' + row.targetFolderName)
+          .accessibilityText('详情：' + this.latestRow(task.item).title + '，' + this.status(this.latestRow(task.item)) + '，' + this.latestRow(task.item).targetFolderName)
           Row({ space: 0 }) {
-            if (row.videoCount > 0 && row.state !== 'error') {
+            if (this.latestRow(task.item).videoCount > 0 && this.latestRow(task.item).state !== 'error') {
               ImmersivePressSurface({
                 radius: Tokens.touchMin / 2,
                 fixedWidth: Tokens.touchMin,
@@ -908,17 +1004,17 @@ export struct BtDownloadContent {
                 minWidth: Tokens.touchMin,
                 minHeight: Tokens.touchMin,
                 bgColor: Color.Transparent,
-                isEnabled: this.isTaskPlayable(row),
+                isEnabled: this.isTaskPlayable(this.latestRow(task.item)),
                 a11yLabel: '边下边播',
-                onTap: (): void => { void this.playDownloadingTask(row.taskId); }
+                onTap: (): void => { void this.playDownloadingTask(this.latestRow(task.item).taskId); }
               }) {
                 SymbolGlyph($r('sys.symbol.play_round_rectangle_fill'))
                   .fontSize(20)
-                  .fontColor([this.isTaskPlayable(row) ? Tokens.accent : Tokens.textSecondary])
-                  .opacity(this.isTaskPlayable(row) ? 1 : 0.32)
+                  .fontColor([this.isTaskPlayable(this.latestRow(task.item)) ? Tokens.accent : Tokens.textSecondary])
+                  .opacity(this.isTaskPlayable(this.latestRow(task.item)) ? 1 : 0.32)
               }
             }
-            if (row.state === 'paused') {
+            if (this.latestRow(task.item).state === 'paused') {
               ImmersivePressSurface({
                 radius: Tokens.touchMin / 2,
                 fixedWidth: Tokens.touchMin,
@@ -927,11 +1023,11 @@ export struct BtDownloadContent {
                 minHeight: Tokens.touchMin,
                 bgColor: Color.Transparent,
                 a11yLabel: '继续下载',
-                onTap: (): void => this.manager?.resume(row.taskId)
+                onTap: (): void => this.manager?.resume(this.latestRow(task.item).taskId)
               }) {
                 SymbolGlyph($r('sys.symbol.play_fill')).fontSize(19).fontColor([Tokens.text])
               }
-            } else if (row.state === 'downloading' || row.state === 'queued') {
+            } else if (this.latestRow(task.item).state === 'downloading' || this.latestRow(task.item).state === 'queued') {
               ImmersivePressSurface({
                 radius: Tokens.touchMin / 2,
                 fixedWidth: Tokens.touchMin,
@@ -940,11 +1036,11 @@ export struct BtDownloadContent {
                 minHeight: Tokens.touchMin,
                 bgColor: Color.Transparent,
                 a11yLabel: '暂停下载',
-                onTap: (): void => this.manager?.pause(row.taskId)
+                onTap: (): void => this.manager?.pause(this.latestRow(task.item).taskId)
               }) {
                 SymbolGlyph($r('sys.symbol.pause_fill')).fontSize(19).fontColor([Tokens.text])
               }
-            } else if (row.state === 'error') {
+            } else if (this.latestRow(task.item).state === 'error') {
               ImmersivePressSurface({
                 radius: Tokens.touchMin / 2,
                 fixedWidth: Tokens.touchMin,
@@ -953,10 +1049,10 @@ export struct BtDownloadContent {
                 minHeight: Tokens.touchMin,
                 bgColor: Color.Transparent,
                 a11yLabel: '重试下载',
-                onTap: (): void => { void this.retryDownload(row.taskId); }
+                onTap: (): void => { void this.retryDownload(this.latestRow(task.item).taskId); }
               }) {
-                SymbolGlyph($r('sys.symbol.arrow_clockwise_circle_fill'))
-                  .fontSize(20)
+                SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                  .fontSize(19)
                   .fontWeight(FontWeight.Bolder)
                   .fontColor([Tokens.text])
               }
@@ -968,45 +1064,45 @@ export struct BtDownloadContent {
               minWidth: Tokens.touchMin,
               minHeight: Tokens.touchMin,
               bgColor: Color.Transparent,
-              a11yLabel: row.state === 'error' ? '移除任务' : '取消下载',
+              a11yLabel: this.latestRow(task.item).state === 'error' ? '移除任务' : '取消下载',
               onTap: (): void => this.confirmCancel(task.item)
             }) {
               SymbolGlyph($r('sys.symbol.trash_fill')).fontSize(19).fontColor([Tokens.text])
             }
           }
         }.width('100%').alignItems(VerticalAlign.Center)
-        if (row.state !== 'error') {
+        if (this.latestRow(task.item).state !== 'error') {
           Progress({ value: this.latestRow(task.item).progress * 100, total: 100, type: ProgressType.Linear })
             .width('100%').height(4)
-            .color(row.state === 'paused' ? Tokens.textSecondary : Tokens.accent)
+            .color(this.latestRow(task.item).state === 'paused' ? Tokens.textSecondary : Tokens.accent)
             .backgroundColor(Tokens.separator)
         }
-        if ((row.state === 'downloading' || row.state === 'copying') &&
-          row.videoCount > 1 && row.savedLocalPaths.length === 0) {
+        if ((this.latestRow(task.item).state === 'downloading' || this.latestRow(task.item).state === 'copying') &&
+          this.latestRow(task.item).videoCount > 1 && this.latestRow(task.item).savedLocalPaths.length === 0) {
           Row({ space: Tokens.space1 }) {
-            Text(`视频列表（${row.videoCount} 集）`)
+            Text(`视频列表（${this.latestRow(task.item).videoCount} 集）`)
               .fontSize(Tokens.fontCaption)
               .fontColor(Tokens.textSecondary)
               .layoutWeight(1)
             SymbolGlyph($r('sys.symbol.chevron_down'))
               .fontSize(14)
               .fontColor([Tokens.textSecondary])
-              .rotate({ angle: this.activeVideosExpanded(row) ? 180 : 0 })
+              .rotate({ angle: this.activeVideosExpanded(this.latestRow(task.item)) ? 180 : 0 })
           }
           .width('100%')
           .height(34)
           .padding({ left: Tokens.space1, right: Tokens.space1 })
           .alignItems(VerticalAlign.Center)
-          .accessibilityText((this.activeVideosExpanded(row) ? '收起视频列表 ' : '展开视频列表 ') + row.title)
+          .accessibilityText((this.activeVideosExpanded(this.latestRow(task.item)) ? '收起视频列表 ' : '展开视频列表 ') + this.latestRow(task.item).title)
           .onClick((): void => {
             this.getUIContext().animateTo({ curve: Motion.springQuick }, (): void => {
-              this.toggleActiveVideos(row);
+              this.toggleActiveVideos(this.latestRow(task.item));
             });
           })
         }
-        if (row.savedLocalPaths.length > 0) {
+        if (this.latestRow(task.item).savedLocalPaths.length > 0) {
           Row() {
-            Text(`已保存文件（${row.savedLocalPaths.length} 个）`)
+            Text(`已保存文件（${this.latestRow(task.item).savedLocalPaths.length} 个）`)
               .fontSize(Tokens.fontCaption)
               .fontColor(Tokens.textSecondary)
               .layoutWeight(1)
@@ -1019,21 +1115,21 @@ export struct BtDownloadContent {
       }
       .width('100%')
       .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
-      if ((row.state === 'downloading' || row.state === 'copying') &&
-        row.videoCount > 1 && row.savedLocalPaths.length === 0 &&
-        this.activeVideosExpanded(row)) {
+      if ((this.latestRow(task.item).state === 'downloading' || this.latestRow(task.item).state === 'copying') &&
+        this.latestRow(task.item).videoCount > 1 && this.latestRow(task.item).savedLocalPaths.length === 0 &&
+        this.activeVideosExpanded(this.latestRow(task.item))) {
         Column() {
           Column() {
-            ForEach(this.activeStreamVideos(row), (item: ActiveStreamVideoItem, index: number) => {
+            ForEach(this.activeStreamVideos(this.latestRow(task.item)), (item: ActiveStreamVideoItem, index: number) => {
               ActiveStreamVideoRow({
                 item,
                 showDivider: index > 0,
-                disabled: this.openingStreamTaskId === row.taskId,
+                disabled: this.openingStreamTaskId === task.item.taskId,
                 onPlay: (): void => {
-                  void this.playDownloadingTask(row.taskId, item.index);
+                  void this.playDownloadingTask(this.latestRow(task.item).taskId, item.index);
                 }
               })
-            }, (item: ActiveStreamVideoItem): string => String(item.index))
+            }, (item: ActiveStreamVideoItem): string => `${item.index}:${item.playable ? '1' : '0'}:${item.progressText}:${this.openingStreamTaskId === task.item.taskId ? '1' : '0'}`)
           }
           .width('100%')
           .backgroundColor(Tokens.card)
@@ -1044,10 +1140,10 @@ export struct BtDownloadContent {
         .padding({ left: Tokens.space3, right: Tokens.space3, bottom: Tokens.space3 })
         .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -6 })))
       }
-      if (this.filesVisible(row) && row.savedLocalPaths.length > 0) {
+      if (this.filesVisible(this.latestRow(task.item)) && this.latestRow(task.item).savedLocalPaths.length > 0) {
         Column() {
           Column() {
-            ForEach(this.localFiles(row.taskId), (file: BtLocalFile, index: number) => {
+            ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile, index: number) => {
               Column() {
                 if (index > 0) {
                   Divider().strokeWidth(0.5).color(Tokens.separator).margin({ left: Tokens.space3, right: Tokens.space3 })
@@ -1303,10 +1399,19 @@ export struct BtDownloadContent {
                     Repeat<ResumableCopyTaskView>(this.copyQueue)
                       .each((entry: RepeatItem<ResumableCopyTaskView>) => {
                         CopyQueueTaskCard({
-                          item: entry.item,
-                          onResume: (): void => { const view: ResumableCopyTaskView = entry.item; NetworkCopyQueue.get(this.context()).resume(view.taskId); },
-                          onPause: (): void => { const view: ResumableCopyTaskView = entry.item; NetworkCopyQueue.get(this.context()).pause(view.taskId); },
-                          onRetry: (): void => { const view: ResumableCopyTaskView = entry.item; NetworkCopyQueue.get(this.context()).retry(view.taskId); },
+                          item: this.latestCopyItem(entry.item),
+                          onResume: (taskId: string): void => {
+                            const view: ResumableCopyTaskView = this.copyQueue.find((q: ResumableCopyTaskView): boolean => q.taskId === taskId) ?? entry.item;
+                            NetworkCopyQueue.get(this.context()).resume(view.taskId);
+                          },
+                          onPause: (taskId: string): void => {
+                            const view: ResumableCopyTaskView = this.copyQueue.find((q: ResumableCopyTaskView): boolean => q.taskId === taskId) ?? entry.item;
+                            NetworkCopyQueue.get(this.context()).pause(view.taskId);
+                          },
+                          onRetry: (taskId: string): void => {
+                            const view: ResumableCopyTaskView = this.copyQueue.find((q: ResumableCopyTaskView): boolean => q.taskId === taskId) ?? entry.item;
+                            NetworkCopyQueue.get(this.context()).retry(view.taskId);
+                          },
                           onCancel: (view: ResumableCopyTaskView): void => this.confirmCancelCopy(view)
                         })
                       })
@@ -1360,22 +1465,22 @@ export struct BtDownloadContent {
                             Column() {
                               Row() {
                                 Column() {
-                                  ListRow({ title: task.item.title, detail: this.deletingTask === task.item.taskId ?
-                                    this.deletionProgress : this.completedSummary(task.item),
-                                    onTap: (): void => this.showDetail(task.item) })
+                                  ListRow({ title: this.latestRow(task.item).title, detail: this.deletingTask === task.item.taskId ?
+                                    this.deletionProgress : this.completedSummary(this.latestRow(task.item)),
+                                    onTap: (): void => this.showDetail(this.latestRow(task.item)) })
                                 }.layoutWeight(1)
-                                if (task.item.savedLocalPaths.length > 0) {
+                                if (this.latestRow(task.item).savedLocalPaths.length > 0) {
                                   this.fileToggle(task, true)
                                 }
                                 Button({ type: ButtonType.Circle }) {
                                   SymbolGlyph($r('sys.symbol.more_fill')).fontSize(18).fontColor([Tokens.text])
                                 }.width(Tokens.touchMin).height(Tokens.touchMin).padding(0).margin({ right: Tokens.space2 })
                                   .attributeModifier(this.touchFeedback)
-                                  .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + task.item.title)
-                                  .bindMenu(this.completedMenu(task.item), { placement: Placement.BottomRight,
+                                  .backgroundColor(Color.Transparent).accessibilityText('任务操作：' + this.latestRow(task.item).title)
+                                  .bindMenu(this.completedMenu(this.latestRow(task.item)), { placement: Placement.BottomRight,
                                     systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
                               }.width('100%').enabled(!this.deletingTask)
-                              if (this.deletingTask !== task.item.taskId && this.filesVisible(task.item) && task.item.savedLocalPaths.length > 0) {
+                              if (this.deletingTask !== task.item.taskId && this.filesVisible(this.latestRow(task.item)) && this.latestRow(task.item).savedLocalPaths.length > 0) {
                                 Column() {
                                   Column() {
                                     ForEach(this.localFiles(task.item.taskId), (file: BtLocalFile, index: number) => {
@@ -1425,7 +1530,7 @@ export struct BtDownloadContent {
 }
 
 interface CachedLocalFiles {
-  readonly count: number;
+  readonly signature: string;
   readonly files: Array<BtLocalFile>;
 }
 
@@ -1672,7 +1777,10 @@ struct CopyQueueTaskCardBody {
               a11yLabel: '重试复制',
               onTap: (): void => this.onRetry(this.view.taskId)
             }) {
-              SymbolGlyph($r('sys.symbol.arrow_clockwise_circle_fill')).fontSize(20).fontColor([Tokens.text])
+              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                .fontSize(19)
+                .fontWeight(FontWeight.Bolder)
+                .fontColor([Tokens.text])
                 .opacity(this.view.cancelling === true ? 0.35 : 1)
             }
           }

@@ -8,6 +8,7 @@ import {
   BT_DOWNLOAD_LIMIT_OPTIONS as DOWNLOAD_LIMITS,
   BT_PREBUFFER_OPTIONS as PREBUFFER_MB,
   BT_UPLOAD_LIMIT_OPTIONS as UPLOAD_LIMITS,
+  DEFAULT_BT_LISTEN_PORT,
   PreferencesPatch
 } from '../../../data/PreferencesModel';
 import { displayNameFromUri, LocalFolderRepository } from '../../../media/LocalFolderRepository';
@@ -23,6 +24,7 @@ import { TrackerListService, TrackerRefreshResult } from '../../../media/Tracker
 import { FALLBACK_TRACKERS, TrackerListSource } from '../../../media/TrackerListModel';
 import { Tokens } from '../../../theme/Tokens';
 import { immersiveMenuMaterial } from '../../GlassSurface';
+import { GroupCard } from '../../GroupCard';
 import { SheetDialog } from '../../SheetDialog';
 import { BtCustomSiteDialog } from '../BtCustomSiteDialog';
 import { BtSubscriptionDialog } from '../BtSubscriptionDialog';
@@ -458,6 +460,89 @@ struct BtConfirmDialog {
   }
 }
 
+@CustomDialog
+struct BtListenPortDialog {
+  controller: CustomDialogController = new CustomDialogController({ builder: undefined });
+  initialPort: number = DEFAULT_BT_LISTEN_PORT;
+  onConfirm: (port: number) => void = () => {};
+  @State private portInput: string = String(DEFAULT_BT_LISTEN_PORT);
+
+  aboutToAppear(): void {
+    this.portInput = String(this.initialPort);
+  }
+
+  private parsedPort(): number | undefined {
+    const trimmed: string = this.portInput.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const value: number = Number(trimmed);
+    if (!Number.isInteger(value)) return undefined;
+    return value === 0 || (value >= 1024 && value <= 65535) ? value : undefined;
+  }
+
+  build() {
+    SheetDialog({
+      title: '监听端口',
+      panelMotion: true,
+      primaryLabel: '保存',
+      primaryEnabled: this.parsedPort() !== undefined,
+      onClose: (): void => this.controller.close(),
+      onPrimary: (): void => {
+        const port: number | undefined = this.parsedPort();
+        if (port === undefined) return;
+        this.controller.close();
+        this.onConfirm(port);
+      }
+    }) {
+      Column({ space: Tokens.space3 }) {
+        GroupCard() {
+          TextInput({ placeholder: '1024–65535，0 为随机', text: this.portInput })
+            .type(InputType.Number)
+            .maxLength(5)
+            .height(Tokens.touchMin)
+            .fontColor(Tokens.text)
+            .fontSize(Tokens.fontBody)
+            .backgroundColor(Color.Transparent)
+            .accessibilityText('BT 监听端口')
+            .onChange((value: string): void => {
+              this.portInput = value;
+            })
+        }
+        Row({ space: Tokens.space2 }) {
+          Button('默认 51413', { type: ButtonType.Capsule, stateEffect: false })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .height(34)
+            .padding({ left: 14, right: 14 })
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.accent)
+            .backgroundColor(Tokens.accentSoft)
+            .onClick((): void => {
+              this.portInput = String(DEFAULT_BT_LISTEN_PORT);
+            })
+          Button('随机端口', { type: ButtonType.Capsule, stateEffect: false })
+            .attributeModifier(new TouchFeedback(this.getUIContext()))
+            .height(34)
+            .padding({ left: 14, right: 14 })
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.accent)
+            .backgroundColor(Tokens.accentSoft)
+            .onClick((): void => {
+              this.portInput = '0';
+            })
+        }
+        .width('100%')
+        if (this.parsedPort() === undefined) {
+          Text('请输入 1024–65535，或填 0 使用随机端口')
+            .width('100%')
+            .padding({ left: Tokens.space1, right: Tokens.space1 })
+            .fontSize(Tokens.fontCaption)
+            .fontColor(Tokens.danger)
+        }
+      }
+      .width('100%')
+    }
+  }
+}
+
 @Component
 export struct BtSettingsPage {
   @Prop tracker: string = '';
@@ -469,6 +554,7 @@ export struct BtSettingsPage {
   @Prop enableDht: boolean = true;
   @Prop enableLsd: boolean = true;
   @Prop useSystemProxy: boolean = false;
+  @Prop listenPort: number = DEFAULT_BT_LISTEN_PORT;
   @Prop prebufferMb: number = 2;
   @Prop narrow: boolean = false;
   @Prop subsection: string = '';
@@ -507,6 +593,7 @@ export struct BtSettingsPage {
   private customSiteDialog: CustomDialogController | undefined;
   private categoryDialog: CustomDialogController | undefined;
   private trackerDialog: CustomDialogController | undefined;
+  private listenPortDialog: CustomDialogController | undefined;
 
   aboutToAppear(): void {
     this.alive = true;
@@ -522,6 +609,7 @@ export struct BtSettingsPage {
     this.customSiteDialog?.close();
     this.categoryDialog?.close();
     this.trackerDialog?.close();
+    this.listenPortDialog?.close();
   }
 
   private cacheDir(): string {
@@ -1132,6 +1220,20 @@ export struct BtSettingsPage {
     });
   }
 
+  private openListenPortDialog(): void {
+    this.listenPortDialog = new CustomDialogController({
+      builder: BtListenPortDialog({
+        initialPort: this.listenPort,
+        onConfirm: (port: number): void => {
+          this.onPatch({ btListenPort: port });
+        }
+      }),
+      customStyle: true,
+      alignment: this.narrow ? DialogAlignment.Bottom : DialogAlignment.Center
+    });
+    this.listenPortDialog.open();
+  }
+
   private openConfirmation(title: string, message: string, primaryLabel: string, onConfirm: () => void): void {
     this.confirmationDialog = new CustomDialogController({
       builder: BtConfirmDialog({ title, message, primaryLabel, onConfirm }),
@@ -1237,6 +1339,14 @@ export struct BtSettingsPage {
           title: '启用局域网发现 LSD',
           on: this.enableLsd,
           onToggle: (value: boolean): void => this.onPatch({ btEnableLsd: value })
+        })
+      }
+      ListItem() {
+        ListRow({
+          title: '监听端口',
+          detail: this.listenPort === 0 ? '随机' : String(this.listenPort),
+          chevron: true,
+          onTap: (): void => this.openListenPortDialog()
         })
       }
     }

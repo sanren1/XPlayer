@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { decodePreferences, encodePreferences, withPreferences } from '../entry/src/main/ets/data/PreferencesModel.ts';
+import { DEFAULT_BT_LISTEN_PORT, decodePreferences, encodePreferences, normalizeBtListenPort, withPreferences } from '../entry/src/main/ets/data/PreferencesModel.ts';
 import { readFileSync } from 'node:fs';
 import * as serverModel from '../entry/src/main/ets/data/ServerModel.ts';
 const { credentialAlias, isValidSavedServer } = serverModel;
@@ -167,7 +167,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
     mikanBaseUrl: 'https://mikan.example.com', dmhyBaseUrl: 'https://dmhy.example.com',
     btTrackerListUrl: 'https://trackers.example.com/best.txt?v=1', btDefaultDownloadDirUri: 'file://docs/Download', btStreamCacheLimitMb: 1024,
     btMaxConcurrentDownloads: 3, btUploadLimitKbps: 0, btDownloadLimitKbps: 10240,
-    btEnableDht: false, btEnableLsd: false, btUseSystemProxy: true, btPrebufferMb: 4,
+    btEnableDht: false, btEnableLsd: false, btUseSystemProxy: true, btListenPort: 60000, btPrebufferMb: 4,
     defaultSpeed: 1.5, seekStepSeconds: 15, subtitleScalePercent: 120,
     subtitleDelayMs: 100, subtitleFontSize: 56, subtitleBold: true, subtitleAssOverride: true, subtitleColor: '#FFE066',
     subtitleBorderSize: 3, subtitleBorderColor: '#1E293B', subtitleShadowOffset: 2,
@@ -216,5 +216,25 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
   assert.equal(withPreferences({ ...full, networkBufferMb: 0 }, { defaultEngine: 'mpv' }).networkBufferMb, 0);
   assert.equal(encodePreferences({ ...full, networkBufferMb: 24 }), undefined);
   assert.equal(decodePreferences(JSON.stringify({ ...full, networkBufferMb: 24 })).settings.networkBufferMb, 16);
+  // btListenPort defaults, valid values (0, 1024..65535), and invalid fallbacks
+  assert.equal(DEFAULT_BT_LISTEN_PORT, 51413);
+  assert.equal(v1.settings.btListenPort, 51413);
+  assert.equal(normalizeBtListenPort(0), 0);
+  assert.equal(normalizeBtListenPort(51413), 51413);
+  assert.equal(normalizeBtListenPort(60000), 60000);
+  assert.equal(normalizeBtListenPort(1024), 1024);
+  assert.equal(normalizeBtListenPort(65535), 65535);
+  for (const badPort of [80, 1023, 70000, -1, 51413.5, '51413', null, undefined]) {
+    assert.equal(normalizeBtListenPort(badPort), 51413, String(badPort));
+  }
+  assert.deepEqual(withPreferences(full, { btListenPort: 0 }), { ...full, btListenPort: 0 });
+  assert.equal(withPreferences({ ...full, btListenPort: 0 }, { defaultEngine: 'mpv' }).btListenPort, 0);
+  assert.equal(decodePreferences(encodePreferences({ ...full, btListenPort: 0 })).settings.btListenPort, 0);
+  assert.equal(decodePreferences(encodePreferences({ ...full, btListenPort: 51413 })).settings.btListenPort, 51413);
+  assert.equal(decodePreferences(encodePreferences({ ...full, btListenPort: 60000 })).settings.btListenPort, 60000);
+  for (const badPort of [80, 70000, -1]) {
+    assert.equal(encodePreferences({ ...full, btListenPort: badPort }), undefined, String(badPort));
+    assert.equal(decodePreferences(JSON.stringify({ ...full, btListenPort: badPort })).settings.btListenPort, 51413, String(badPort));
+  }
   console.log('verify-prefs-v2 withPreferences OK');
 }

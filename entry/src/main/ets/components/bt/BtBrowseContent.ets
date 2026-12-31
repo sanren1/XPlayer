@@ -2824,15 +2824,19 @@ export struct BtBrowseContent {
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fadeFast, curve: Curve.EaseOut }))
     } else if (!this.isBtMode() && this.activeSearchTerm.length > 0) {
       Row({ space: Tokens.space2 }) {
-        GlassSurface({ radius: 20, fitWidth: true, translucent: true, interactive: true }) {
-          Row() {
-            Text(`「${this.activeSearchTerm}」`)
-              .fontSize(Tokens.fontCaption).fontColor(Tokens.textSecondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .padding({ left: Tokens.space3, right: Tokens.space3 })
-              .constraintSize({ maxWidth: this.narrow ? 220 : 420 })
-          }
-          .height(40)
-          .alignItems(VerticalAlign.Center)
+        TouchLightButton({
+          fixedHeight: 40,
+          horizontalPadding: Tokens.space3,
+          interactive: false,
+          a11yLabel: `当前搜索关键词：${this.activeSearchTerm}`
+        }) {
+          Text(`「${this.activeSearchTerm}」`)
+            .fontSize(Tokens.fontCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: this.narrow ? 220 : 420 })
         }
         Blank()
         this.discoveryFilterButton()

@@ -68,4 +68,15 @@ assert.equal(withPreferences(settings, { defaultEngine: 'mpv' }).btDefaultDownlo
 assert.match(read('media/BtDownloadManager.ets'), /job\.state = 'completed';[\s\S]*?setOrCreate\('btDownloadCompletedRevision'/);
 assert.match(read('pages/HomePage.ets'), /@StorageProp\('btDownloadCompletedRevision'\) @Watch\('localTransfersChanged'\)/);
 assert.match(read('pages/HomePage.ets'), /private localTransfersChanged\(\)[\s\S]*?this\.countFolders\(\)[\s\S]*?openPath\(this\.location\.path, true\)/);
+assert.match(downloads, /private latestRow\(fallback: BtDownloadTaskView\): BtDownloadTaskView \{[\s\S]*?const currentRows: Array<BtDownloadTaskView> = this\.rows;/);
+assert.doesNotMatch(downloads, /taskRowBody\(/);
+assert.match(downloads, /CopyQueueTaskCard\(\{[\s\S]*?item:\s*this\.latestCopyItem\(entry\.item\)/);
+assert.match(downloads, /ActiveStreamVideoRow\(\{[\s\S]*?\},\s*\(item: ActiveStreamVideoItem\): string => `[^`]*item\.playable[^`]*item\.progressText[^`]*`\)/);
+const btMgr = read('media/BtDownloadManager.ets');
+assert.match(btMgr, /readonly checking\?: boolean;/);
+assert.match(btMgr, /readonly checkingProgress\?: number;/);
+assert.match(btMgr, /status\.state === 'checking'/);
+assert.match(downloads, /正在校验数据/);
+assert.match(read('components/bt/BtTaskDetailDialog.ets'), /正在校验数据/);
+assert.match(downloads, /private confirmCancel\([\s\S]*?savedLocalPaths\.length[\s\S]*?deleteLocal[\s\S]*?cancelDownloadTask/);
 console.log('P1-2 transfer center: active count, copy status, manual import, targets, bulk controls and local refresh passed.');
