@@ -147,12 +147,15 @@ export function decodePlaybackHistoryRecords(raw: string): PlaybackHistoryListDe
     const records: Array<PlaybackHistoryRecord> = [];
     const ids: Set<string> = new Set<string>();
     for (const value of rawRecords) {
+      if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
+        continue;
+      }
       const decoded: PlaybackHistoryDecodeResult = decodePlaybackHistoryRecord(JSON.stringify({
         schemaVersion: PLAYBACK_HISTORY_SCHEMA_VERSION,
         ...(value as Record<string, Object>)
       }));
       if (decoded.status !== 'valid' || decoded.record === undefined || ids.has(decoded.record.mediaId)) {
-        return { status: 'invalid', errorCode: 'INVALID_RECORD' };
+        continue;
       }
       ids.add(decoded.record.mediaId);
       records.push(decoded.record);

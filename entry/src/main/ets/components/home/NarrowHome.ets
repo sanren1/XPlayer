@@ -226,6 +226,7 @@ export struct NarrowHome {
                     name: this.current(item).title,
                     symbol: $r('sys.symbol.externaldrive_fill'),
                     summary: this.current(item).detail ?? '',
+                    status: this.current(item).status,
                     onTap: () => { this.onSelectServer(item.id); }
                   })
                     .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })

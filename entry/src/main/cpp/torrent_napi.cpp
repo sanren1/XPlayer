@@ -1910,8 +1910,8 @@ HeadTailRanges VideoHeadTailRanges(int64_t fileSize)
     }
     constexpr int64_t TwoGiB = 2LL * 1024 * 1024 * 1024;
     constexpr int64_t MiB = 1024LL * 1024;
-    const int64_t headBytes = std::min<int64_t>(fileSize, fileSize >= TwoGiB ? 4LL * MiB : 2LL * MiB);
-    const int64_t tailBytes = std::min<int64_t>(fileSize, 1LL * MiB);
+    const int64_t headBytes = std::min<int64_t>(fileSize, fileSize >= TwoGiB ? 6LL * MiB : 2LL * MiB);
+    const int64_t tailBytes = std::min<int64_t>(fileSize, fileSize >= TwoGiB ? 2LL * MiB : 1LL * MiB);
     const int64_t tailStart = std::max<int64_t>(0, fileSize - tailBytes);
     return {headBytes, tailStart, fileSize};
 }
@@ -2101,7 +2101,7 @@ lt::piece_index_t SetDeadlines(const Task& task, const lt::torrent_info& info, R
     const int firstIdx = static_cast<int>(first);
     const int endIdx = static_cast<int>(end);
     const bool isSmallTailProbe = range.offset > 0 &&
-        range.offset + range.length == size &&
+        range.offset >= size - 2LL * 1024 * 1024 &&
         range.length <= 2 * 1024 * 1024;
     int prevTopFirst = -1;
     int prevTopLast = -1;
@@ -2227,7 +2227,7 @@ void ReadBytes(const Task& task, Range range, Clock::time_point deadline, std::v
     const auto first = info->map_file(range.file, range.offset, 1).piece;
     auto last = info->map_file(range.file, range.offset + range.length - 1, 1).piece;
     const bool isSmallTailProbe = range.offset > 0 &&
-        range.offset + range.length == size &&
+        range.offset >= size - 2LL * 1024 * 1024 &&
         range.length <= 2 * 1024 * 1024;
     const auto initialStatus = task.handle.status(lt::torrent_handle::query_pieces);
     bool allReady = true;

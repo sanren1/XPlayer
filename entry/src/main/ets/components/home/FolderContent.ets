@@ -37,6 +37,7 @@ import { folderHasVideos, mergeGroupsByTmdbId, PosterGroup } from '../../media/P
 import { DEFAULT_TMDB_API_BASE, DEFAULT_TMDB_IMAGE_BASE, matchKey, ParsedTitle, posterLayoutAvailable, PosterMatch, shownLayout, TmdbCandidate } from '../../media/TmdbModel';
 import { EpisodeProgress, pickPrimaryEpisode, PrimaryPlayAction } from '../../media/TmdbDetailModel';
 import { toServerAbsolute } from '../../data/HomePageModel';
+import { NetworkProgressRecord } from '../../data/NetworkProgressModel';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
 import { PosterWallDataSource, PosterWallView } from './PosterWallView';
 import { PosterLayoutCache, PosterLayoutSnapshot } from '../../data/PosterLayoutCache';
@@ -53,6 +54,7 @@ const CHEVRON_VP: number = 12;
 const CRUMB_FADE_VP: number = 24;
 const SKELETON_COUNT: number = 8;
 const SCAN_BATCH_THROTTLE_MS: number = 800;
+const PERSIST_SNAPSHOT_DEBOUNCE_MS: number = 400;
 const EMPTY_VIDEO_TILE_INFO: VideoTileInfo = { relativePath: '', subtitle: '', completed: false };
 
 export interface VideoTileInfo {
@@ -206,10 +208,12 @@ export struct FolderContent {
   private childrenReady: boolean = true;
   private forceChildScan: boolean = false;
   private lastRawViewRef: FolderView | undefined = undefined;
+  private lastChildrenRef: ReadonlyMap<string, FolderView> | undefined = undefined;
   private lastViewFingerprint: string = '';
   private lastChildrenFingerprint: string = '';
   private lastPosterParams: string = '';
   private lastChildScanKey: string = '';
+  private persistSnapshotTimer: number = -1;
   @Prop @Watch('pathChanged') path: string = '';
   @Prop @Watch('statusChanged') status: 'loading' | 'ready' | 'permission-required' | 'error' = 'loading';
   @Prop message: string = '';
@@ -260,6 +264,7 @@ export struct FolderContent {
   @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
   @State private pulse: number = 1;
+  private pulseTimer: number = -1;
   private searchFocused: boolean = false;
   private focusOnExpand: boolean = false;
   @State private searchExpanded: boolean = false;
@@ -471,9 +476,13 @@ export struct FolderContent {
   }
 
   aboutToDisappear(): void {
+    if (this.persistSnapshotTimer >= 0) this.persistPosterSnapshot();
+    this.clearPersistSnapshotTimer();
     this.exitSelection();
     this.onBackHandlerChanged(this.closeLayer, false);
     this.alive = false;
+    clearTimeout(this.pulseTimer);
+    this.pulseTimer = -1;
     this.childScanToken += 1;
     this.lastChildScanKey = '';
     clearTimeout(this.scanFrame);
@@ -639,6 +648,7 @@ export struct FolderContent {
     this.posterNetworkFailed = false;
     this.posterScope = '';
     this.lastRawViewRef = undefined;
+    this.lastChildrenRef = undefined;
     this.lastViewFingerprint = '';
     this.lastChildrenFingerprint = '';
     this.lastPosterParams = '';
@@ -680,6 +690,7 @@ export struct FolderContent {
     this.exitSelection();
     this.posterScope = '';
     this.lastRawViewRef = undefined;
+    this.lastChildrenRef = undefined;
     this.lastViewFingerprint = '';
     this.lastChildrenFingerprint = '';
     this.lastPosterParams = '';
@@ -855,6 +866,15 @@ export struct FolderContent {
     if (store === undefined) return;
     const rootId: string = this.rootId;
     const prefix: string = this.serverPrefix;
+    const allRecords: ReadonlyArray<NetworkProgressRecord> = await store.loadAll();
+    if (!this.alive || this.session !== session || this.rootId !== rootId) return;
+    if (allRecords.length === 0) {
+      this.syncedSeasonRevision.set(g.matchKey, rev);
+      session.setPreferredSeason(g.matchKey, undefined);
+      return;
+    }
+    const recordByKey: Map<string, NetworkProgressRecord> = new Map<string, NetworkProgressRecord>();
+    for (const rec of allRecords) recordByKey.set(rec.key, rec);
     const relPaths: Array<string> = [];
     for (const season of g.seasons) {
       for (const ep of season.episodes) relPaths.push(ep.video.relativePath);
@@ -864,7 +884,7 @@ export struct FolderContent {
     await Promise.all(relPaths.map(async (relPath: string): Promise<void> => {
       const remotePath: string = toServerAbsolute(prefix, relPath);
       const key: string = await store.key(rootId, remotePath);
-      const loaded = await store.load(key);
+      const loaded: NetworkProgressRecord | undefined = recordByKey.get(key);
       if (loaded !== undefined && (loaded.completed || loaded.positionMs > 0)) {
         hasProgress = true;
         progressMap.set(relPath, {
@@ -1003,7 +1023,22 @@ export struct FolderContent {
       this.layout === 'poster' && this.posterWallEnabled;
   }
 
+  private clearPersistSnapshotTimer(): void {
+    clearTimeout(this.persistSnapshotTimer);
+    this.persistSnapshotTimer = -1;
+  }
+
+  private schedulePersistPosterSnapshot(): void {
+    this.clearPersistSnapshotTimer();
+    if (!this.alive) return;
+    this.persistSnapshotTimer = setTimeout((): void => {
+      this.persistSnapshotTimer = -1;
+      this.persistPosterSnapshot();
+    }, PERSIST_SNAPSHOT_DEBOUNCE_MS);
+  }
+
   private persistPosterSnapshot(): void {
+    this.clearPersistSnapshotTimer();
     if (!this.alive || this.layoutNow() !== 'poster' || this.status !== 'ready' ||
       this.query.trim() !== '' || this.rootId === '') return;
     if (this.posterScope !== `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}`) return;
@@ -1065,6 +1100,7 @@ export struct FolderContent {
   private transformPosterGroups(groups: ReadonlyArray<PosterGroup>): Array<PosterGroup> {
     const merged: Array<PosterGroup> = mergeGroupsByTmdbId(groups,
       (key: string): PosterMatch | undefined => this.session?.matchOf(key));
+    this.posterRows.recordMergedGroups(merged);
     const q: string = this.query.trim();
     const filtered: Array<PosterGroup> = q === ''
       ? merged
@@ -1107,26 +1143,50 @@ export struct FolderContent {
       if (this.posterScope !== `server|${this.rootId}|${this.path}`) this.snapshotChanged();
       return;
     }
-    const params: string = `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}|${this.sortField}|` +
-      `${this.sortAscending}|${this.query.trim()}|${this.childrenReady}|${this.posterKey !== ''}`;
+    const params: string = this.posterParams();
     if (!this.isNetwork && raw === this.lastRawViewRef && params === this.lastPosterParams) {
       return;
     }
     const children: Map<string, FolderView> = this.activeChildViews();
+    if (this.isNetwork && raw === this.lastRawViewRef && children === this.lastChildrenRef && params === this.lastPosterParams) {
+      return;
+    }
     const viewFp: string = folderViewFingerprint(raw);
     const childFp: string = childViewsFingerprint(children);
     if (viewFp === this.lastViewFingerprint && childFp === this.lastChildrenFingerprint &&
       params === this.lastPosterParams) {
       this.lastRawViewRef = raw;
+      this.lastChildrenRef = children;
       return; // e.g. playback-progress-only refresh: nothing the wall depends on changed
     }
     this.lastRawViewRef = raw;
+    this.lastChildrenRef = children;
     this.lastViewFingerprint = viewFp;
     this.lastChildrenFingerprint = childFp;
     this.lastPosterParams = params;
     this.posterRows.update(this.isNetwork ? 'server' : 'local', this.rootId, this.path,
       this.unwrapFolderView(raw), children, this.query.trim() !== '');
     if (this.effectiveSort() === 'year') this.triggerYearBackfill();
+  }
+
+  private posterParams(): string {
+    return `${this.isNetwork ? 'server' : 'local'}|${this.rootId}|${this.path}|${this.sortField}|` +
+      `${this.sortAscending}|${this.query.trim()}|${this.childrenReady}|${this.posterKey !== ''}`;
+  }
+
+  private shouldSkipL2Reaggregate(storedUpdatedAt: number, forced: boolean, views: Map<string, FolderView>): boolean {
+    if (forced || !this.isNetwork || this.layoutNow() !== 'poster' || this.query.trim() !== '') return false;
+    const snap: PosterLayoutSnapshot | undefined = this.posterSnapshot;
+    if (snap === undefined || !this.snapshotDisplayed() || snap.groups.length === 0) return false;
+    if (this.posterScope !== `server|${this.rootId}|${this.path}`) return false;
+    if (storedUpdatedAt > snap.updatedAt) return false;
+    const raw: FolderView = UIUtils.getTarget(this.view);
+    this.lastRawViewRef = raw;
+    this.lastChildrenRef = views;
+    this.lastViewFingerprint = folderViewFingerprint(raw);
+    this.lastChildrenFingerprint = childViewsFingerprint(views);
+    this.lastPosterParams = this.posterParams();
+    return true;
   }
 
   private snapshotDisplayed(): boolean {
@@ -1246,7 +1306,12 @@ export struct FolderContent {
         seedFp = this.normalizedChildFingerprint(stored.children);
         this.childViewCache.set(scanKey, views);
         this.childrenReady = true;
-        this.applyChildViewsNow(views); // zero throttle on cached data
+        if (this.shouldSkipL2Reaggregate(stored.updatedAt, forced, views)) {
+          this.scannedChildViews = views;
+          this.syncBodyDataSources();
+        } else {
+          this.applyChildViewsNow(views); // zero throttle on cached data
+        }
         if (!forced && isFreshTimestamp(stored.updatedAt, SERVER_DIR_FRESH_TTL_MS)) return;
       }
     }
@@ -1265,6 +1330,7 @@ export struct FolderContent {
 
   /** Leaving a directory or server: look-ups that have not started never will, and a grouping in flight is dropped. */
   private dropPosterSession(): void {
+    this.clearPersistSnapshotTimer();
     this.syncedSeasonRevision.clear();
     this.posterRows.cancelAggregation();
     this.session?.dispose();
@@ -1313,7 +1379,7 @@ export struct FolderContent {
           } else if (this.effectiveSort() === 'year') {
             this.posterRows.scheduleReapplyGroups();
           }
-          this.persistPosterSnapshot();
+          this.schedulePersistPosterSnapshot();
         },
         (): void => { this.posterNetworkFailed = true; },
         (): void => {
@@ -1854,6 +1920,16 @@ export struct FolderContent {
     .bindContextMenuByResponseType(this.videoMenu(v.relativePath, v.name), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
   }
 
+  private setPulseDeferred(target: number): void {
+    clearTimeout(this.pulseTimer);
+    this.pulseTimer = -1;
+    if (!this.alive) return;
+    this.pulseTimer = setTimeout((): void => {
+      this.pulseTimer = -1;
+      if (this.alive && this.pulse !== target) this.pulse = target;
+    }, 0);
+  }
+
   // Placeholder cards with the shape of the current layout; they breathe while the listing loads.
   @Builder
   private skeleton() {
@@ -1886,8 +1962,8 @@ export struct FolderContent {
       .padding({ left: Tokens.space4, right: Tokens.space4, top: this.barHeight + Tokens.space3, bottom: this.bottomInset + Tokens.space6 })
       .opacity(this.pulse)
       .animation({ duration: Motion.fadeNormal * 4, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate })
-      .onAppear(() => { this.pulse = 0.45; })
-      .onDisAppear(() => { this.pulse = 1; })
+      .onAppear(() => { this.setPulseDeferred(0.45); })
+      .onDisAppear(() => { this.setPulseDeferred(1); })
     }
     .width('100%').height('100%').enableScrollInteraction(false).scrollBar(BarState.Off)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])

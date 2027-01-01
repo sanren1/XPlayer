@@ -47,6 +47,38 @@ assert.match(decode(await core.handleRequest(
   `GET /${'f'.repeat(64)} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\n\r\n`)), /^HTTP\/1\.1 404 /);
 assert.match(decode(await core.handleRequest(
   `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\n\r\nX`)), /^HTTP\/1\.1 400 /);
+assert.equal(core.lastRejectCode(), 2);
+
+// RFC 7230 compatibility: duplicate non-framing headers, trailing CRLF, HTAB OWS, loopback absolute-form
+assert.match(decode(await core.handleRequest(
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nConnection: close\r\n` +
+  `User-Agent: mpv/1\r\nUser-Agent: mpv/2\r\nIcy-MetaData: 1\r\nIcy-MetaData: 1\r\nRange: bytes=0-1\r\n\r\n`)),
+/^HTTP\/1\.1 206 /);
+assert.equal(core.lastRejectCode(), 0);
+assert.match(decode(await core.handleRequest(
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\n\r\n\r\n`)),
+/^HTTP\/1\.1 206 /);
+assert.match(decode(await core.handleRequest(
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent:\tmpv\t1\r\nRange:\tbytes=0-1\r\n\r\n`)),
+/^HTTP\/1\.1 206 /);
+assert.match(decode(await core.handleRequest(
+  `GET http://127.0.0.1:12345/${capability} HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nRange: bytes=0-1\r\n\r\n`)),
+/^HTTP\/1\.1 206 /);
+assert.match(decode(await core.handleRequest(
+  `GET http://example.com:12345/${capability} HTTP/1.1\r\nHost: example.com:12345\r\nRange: bytes=0-1\r\n\r\n`)),
+/^HTTP\/1\.1 400 /);
+assert.equal(core.lastRejectCode(), 3);
+for (const dup of [
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n`,
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 0\r\nRange: bytes=0-1\r\n\r\n`,
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\n\r\n`,
+  `GET /${capability} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n`
+]) {
+  assert.match(decode(await core.handleRequest(dup)), /^HTTP\/1\.1 400 /);
+  assert.equal(core.lastRejectCode(), 5);
+}
+assert.match(adapter, /byte !== 9/);
+assert.match(adapter, /quantity: status === 400 \? core\.lastRejectCode\(\) : -1/);
 
 await core.close();
 await core.close();

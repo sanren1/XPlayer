@@ -7,6 +7,7 @@ import type { TorrentFileInfo, TorrentMetadata } from 'libxplayer_torrent.so';
 import { SavedLocalFolder } from '../../data/LocalFolderModel';
 import { AppPreferences, DEFAULT_PREFERENCES, MaterialLevelOption } from '../../data/PreferencesModel';
 import { formatSize } from '../../data/MediaInfoModel';
+import { notifyPlaybackHistoryChanged } from '../../data/PlaybackHistory';
 import { loadTmdbKey, peekTmdbKey } from '../../data/TmdbKey';
 import {
   clearWatchMark,
@@ -1826,6 +1827,7 @@ export struct BtBrowseContent {
             return;
           }
           this.session = undefined;
+          notifyPlaybackHistoryChanged();
           this.onPlay(playback);
         }
       }),
@@ -2648,7 +2650,7 @@ export struct BtBrowseContent {
         radius: ACTION_PILL_HEIGHT / 2,
         fixedHeight: 36,
         a11yLabel: '播放已有文件',
-        onTap: (): void => { void playOwnedMediaMatch(this.getUIContext(), this.context(), match, this.settings); }
+        onTap: (): void => { notifyPlaybackHistoryChanged(); void playOwnedMediaMatch(this.getUIContext(), this.context(), match, this.settings); }
       }) {
         Row({ space: Tokens.space1 }) {
           SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])

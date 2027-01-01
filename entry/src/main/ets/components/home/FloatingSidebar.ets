@@ -5,6 +5,7 @@ import { BtHomeSection } from '../../data/HomePageModel';
 import { GlassSurface, immersiveMenuMaterial } from '../GlassSurface';
 import { ListRow } from '../ListRow';
 import { SymbolButton } from '../SymbolButton';
+import type { ServerReachability } from '../../media/ServerStatusModel';
 
 export interface SidebarEntry {
   id: string;
@@ -16,6 +17,7 @@ export interface SidebarEntry {
   progress?: number;
   needsReauth?: boolean;
   removable?: boolean;
+  status?: ServerReachability;
 }
 
 @Component
@@ -237,6 +239,7 @@ export struct FloatingSidebar {
                 symbol: $r('sys.symbol.externaldrive_fill'),
                 title: item.title,
                 detail: item.detail,
+                status: item.status,
                 selected: item.id === this.selectedRootId,
                 onTap: () => this.onSelectServer(item.id)
               })
@@ -244,7 +247,7 @@ export struct FloatingSidebar {
             .swipeAction({ end: { builder: () => { this.serverSwipeActions(item.id); } } })
             .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.LongPress, { preview: MenuPreviewMode.NONE, systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
             .bindContextMenuByResponseType(this.serverMenu(item.id), ResponseType.RightClick, { systemMaterial: immersiveMenuMaterial(this.materialEnabled, this.materialLevel) })
-          }, (item: SidebarEntry) => `${item.id}|${item.title}|${item.detail ?? ''}`)
+          }, (item: SidebarEntry) => `${item.id}|${item.title}|${item.detail ?? ''}|${item.status ?? ''}`)
           ListItem() {
             ListRow({
               symbol: $r('sys.symbol.plus'),

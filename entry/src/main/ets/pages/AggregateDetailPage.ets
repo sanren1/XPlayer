@@ -22,6 +22,7 @@ import { DEFAULT_PREFERENCES, AppPreferences } from '../data/PreferencesModel';
 import { isUnfinishedProgress } from '../data/ContinueWatchingModel';
 import { SavedLocalFolder } from '../data/LocalFolderModel';
 import { formatSize } from '../data/MediaInfoModel';
+import { notifyPlaybackHistoryChanged } from '../data/PlaybackHistory';
 import { loadTmdbKey, peekTmdbKey } from '../data/TmdbKey';
 import { VodProgressRecord } from '../data/UnifiedContinueModel';
 import { VodProgressStore } from '../data/VodProgressStore';
@@ -2931,6 +2932,7 @@ struct AggregateDetailPage {
           if (this.payload?.onPlayBt !== undefined) {
             this.payload.onPlayBt(playback);
           } else {
+            notifyPlaybackHistoryChanged();
             void pushBtPlayback(this.getUIContext(), playback, this.settings.defaultEngine);
           }
         }
@@ -4719,6 +4721,7 @@ struct AggregateDetailPage {
     if (onBeforeNavigate !== undefined) {
       onBeforeNavigate();
     }
+    notifyPlaybackHistoryChanged();
     await pushPlayer(this.getUIContext(), routeParams, lease.leaseId);
   }
 
@@ -5129,6 +5132,7 @@ struct AggregateDetailPage {
     if (onBeforeNavigate !== undefined) {
       onBeforeNavigate();
     }
+    notifyPlaybackHistoryChanged();
     await pushPlayer(this.getUIContext(), route, lease.leaseId);
   }
 

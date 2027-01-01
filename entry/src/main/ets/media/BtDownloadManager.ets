@@ -18,6 +18,7 @@ import { BtResourceLocation } from './BtRssModel';
 import { MikanClient } from './MikanClient';
 import { CopyNotifier } from './CopyNotifier';
 import { RateMeter } from './CopyRate';
+import { TransferSourceSnapshot, TransferTaskPhase } from './TransferNotificationModel';
 import { LocalFolderRepository } from './LocalFolderRepository';
 import { isBtTransferActive } from './TransferCenterModel';
 
@@ -1019,7 +1020,10 @@ export class BtDownloadManager {
             if (Date.now() - lastReport >= POLL_INTERVAL_MS || (reportMove !== undefined && bytes === size)) {
               lastReport = Date.now();
               if (reportMove !== undefined) reportMove(bytes);
-              else this.emit();
+              else {
+                this.reportNotification();
+                this.emit();
+              }
             }
           }
           await fs.fsync(output);
@@ -1140,6 +1144,92 @@ export class BtDownloadManager {
     for (const listener of this.listeners) listener();
   }
 
+  private jobNotificationPhase(job: DownloadJob): TransferTaskPhase {
+    if (job.state === 'copying') return 'saving';
+    const st: TorrentStatus | undefined = job.lastStatus;
+    if (st?.state === 'checking') return 'checking';
+    if (job.nativeId.length === 0 || st === undefined || st.state === 'metadata') return 'preparing';
+    return 'downloading';
+  }
+
+  private jobNotificationBytes(job: DownloadJob): number {
+    return job.state === 'copying' ? job.savedBytes : job.downloadedBytes;
+  }
+
+  private jobNotificationRate(job: DownloadJob): number {
+    return job.state === 'downloading' ? Math.max(0, job.downloadRate) : 0;
+  }
+
+  private reportNotification(force: boolean = false): void {
+    const running: Array<DownloadJob> = [];
+    let queuedCount: number = 0;
+    for (const job of this.jobs.values()) {
+      if (job.hasSlot && !job.cancelled) {
+        running.push(job);
+      } else if (job.state === 'queued' && !job.cancelled) {
+        queuedCount += 1;
+      }
+    }
+    if (running.length === 0 && queuedCount === 0) return;
+    if (running.length === 1) {
+      const single: DownloadJob = running[0];
+      const snapshot: TransferSourceSnapshot = {
+        kind: 'bt',
+        runningCount: 1,
+        queuedCount,
+        title: single.title,
+        phase: this.jobNotificationPhase(single),
+        bytes: this.jobNotificationBytes(single),
+        total: single.totalBytes,
+        rateBps: this.jobNotificationRate(single)
+      };
+      this.notifier.updateSnapshot(snapshot, force);
+      return;
+    }
+    if (running.length === 0) {
+      this.notifier.updateSnapshot({
+        kind: 'bt',
+        runningCount: 0,
+        queuedCount,
+        title: 'BT 下载',
+        phase: 'preparing',
+        bytes: 0,
+        total: 0,
+        rateBps: 0
+      }, force);
+      return;
+    }
+    let bytes: number = 0;
+    let total: number = 0;
+    let rateBps: number = 0;
+    let allChecking: boolean = true;
+    let allSaving: boolean = true;
+    let allPreparing: boolean = true;
+    for (const job of running) {
+      bytes += this.jobNotificationBytes(job);
+      total += job.totalBytes;
+      rateBps += this.jobNotificationRate(job);
+      const p: TransferTaskPhase = this.jobNotificationPhase(job);
+      if (p !== 'checking') allChecking = false;
+      if (p !== 'saving') allSaving = false;
+      if (p !== 'preparing') allPreparing = false;
+    }
+    const phase: TransferTaskPhase = allChecking ? 'checking'
+      : allSaving ? 'saving'
+      : allPreparing ? 'preparing'
+      : 'downloading';
+    this.notifier.updateSnapshot({
+      kind: 'bt',
+      runningCount: running.length,
+      queuedCount,
+      title: 'BT 下载',
+      phase,
+      bytes,
+      total,
+      rateBps
+    }, force);
+  }
+
   private pump(): void {
     for (const job of this.jobs.values()) {
       if (this.running >= this.concurrency) break;
@@ -1164,12 +1254,17 @@ export class BtDownloadManager {
       if (this.running > 0 && !this.notifying) {
         this.notifying = true;
         this.didFail = false;
-        await this.notifier.start('BT 下载');
+        const firstRunning: DownloadJob | undefined = Array.from(this.jobs.values())
+          .find((job: DownloadJob): boolean => job.hasSlot && !job.cancelled);
+        await this.notifier.start(firstRunning?.title ?? 'BT 下载');
         if (this.running > 0) await this.notifier.keepAlive();
+        this.reportNotification(true);
       } else if (this.running === 0 && this.notifying) {
         this.notifying = false;
         const paused: boolean = Array.from(this.jobs.values()).some((job: DownloadJob): boolean => job.state === 'paused');
         await this.notifier.finish(this.didFail ? '有下载未完成' : paused ? '下载已暂停' : '下载任务已结束');
+      } else if (this.running > 0 && this.notifying) {
+        this.reportNotification(true);
       }
     });
   }
@@ -1236,6 +1331,7 @@ export class BtDownloadManager {
       job.totalBytes = files.reduce((total: number, file: TorrentFileInfo): number => total + file.size, 0);
       job.progress = job.savedBytes / job.totalBytes;
       torrentNapi.pauseTask(job.nativeId);
+      this.reportNotification(true);
       this.emit();
       const destination: string = await this.folders.writablePath(job.targetDirUri);
       job.targetPath = destination;
@@ -1336,6 +1432,7 @@ export class BtDownloadManager {
       if (!job.hasSlot || job.slotVersion !== polledVersion) continue;
       if (status === undefined || status.state === 'error') throw new Error('BT_DOWNLOAD_FAILED');
       job.lastStatus = status;
+      this.reportNotification();
       if (status.state === 'checking') {
         this.emit();
       }
@@ -1388,10 +1485,7 @@ export class BtDownloadManager {
         job.totalBytes = status.totalBytes;
       }
       job.playableFileIndices = Array.isArray(status.playableFileIndices) ? status.playableFileIndices.slice() : [];
-      const running: Array<DownloadJob> = Array.from(this.jobs.values()).filter((item: DownloadJob): boolean => item.hasSlot);
-      this.notifier.update({ name: 'BT 下载', index: 1, count: running.length,
-        bytes: running.reduce((sum: number, item: DownloadJob): number => sum + item.downloadedBytes, 0),
-        total: running.reduce((sum: number, item: DownloadJob): number => sum + item.totalBytes, 0) });
+      this.reportNotification();
       this.emit();
       if (Date.now() - this.lastPersistMs >= PERSIST_PROGRESS_MS) this.schedulePersist();
       if (status.state === 'seeding' && status.totalBytes > 0 && status.downloadedBytes >= status.totalBytes) return;
@@ -1421,6 +1515,25 @@ export class BtDownloadManager {
     if (job.cancelled) throw new Error('BT_CANCELLED');
   }
 
+  private extractMagnetTrackers(magnet?: string): Array<string> {
+    if (magnet === undefined || magnet.length === 0) return [];
+    const seen: Set<string> = new Set<string>();
+    const regex: RegExp = /[?&]tr=([^&#]+)/gi;
+    let match: RegExpExecArray | null = regex.exec(magnet);
+    while (match !== null && seen.size < 20) {
+      try {
+        const decoded: string = decodeURIComponent(match[1]).trim();
+        if (/^(?:https?|udp):\/\/[^\s\u0000-\u001f\u007f]+$/.test(decoded)) {
+          seen.add(decoded);
+        }
+      } catch (_) {
+        // Skip malformed percent-encoded tracker entry.
+      }
+      match = regex.exec(magnet);
+    }
+    return Array.from(seen);
+  }
+
   async openStreamPlayback(taskId: string, preferredFileIndex?: number,
     rememberPosition?: boolean): Promise<BtStreamPlayback> {
     const job: DownloadJob | undefined = this.jobs.get(taskId);
@@ -1444,8 +1557,74 @@ export class BtDownloadManager {
     const nativeId: string = job.nativeId;
     const infoHash: string = job.infoHash;
     const cacheRoot: string = job.cacheRoot.length > 0 ? job.cacheRoot : (this.context.cacheDir + '/bt-download/' + job.taskId);
+    const remember: boolean = rememberPosition === true;
+    const progressStore: BtProgressStore = new BtProgressStore(this.context);
+    let savedEntry: BtProgressEntry | undefined;
+    let resumePositionMs: number = 0;
+    if (remember && infoHash.length > 0) {
+      savedEntry = await progressStore.readEntry(infoHash, target.index).catch((): undefined => undefined);
+      resumePositionMs = savedEntry !== undefined && Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 0
+        ? savedEntry.positionMs
+        : 0;
+    }
+    if (job.cancelled || job.nativeId !== nativeId) {
+      throw new Error('BT_CANCELLED');
+    }
+    const resumeOffset: number = (resumePositionMs > 0 && savedEntry !== undefined &&
+      Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 5000 &&
+      Number.isFinite(savedEntry.durationMs) && savedEntry.durationMs > 0)
+      ? Math.floor(Math.max(0.01, Math.min(0.98, savedEntry.positionMs / savedEntry.durationMs)) * target.size)
+      : 0;
+    const startOffset: number = resumeOffset > 0 && resumeOffset < target.size ? resumeOffset : 0;
+    const prebufferBytes: number = 2 * MIB;
+    if (resumePositionMs > 0 && resumeOffset > 0 && job.state === 'downloading') {
+      let contiguousEnd: number = resumeOffset;
+      try {
+        contiguousEnd = await torrentNapi.getContiguousEndOffsetAsync(nativeId, target.index, resumeOffset);
+      } catch (_) {
+        contiguousEnd = resumeOffset;
+      }
+      if (job.cancelled || job.nativeId !== nativeId) {
+        throw new Error('BT_CANCELLED');
+      }
+      if (contiguousEnd - resumeOffset < prebufferBytes) {
+        const prebufferLen: number = Math.min(prebufferBytes, Math.max(1, target.size - resumeOffset));
+        try {
+          torrentNapi.prioritizeRange(nativeId, target.index, resumeOffset, prebufferLen);
+        } catch (_) {}
+        let timerId: number | undefined;
+        let cancelledErr: boolean = false;
+        const readWork: Promise<void> = torrentNapi
+          .readFileRange(nativeId, target.index, resumeOffset, prebufferLen, 6000)
+          .then((): void => {}, (err: Error | string): void => {
+            const msg: string = err instanceof Error ? err.message : (typeof err === 'string' ? err : '');
+            if (msg.includes('BT_CANCELLED')) cancelledErr = true;
+          });
+        const capWork: Promise<void> = new Promise<void>((resolve: () => void): void => {
+          timerId = setTimeout(resolve, 6000);
+        });
+        await Promise.race([readWork, capWork]);
+        if (timerId !== undefined) clearTimeout(timerId);
+        if (cancelledErr || job.cancelled || job.nativeId !== nativeId) {
+          throw new Error('BT_CANCELLED');
+        }
+      }
+    }
+    if (job.cancelled || job.nativeId !== nativeId) {
+      throw new Error('BT_CANCELLED');
+    }
+    if (job.state === 'downloading') {
+      try {
+        await torrentNapi.prioritizeAheadAsync(nativeId, target.index, startOffset);
+      } catch (_) {
+        // Best-effort readahead scheduling before proxy startup.
+      }
+    }
+    if (job.cancelled || job.nativeId !== nativeId) {
+      throw new Error('BT_CANCELLED');
+    }
     const proxy: LoopbackBtRangeProxy = new LoopbackBtRangeProxy();
-    const streamUrl: string = await proxy.start(nativeId, target.index, target.size);
+    const streamUrl: string = await proxy.start(nativeId, target.index, target.size, target.path);
     if (job.cancelled || job.nativeId !== nativeId) {
       await proxy.close().catch((): void => {});
       throw new Error('BT_CANCELLED');
@@ -1466,29 +1645,18 @@ export class BtDownloadManager {
         // Skip unavailable companion subtitle.
       }
     }
-    const remember: boolean = rememberPosition === true;
-    const progressStore: BtProgressStore = new BtProgressStore(this.context);
-    let savedEntry: BtProgressEntry | undefined;
-    let resumePositionMs: number = 0;
-    if (remember && infoHash.length > 0) {
-      savedEntry = await progressStore.readEntry(infoHash, target.index).catch((): undefined => undefined);
-      resumePositionMs = savedEntry !== undefined && Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 0
-        ? savedEntry.positionMs
-        : 0;
-    }
     if (job.cancelled || job.nativeId !== nativeId) {
       await proxy.close().catch((): void => {});
       throw new Error('BT_CANCELLED');
     }
     const title: string = sanitizeTorrentFileName(target.path) || job.title;
+    const magnetTrackers: Array<string> = this.extractMagnetTrackers(job.magnet ?? job.input?.magnet);
+    const persistedTrackers: ReadonlyArray<string> | undefined = magnetTrackers.length > 0
+      ? magnetTrackers
+      : (savedEntry?.trackers !== undefined && savedEntry.trackers.length > 0 ? savedEntry.trackers : undefined);
     const streamKey: string = 'download:' + job.taskId + ':' + util.generateRandomUUID();
     let closed: boolean = false;
     let lastPrioritizeAheadMs: number = 0;
-    const resumeOffset: number = (savedEntry !== undefined &&
-      Number.isFinite(savedEntry.positionMs) && savedEntry.positionMs > 5000 &&
-      Number.isFinite(savedEntry.durationMs) && savedEntry.durationMs > 0)
-      ? Math.floor(Math.max(0.01, Math.min(0.98, savedEntry.positionMs / savedEntry.durationMs)) * target.size)
-      : 0;
     const adapter: ActiveBtStreamAdapter = new DownloadActiveStreamAdapter(
       (): TorrentStatus | undefined => {
         if (closed || job.nativeId !== nativeId) return undefined;
@@ -1632,14 +1800,24 @@ export class BtDownloadManager {
       if (stopEntry !== undefined) job.activeStreamStops.delete(stopEntry);
       unregisterExternalBtStream(streamKey);
       if (remember && infoHash.length > 0 && positionMs !== undefined && Number.isFinite(positionMs) && positionMs > 0) {
-        const entry: BtProgressEntry = {
-          infoHash,
-          fileIndex: target.index,
-          title,
-          positionMs,
-          durationMs: durationMs ?? 0,
-          updatedAtMs: Date.now()
-        };
+        const entry: BtProgressEntry = persistedTrackers !== undefined
+          ? {
+            infoHash,
+            fileIndex: target.index,
+            title,
+            positionMs,
+            durationMs: durationMs ?? 0,
+            updatedAtMs: Date.now(),
+            trackers: persistedTrackers
+          }
+          : {
+            infoHash,
+            fileIndex: target.index,
+            title,
+            positionMs,
+            durationMs: durationMs ?? 0,
+            updatedAtMs: Date.now()
+          };
         await progressStore.write(entry).catch((): void => {});
       }
       await proxy.close().catch((): void => {});

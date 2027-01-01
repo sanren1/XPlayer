@@ -111,7 +111,8 @@ export function btSavedPlaylist(detail: BtDownloadTaskDetail | undefined, uri: s
 
 export async function localContinueRoute(context: common.UIAbilityContext, folders: LocalFolderRepository,
   settings: AppPreferences, media: MediaItem, record: PlaybackHistoryRecord | undefined,
-  cachedBase: string, cachedPaths: Array<string>): Promise<PlayerRouteParams> {
+  cachedBase: string, cachedPaths: Array<string>, resolvedWorkTitle?: string): Promise<PlayerRouteParams> {
+  const workTitle: string = resolvedWorkTitle !== undefined ? resolvedWorkTitle.trim() : '';
   const manager = BtDownloadManager.get(context);
   const task = manager.list().find((row: BtDownloadTaskView): boolean => row.savedLocalPaths.includes(media.uri));
   const detail = task === undefined ? undefined : manager.detail(task.taskId);
@@ -134,14 +135,25 @@ export async function localContinueRoute(context: common.UIAbilityContext, folde
     const queue = (directory === '' ? undefined : continueQueue({ kind: 'local', rootId: folder.uri, path: parent },
       parentView, relative, buildChildFolderViews(paths, parentView.folders))) ??
       continueQueue({ kind: 'local', rootId: folder.uri, path: directory }, view, relative);
-    const route = localPlaylistRoute(queue ?? playlistFor(view.videos, index), settings.defaultEngine,
+    const slice = queue ?? playlistFor(view.videos, index);
+    const titles: ReadonlyArray<string | undefined> | undefined = queue?.titles !== undefined && workTitle.length > 0
+      ? queue.titles.map((entry: string): string => {
+        const sep: number = entry.lastIndexOf(' · ');
+        return sep >= 0 ? `${workTitle}${entry.slice(sep)}` : workTitle;
+      })
+      : (queue === undefined && workTitle.length > 0
+        ? slice.items.map((_: VideoEntry, i: number): string | undefined => i === slice.index ? workTitle : undefined)
+        : queue?.titles);
+    const route = localPlaylistRoute(slice, settings.defaultEngine,
       settings.rememberPlaybackPosition, (): PlaybackHistoryRecord | undefined => record,
-      (p: string): string => p === relative ? media.uri : folders.uriFor(base, p), queue?.titles);
+      (p: string): string => p === relative ? media.uri : folders.uriFor(base, p), titles);
     route.historyEntry = true;
     route.folderKey = folderKey('local', folder.uri, directory);
     return route;
   }
-  return localRoute(media, settings.defaultEngine, true, settings.rememberPlaybackPosition, record);
+  return localRoute(workTitle.length > 0
+    ? { id: media.id, uri: media.uri, title: media.title, durationMs: media.durationMs, displayTitle: workTitle }
+    : media, settings.defaultEngine, true, settings.rememberPlaybackPosition, record);
 }
 
 function tryLease(browser: ServerBrowser, paths: ReadonlyArray<string>, subtitles: ReadonlyArray<ReadonlyArray<string>>): string | undefined {
@@ -194,7 +206,8 @@ export async function pushNetworkPlaylist(ui: UIContext, browser: ServerBrowser,
 
 export async function openRemoteContinue(ui: UIContext, context: common.UIAbilityContext, item: UnifiedContinueItem,
   settings: AppPreferences, networkStore: NetworkProgressStore, isCurrent: () => boolean, onBeforePush: () => void,
-  onRemove: () => void, onRetry: () => void, onOpenVodDetail?: (item: UnifiedContinueItem) => void): Promise<void> {
+  onRemove: () => void, onRetry: () => void, onOpenVodDetail?: (item: UnifiedContinueItem) => void,
+  resolvedWorkTitle?: string): Promise<void> {
   if (item.sourceKind === 'bt') {
     const magnet: string | undefined = btContinueMagnet(item.btInfoHash ?? '', item.btTrackers);
     if (magnet === undefined || item.btFileIndex === undefined) return;
@@ -265,8 +278,18 @@ export async function openRemoteContinue(ui: UIContext, context: common.UIAbilit
     }
     const location: BrowseLocation = { kind: 'server', rootId: server.id, path: directory };
     const queue = continueQueue(location, view, path);
-    await pushNetworkPlaylist(ui, browser, server.path, location, queue ?? playlistFor(view.videos, index), settings.defaultEngine,
-      isCurrent, onBeforePush, item.positionMs, queue?.titles);
+    const slice = queue ?? playlistFor(view.videos, index);
+    const workTitle: string = resolvedWorkTitle !== undefined ? resolvedWorkTitle.trim() : '';
+    const titles: ReadonlyArray<string | undefined> | undefined = queue?.titles !== undefined && workTitle.length > 0
+      ? queue.titles.map((entry: string): string => {
+        const sep: number = entry.lastIndexOf(' · ');
+        return sep >= 0 ? `${workTitle}${entry.slice(sep)}` : workTitle;
+      })
+      : (queue === undefined && workTitle.length > 0
+        ? slice.items.map((_: VideoEntry, i: number): string | undefined => i === slice.index ? workTitle : undefined)
+        : queue?.titles);
+    await pushNetworkPlaylist(ui, browser, server.path, location, slice, settings.defaultEngine,
+      isCurrent, onBeforePush, item.positionMs, titles);
   } catch (_) {
     failure = '无法读取原视频，请检查连接和目录访问权限。';
   } finally {

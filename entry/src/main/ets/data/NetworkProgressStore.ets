@@ -13,8 +13,11 @@ import type { NetworkProgressEntry } from './UnifiedContinueModel';
 
 const STORE_NAME: string = 'xplayer-network-progress';
 const STORE_KEY: string = 'records';
+const KEY_CACHE_LIMIT: number = 2048;
 
 let writeTail: Promise<void> = Promise.resolve();
+let cachedRecords: ReadonlyArray<NetworkProgressRecord> | undefined = undefined;
+const cachedKeys: Map<string, string> = new Map<string, string>();
 const savedLocators: Map<string, ServerProtocol> = new Map<string, ServerProtocol>();
 const pendingEvictions: Set<string> = new Set<string>();
 
@@ -41,10 +44,19 @@ export class NetworkProgressStore {
   constructor(context: common.UIAbilityContext) { this.context = context; }
 
   async key(serverId: string, normalizedRemotePath: string): Promise<string> {
+    const rawKey: string = `${serverId}\0${normalizedRemotePath}`;
+    const cached: string | undefined = cachedKeys.get(rawKey);
+    if (cached !== undefined) return cached;
     const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256');
-    const bytes: Uint8Array = new util.TextEncoder().encode(`${serverId}\0${normalizedRemotePath}`);
+    const bytes: Uint8Array = new util.TextEncoder().encode(rawKey);
     await md.update({ data: bytes });
-    return Array.from((await md.digest()).data).map((byte: number): string => byte.toString(16).padStart(2, '0')).join('');
+    const digest: string = Array.from((await md.digest()).data).map((byte: number): string => byte.toString(16).padStart(2, '0')).join('');
+    if (cachedKeys.size >= KEY_CACHE_LIMIT) {
+      const oldest: IteratorResult<string> = cachedKeys.keys().next();
+      if (!oldest.done) cachedKeys.delete(oldest.value);
+    }
+    cachedKeys.set(rawKey, digest);
+    return digest;
   }
 
   async load(key: string): Promise<NetworkProgressRecord | undefined> {
@@ -53,9 +65,13 @@ export class NetworkProgressStore {
 
   async loadAll(): Promise<ReadonlyArray<NetworkProgressRecord>> {
     await writeTail;
+    if (cachedRecords !== undefined) return cachedRecords;
+    const tail: Promise<void> = writeTail;
     const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
     const raw: preferences.ValueType = await store.get(STORE_KEY, '');
-    return decodeNetworkProgress(raw as string);
+    const decoded: ReadonlyArray<NetworkProgressRecord> = decodeNetworkProgress(raw as string);
+    if (writeTail === tail) cachedRecords = decoded;
+    return decoded;
   }
 
   async loadContinueEntries(): Promise<Array<NetworkProgressEntry>> {
@@ -69,7 +85,8 @@ export class NetworkProgressStore {
       });
       if (locator === undefined) return undefined;
       return { key: record.key, positionMs: record.positionMs, durationMs: record.durationMs, completed: record.completed,
-        updatedAt: record.updatedAt, serverId: locator.serverId, sourceKind: locator.sourceKind, title: baseName(locator.path) };
+        updatedAt: record.updatedAt, serverId: locator.serverId, sourceKind: locator.sourceKind, title: baseName(locator.path),
+        remotePath: locator.path };
     }));
     return entries.filter((entry: NetworkProgressEntry | undefined): boolean => entry !== undefined) as Array<NetworkProgressEntry>;
   }
@@ -100,11 +117,14 @@ export class NetworkProgressStore {
   remove(key: string): Promise<void> {
     const pending: Promise<void> = writeTail.then(async (): Promise<void> => {
       const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
-      const raw: preferences.ValueType = await store.get(STORE_KEY, '');
-      const records: ReadonlyArray<NetworkProgressRecord> = decodeNetworkProgress(raw as string);
+      const previous: ReadonlyArray<NetworkProgressRecord> = cachedRecords !== undefined
+        ? cachedRecords
+        : decodeNetworkProgress((await store.get(STORE_KEY, '')) as string);
+      const records: ReadonlyArray<NetworkProgressRecord> = previous.filter((item: NetworkProgressRecord): boolean => item.key !== key);
       await this.removeLocator(key);
-      await store.put(STORE_KEY, JSON.stringify(records.filter((item: NetworkProgressRecord): boolean => item.key !== key)));
+      await store.put(STORE_KEY, JSON.stringify(records));
       await store.flush();
+      cachedRecords = records;
     });
     writeTail = pending.catch((): void => {});
     return pending;
@@ -113,11 +133,14 @@ export class NetworkProgressStore {
   clear(): Promise<void> {
     const pending: Promise<void> = writeTail.then(async (): Promise<void> => {
       const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
-      const raw: preferences.ValueType = await store.get(STORE_KEY, '');
-      for (const item of decodeNetworkProgress(raw as string)) await this.removeLocator(item.key);
+      const previous: ReadonlyArray<NetworkProgressRecord> = cachedRecords !== undefined
+        ? cachedRecords
+        : decodeNetworkProgress((await store.get(STORE_KEY, '')) as string);
+      for (const item of previous) await this.removeLocator(item.key);
       for (const key of pendingEvictions) await this.removeLocator(key);
       await store.clear();
       await store.flush();
+      cachedRecords = [];
     });
     writeTail = pending.catch((): void => {});
     return pending;
@@ -125,11 +148,13 @@ export class NetworkProgressStore {
 
   private async write(record: NetworkProgressRecord, locator: NetworkResumeLocator): Promise<void> {
     const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
-    const raw: preferences.ValueType = await store.get(STORE_KEY, '');
-    const previous: ReadonlyArray<NetworkProgressRecord> = decodeNetworkProgress(raw as string);
+    const previous: ReadonlyArray<NetworkProgressRecord> = cachedRecords !== undefined
+      ? cachedRecords
+      : decodeNetworkProgress((await store.get(STORE_KEY, '')) as string);
     const records: ReadonlyArray<NetworkProgressRecord> = upsertNetworkProgress(previous, record);
     await store.put(STORE_KEY, JSON.stringify(records));
     await store.flush();
+    cachedRecords = records;
     const retained: Set<string> = new Set<string>(records.map((item: NetworkProgressRecord): string => item.key));
     for (const item of previous) if (!retained.has(item.key)) pendingEvictions.add(item.key);
     pendingEvictions.delete(record.key);

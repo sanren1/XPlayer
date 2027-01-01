@@ -10,7 +10,7 @@ import { FolderContent, VideoTileInfo } from '../components/home/FolderContent';
 import { MediaServerBrowseContent } from '../components/home/MediaServerBrowseContent';
 import { FolderCounter, MediaInfoLoader } from '../components/home/MediaInfoLoader';
 import { NarrowHome, narrowBarClearance } from '../components/home/NarrowHome';
-import { removeDeletedHistory, homeFolderEntries, HomeFolderEntries, infoFacts, patchTile, SidebarEntriesCache, initialWidthVp, initialHeightVp, rootTitle, focusEntry, pickLocalFolder, loadHomeHistory, loadMediaServerHistory, HomeHistory, removeContinueItem, clearContinueItems, checkAutoAppUpdate, initLibraryIndex, effectiveServerRoot, loadEffectiveServerRoot, peekCachedPoster, cachedServerOpen, persistServerOpen, CachedOpen, FolderPermissionStatus, verifyFolderPermissions } from '../components/home/HomeEntries';
+import { removeDeletedHistory, homeFolderEntries, HomeFolderEntries, infoFacts, patchTile, SidebarEntriesCache, initialWidthVp, initialHeightVp, rootTitle, focusEntry, pickLocalFolder, loadHomeHistory, loadMediaServerHistory, HomeHistory, removeContinueItem, clearContinueItems, checkAutoAppUpdate, initLibraryIndex, effectiveServerRoot, loadEffectiveServerRoot, peekCachedPoster, cachedServerOpen, persistServerOpen, CachedOpen, FolderPermissionStatus, verifyFolderPermissions, createServerStatusMonitor, ServerStatusTracker } from '../components/home/HomeEntries';
 import { confirmRemoveServer, removeServerCredential, ServerSheet, ServerSheetMode } from '../components/home/ServerSheet';
 import { PlayerRouteParams, pushPlayer, localRoute, localPlaylistRoute, pushNetworkPlaylist, pushBtPlayback, localContinueRoute, openRemoteContinue } from '../components/home/HomePlayback';
 import { FileInfoDialog } from '../components/home/FileInfoDialog';
@@ -36,7 +36,7 @@ import { PreferencesLoadResult, PreferencesStore } from '../data/Preferences';
 import { AppPreferences, BrowseLocation, DEFAULT_PREFERENCES, HomeLayout, PreferencesPatch, withPreferences } from '../data/PreferencesModel';
 import { NetworkProgressStore } from '../data/NetworkProgressStore';
 import type { EpisodeProgress } from '../media/TmdbDetailModel';
-import { PlaybackHistorySaveResult, PlaybackHistoryStore } from '../data/PlaybackHistory';
+import { currentPlaybackHistoryRevision, PlaybackHistorySaveResult, PlaybackHistoryStore } from '../data/PlaybackHistory';
 import { PlaybackHistoryRecord } from '../data/PlaybackHistoryModel';
 import type { UnifiedContinueItem } from '../data/UnifiedContinueModel';
 import { SavedLocalFolder } from '../data/LocalFolderModel';
@@ -45,6 +45,7 @@ import { PosterLayoutCache, PosterLayoutSnapshot } from '../data/PosterLayoutCac
 import { parentLocation, playlistFor, PlaylistSlice, resolveStartLocation } from '../data/HomeNavigationModel';
 import { baseName, BtHomeSection, EMPTY_MEMORY, forget, mergeFolder, memoryOf, NarrowMemory, NarrowTab, pruneMemory, relativeServerView, remember, sameLocation,
   tabForLocation, toServerAbsolute, unwatchedRecord, upsertServer, watchedRecord, withFolderStatus } from '../data/HomePageModel';
+import { EMPTY_POSTER_TITLE_LOOKUP, PosterContinueTitleLookup, resolveContinuePosterTitle } from '../data/ContinueTitleModel';
 
 type ContentStatus = 'loading' | 'ready' | 'permission-required' | 'error';
 const SETTINGS_ENTRY_ID: string = 'home-settings-entry';
@@ -55,11 +56,12 @@ const EMPTY_VIEW: FolderView = { folders: [], videos: [], exists: true };
 struct HomePage {
   @StorageLink('homeTopInsetVp') private homeTopInsetVp: number = 0;
   @StorageLink('homeBottomInsetVp') private homeBottomInsetVp: number = 0;
+  @StorageLink('pendingOpenSection') @Watch('openPendingSection') private pendingOpenSection: string = '';
   @StorageProp('btDownloadCompletedRevision') @Watch('localTransfersChanged') private btDownloadCompletedRevision: number = 0;
   @State @Watch('countFolders') private settings: AppPreferences = DEFAULT_PREFERENCES;
   @State private counts: Map<string, number> = new Map<string, number>();
   @State private started: boolean = false; @State private refreshing: boolean = false;
-  @State private offlinePoster: boolean = false; @State private openingVideoKey: string = ''; @State private historyRevision: number = 0;
+  @State private offlinePoster: boolean = false; @State private openingVideoKey: string = ''; @State private historyRevision: number = 0; @State private serverStatusRev: number = 0;
   @State private location: BrowseLocation | undefined = undefined;
   @State private view: FolderView = EMPTY_VIEW;
   @State private childViews: Map<string, FolderView> = new Map<string, FolderView>();
@@ -82,17 +84,19 @@ struct HomePage {
   private prefsWritable: boolean = false; // A save built from defaults would erase folders and servers.
   private readonly folders: LocalFolderRepository = new LocalFolderRepository();
   private readonly browser: ServerBrowser = new ServerBrowser(); private readonly mediaServerBrowser: MediaServerBrowser = new MediaServerBrowser();
+  private readonly serverMonitor: ServerStatusTracker = createServerStatusMonitor((): void => { this.serverStatusRev = this.serverMonitor.revision(); });
   private readonly picker: DocumentViewPickerAdapter = new DocumentViewPickerAdapter();
   private readonly counter: FolderCounter = new FolderCounter(this.folders, (c: Map<string, number>): void => { this.counts = c; });
   private readonly loader: MediaInfoLoader = new MediaInfoLoader((uri: string): void => {
     patchTile(this.tiles, this.view.videos, uri, (p: string): PlaybackHistoryRecord | undefined => this.localRecord(p), this.loader.facts, (p: string): string => this.mediaIdFor(p));
   }, (): void => { this.tiles = this.tiles.slice(); });
-  private historyGen: number = 0; private narrowInteractionRevision: number = 0; private historyDirty: boolean = false; private readonly sidebarCache: SidebarEntriesCache = new SidebarEntriesCache();
-  private historyById: Map<string, PlaybackHistoryRecord> = new Map<string, PlaybackHistoryRecord>();
+  private historyGen: number = 0; private narrowInteractionRevision: number = 0; private historyDirty: boolean = false; private lastHistoryRevision: number = 0; private readonly sidebarCache: SidebarEntriesCache = new SidebarEntriesCache();
+  private historyById: Map<string, PlaybackHistoryRecord> = new Map<string, PlaybackHistoryRecord>(); private posterTitles: PosterContinueTitleLookup = EMPTY_POSTER_TITLE_LOOKUP;
   private token: number = 0; // drops results of a superseded open/list
   private rawView: FolderView = EMPTY_VIEW; private listedRootId: string = ''; // local root whose listing is cached
   private localBase: string = ''; private localPaths: Array<string> = [];
   private serverPrefix: string = '/'; // configured server.path; the page only sees paths relative to it
+  private deferredStartupTimer: number = -1; private startupCountsReady: boolean = false;
   aboutToAppear(): void {
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (host === undefined) return;
@@ -105,9 +109,9 @@ struct HomePage {
   onPageShow(): void {
     const stopped: Promise<void> = stopBtPlayerPlayback().catch((): void => {});
     if (this.returnBtSection !== undefined) { this.btSection = this.returnBtSection; this.returnBtSection = undefined; if (!this.docked()) this.narrowTab = 'bt'; }
-    if (this.started) { if (this.historyDirty) { this.historyDirty = false; void stopped.then((): Promise<void> => this.loadHistory()); } this.loadMediaInfo(); }
+    if (this.started) { const rev: number = currentPlaybackHistoryRevision(); if (this.historyDirty || rev !== this.lastHistoryRevision) { this.historyDirty = false; this.lastHistoryRevision = rev; void stopped.then((): Promise<void> => this.loadHistory()); } this.loadMediaInfo(); this.serverMonitor.refresh(this.savedServers()); }
   }
-  aboutToDisappear(): void { this.token += 1; this.historyGen += 1; void this.browser.close(); this.mediaServerBrowser.close(); this.loader.reset(); }
+  aboutToDisappear(): void { this.token += 1; this.historyGen += 1; if (this.deferredStartupTimer !== -1) clearTimeout(this.deferredStartupTimer); this.deferredStartupTimer = -1; void this.browser.close(); this.mediaServerBrowser.close(); this.loader.reset(); this.serverMonitor.dispose(); }
   onBackPress(): boolean {
     if (this.closeTopLayer()) return true;
     if (this.btSection !== undefined) {
@@ -155,9 +159,16 @@ struct HomePage {
     this.narrowTab = tabForLocation(start, this.continueList().length > 0); this.started = true;
     const rev: number = this.narrowInteractionRevision;
     void this.loadHistory().then((): void => { if (start === undefined && this.narrowInteractionRevision === rev && this.continueList().length > 0) this.narrowTab = 'continue'; });
-    if (start !== undefined) void this.open(start); void checkAutoAppUpdate(this.getUIContext(), this.context, this.settings, (tag: string): void => this.update({ ignoredUpdateTag: tag }));
-    void verifyFolderPermissions(this.folders, this.savedFolders().slice()).then((res: Array<FolderPermissionStatus>): void => { for (const r of res) this.setFolderStatus(r.uri, r.status); });
+    if (start !== undefined) void this.open(start);
+    this.openPendingSection();
+    this.deferredStartupTimer = setTimeout((): void => {
+      this.deferredStartupTimer = -1; this.startupCountsReady = true;
+      this.countFolders(); this.serverMonitor.refresh(this.savedServers());
+      void checkAutoAppUpdate(this.getUIContext(), this.context, this.settings, (tag: string): void => this.update({ ignoredUpdateTag: tag }));
+      void verifyFolderPermissions(this.folders, this.savedFolders().slice()).then((res: Array<FolderPermissionStatus>): void => { for (const r of res) this.setFolderStatus(r.uri, r.status); });
+    }, 600);
   }
+  private openPendingSection(): void { if (this.pendingOpenSection !== 'bt-downloads') return; this.pendingOpenSection = ''; this.settingsVisible = false; this.sheetVisible = false; this.btSection = 'bt-downloads'; if (!this.docked()) this.narrowTab = 'bt'; }
   private savedFolders(): Array<SavedLocalFolder> { return this.settings.localFolders ?? []; }
   private savedServers(): Array<SavedServer> { return this.settings.servers ?? []; }
   private startLocation(): BrowseLocation | undefined { return resolveStartLocation(this.settings.lastBrowse, this.savedFolders(), this.savedServers()); }
@@ -181,20 +192,16 @@ struct HomePage {
   private localTransfersChanged(): void { void this.loadHistory(); this.countFolders(); if (this.location?.kind === 'local' && (!this.settings.btDefaultDownloadDirUri || this.location.rootId === this.settings.btDefaultDownloadDirUri)) { this.listedRootId = ''; this.openPath(this.location.path, true); } }
   private async loadHistory(): Promise<void> {
     if (this.context === undefined || this.historyStore === undefined || this.browser.progressStore === undefined) return;
-    const g: number = ++this.historyGen;
-    const result: HomeHistory = await loadHomeHistory(this.context, this.historyStore, this.browser.progressStore);
+    this.lastHistoryRevision = currentPlaybackHistoryRevision(); const g: number = ++this.historyGen;
+    const result: HomeHistory = await loadHomeHistory(this.context, this.historyStore, this.browser.progressStore, this.savedServers());
     if (g !== this.historyGen) return;
-    this.recent = result.items;
+    this.recent = result.items; this.posterTitles = result.posterTitles;
     this.historyById = new Map<string, PlaybackHistoryRecord>(result.records.map((r: PlaybackHistoryRecord): [string, PlaybackHistoryRecord] => [r.mediaId, r]));
     this.historyRevision += 1; this.refreshView();
     void this.loader.withContinueThumbnails(result.records, (): boolean => g === this.historyGen, (): void => { this.recent = this.recent.slice(); });
     if (this.settings.rememberPlaybackPosition) void loadMediaServerHistory(this.context.cacheDir, this.savedServers(), result, (): boolean => g === this.historyGen, (items: Array<UnifiedContinueItem>): void => { this.recent = items; });
   }
-
-  private setFolderStatus(uri: string, status: 'ready' | 'authorization-lost'): void {
-    const next: Array<SavedLocalFolder> | undefined = withFolderStatus(this.savedFolders(), uri, status);
-    if (next !== undefined) this.update({ localFolders: next });
-  }
+  private setFolderStatus(uri: string, status: 'ready' | 'authorization-lost'): void { const next: Array<SavedLocalFolder> | undefined = withFolderStatus(this.savedFolders(), uri, status); if (next !== undefined) this.update({ localFolders: next }); }
   private docked(): boolean { return this.windowWidth >= Tokens.dockBreakpointVp && this.windowHeight <= this.windowWidth; } // portrait is narrow
   private ownsTopFade(): boolean { return this.btSection !== undefined ||
     (this.location !== undefined && (this.docked() || memoryOf(this.memory, this.narrowTab) !== undefined)); }
@@ -321,15 +328,8 @@ struct HomePage {
       this.refreshing = false;
     }
   }
-  private isBrowsing(loc: BrowseLocation): boolean {
-    return sameLocation(loc, this.location) && (this.docked() || sameLocation(loc, memoryOf(this.memory, this.narrowTab)));
-  }
-  private goRoot(): void {
-    const loc: BrowseLocation | undefined = this.location; if (loc === undefined) return;
-    const root: string = loc.kind === 'server' ? '/' : '';
-    if ((this.status === 'loading' && loc.path === root) || (loc.kind === 'server' && this.status === 'error')) return; // a failed network open is retried only by the user (重试)
-    void this.open({ kind: loc.kind, rootId: loc.rootId, path: root });
-  }
+  private isBrowsing(loc: BrowseLocation): boolean { return sameLocation(loc, this.location) && (this.docked() || sameLocation(loc, memoryOf(this.memory, this.narrowTab))); }
+  private goRoot(): void { const loc: BrowseLocation | undefined = this.location; if (loc === undefined) return; const root: string = loc.kind === 'server' ? '/' : ''; if ((this.status === 'loading' && loc.path === root) || (loc.kind === 'server' && this.status === 'error')) return; void this.open({ kind: loc.kind, rootId: loc.rootId, path: root }); }
   private selectRoot(kind: 'local' | 'server', id: string, fromSidebar: boolean = false): void {
     this.btSection = undefined;
     this.narrowTab = kind === 'local' ? 'local' : 'network';
@@ -339,16 +339,14 @@ struct HomePage {
   }
   private recordFor(mediaId: string): PlaybackHistoryRecord | undefined { return this.historyById.get(mediaId); }
   private mediaIdFor(relativePath: string): string { return this.folders.uriFor(this.localBase, relativePath); }
-  private localRecord(relativePath: string): PlaybackHistoryRecord | undefined {
-    return this.location?.kind === 'local' ? this.recordFor(this.mediaIdFor(relativePath)) : undefined;
-  }
+  private localRecord(relativePath: string): PlaybackHistoryRecord | undefined { return this.location?.kind === 'local' ? this.recordFor(this.mediaIdFor(relativePath)) : undefined; }
   private localProgressOf(p: string): EpisodeProgress | undefined { const r = this.localRecord(p); return r === undefined ? undefined : { positionMs: r.positionMs, durationMs: r.durationMs, completed: r.completed, updatedAtMs: r.lastPlayedAtMs }; }
   private refreshView(): void {
     const entries: HomeFolderEntries = homeFolderEntries(this.rawView, this.location, this.localPaths, this.settings,
       (p: string): PlaybackHistoryRecord | undefined => this.localRecord(p), this.loader.facts, (p: string): string => this.mediaIdFor(p));
     this.view = entries.view; this.childViews = entries.childViews; this.tiles = entries.tiles;
   }
-  private countFolders(): void { void this.counter.refresh(this.savedFolders(), this.listedRootId || undefined, this.listedRootId ? this.localPaths : undefined); }
+  private countFolders(): void { if (!this.started || !this.startupCountsReady) return; void this.counter.refresh(this.savedFolders(), this.listedRootId || undefined, this.listedRootId ? this.localPaths : undefined); }
   private loadMediaInfo(): void {
     if (this.status !== 'ready' || this.location?.kind !== 'local') return; // loading, unauthorised, failed and network views are not probed
     void this.loader.start(this.view.videos.map((v: VideoEntry): string => this.mediaIdFor(v.relativePath)), this.token);
@@ -382,19 +380,10 @@ struct HomePage {
   private async playNetwork(loc: BrowseLocation, slice: PlaylistSlice, engine: PlayerEngineId): Promise<void> {
     if (!this.beginNetworkOpening(slice.items[slice.index].relativePath)) return;
     const token: number = this.token;
-    try {
-      await pushNetworkPlaylist(this.getUIContext(), this.browser, this.serverPrefix, loc, slice, engine,
-        (): boolean => token === this.token && this.isBrowsing(loc),
-        (): void => { this.historyDirty = true; this.loader.reset(); });
-    } finally {
-      this.openingVideoKey = '';
-    }
+    try { await pushNetworkPlaylist(this.getUIContext(), this.browser, this.serverPrefix, loc, slice, engine, (): boolean => token === this.token && this.isBrowsing(loc), (): void => { this.historyDirty = true; this.loader.reset(); }); }
+    finally { this.openingVideoKey = ''; }
   }
-  private beginNetworkOpening(path: string): boolean {
-    if (this.openingVideoKey !== '') return false;
-    this.openingVideoKey = path;
-    return true;
-  }
+  private beginNetworkOpening(path: string): boolean { if (this.openingVideoKey !== '') return false; this.openingVideoKey = path; return true; }
   private continueRevision: number = 0;
   private openContinue(id: string): void {
     if (this.openingVideoKey === id) { if (this.btContinueItem?.id !== id) { this.continueRevision++; this.openingVideoKey = ''; } return; }
@@ -404,12 +393,13 @@ struct HomePage {
     const request: number = ++this.continueRevision;
     const active = (): boolean => token === this.token && revision === this.narrowInteractionRevision && request === this.continueRevision;
     const done = (): void => { if (request === this.continueRevision) this.openingVideoKey = ''; };
+    const workTitle: string | undefined = resolveContinuePosterTitle(this.posterTitles, item)?.workTitle;
     if (item.localUri !== undefined) void localContinueRoute(this.context, this.folders, this.settings, { id, uri: item.localUri, title: item.title },
-      this.recordFor(id), this.localBase, this.localPaths).then((route: PlayerRouteParams): void => { if (active()) this.push(route); }).finally(done);
+      this.recordFor(id), this.localBase, this.localPaths, workTitle).then((route: PlayerRouteParams): void => { if (active()) this.push(route); }).finally(done);
     else if (item.sourceKind === 'bt') this.btContinueItem = item;
     else void openRemoteContinue(this.getUIContext(), this.context, item, this.settings, this.browser.progressStore,
       active, (): void => { this.historyDirty = true; this.loader.reset(); }, (): void => this.removeContinue(id), (): void => this.openContinue(id),
-      (vodItem: UnifiedContinueItem): void => { this.historyDirty = true; openVodContinueAggregateDetail(this.getUIContext(), vodItem, this.settings); }).finally(done);
+      (vodItem: UnifiedContinueItem): void => { this.historyDirty = true; openVodContinueAggregateDetail(this.getUIContext(), vodItem, this.settings); }, workTitle).finally(done);
   }
   private removeContinue(id: string): void {
     const item: UnifiedContinueItem | undefined = this.recent.find((row: UnifiedContinueItem): boolean => row.id === id);
@@ -449,7 +439,7 @@ struct HomePage {
       const key: string = await store.key(server.id, remotePath);
       const dur: number = (await store.load(key))?.durationMs ?? 0;
       await store.save({ serverId: server.id, sourceKind: server.protocol ?? 'webdav', path: remotePath }, watched ? dur : 0, dur, watched, Date.now());
-      this.historyRevision += 1; if (!batch) this.openPath(this.location.path);
+      this.historyRevision += 1; if (!batch) { await this.loadHistory(); this.openPath(this.location.path); }
       return;
     }
     if (this.historyStore === undefined || this.location?.kind !== 'local') return;
@@ -493,7 +483,7 @@ struct HomePage {
     this.sheetVisible = false;
     this.browser.invalidateServer(server.id); if (this.browser.ownsServer(server.id)) void this.browser.close();
     if (isMediaServerProtocol(getServerProtocol(server)) || this.mediaServerBrowser.activeServer()?.id === server.id) { this.mediaServerBrowser.invalidateServer(server.id); this.mediaServerBrowser.close(); }
-    this.update({ servers: upsertServer(this.savedServers(), server) });
+    this.update({ servers: upsertServer(this.savedServers(), server) }); this.serverMonitor.probeOne(server);
     if (isMediaServerProtocol(getServerProtocol(server))) { if (reopen) this.mediaServerRevision += 1; void this.loadHistory(); }
     if (reopen) this.selectRoot('server', server.id);
   }
@@ -503,7 +493,7 @@ struct HomePage {
     this.sheetVisible = false;
     this.browser.invalidateServer(id); if (this.browser.ownsServer(id)) void this.browser.close();
     if (deleted === undefined || isMediaServerProtocol(getServerProtocol(deleted)) || this.mediaServerBrowser.activeServer()?.id === id) { this.mediaServerBrowser.invalidateServer(id); this.mediaServerBrowser.close(); }
-    this.update({ servers: this.savedServers().filter((s: SavedServer): boolean => s.id !== id) });
+    this.update({ servers: this.savedServers().filter((s: SavedServer): boolean => s.id !== id) }); this.serverMonitor.remove(id);
     if (deleted !== undefined && isMediaServerProtocol(getServerProtocol(deleted))) void this.loadHistory();
     if (this.location !== undefined && this.location.rootId === id) this.reresolve();
     if (this.context !== undefined) void PosterLayoutCache.of(this.context.cacheDir).clearRoot(id);
@@ -563,8 +553,8 @@ struct HomePage {
   @Builder
   private narrow() {
     NarrowHome({ tab: this.narrowTab, selectionActive: this.selectionActive, openingContinueId: this.openingVideoKey,
-      continueItems: this.sidebarCache.continueItems(this.continueList(), this.loader.facts, this.loader.frames),
-      folders: this.sidebarCache.folders(this.savedFolders(), this.counts), servers: this.sidebarCache.servers(this.savedServers()),
+      continueItems: this.sidebarCache.continueItems(this.continueList(), this.loader.facts, this.loader.frames, this.posterTitles),
+      folders: this.sidebarCache.folders(this.savedFolders(), this.counts), servers: this.sidebarCache.servers(this.savedServers(), this.serverMonitor.snapshot(), this.serverStatusRev),
       selectedRootId: this.location === undefined ? '' : this.location.rootId, browsing: memoryOf(this.memory, this.narrowTab) !== undefined,
       topInset: this.homeTopInsetVp, bottomInset: this.homeBottomInsetVp,
       browser: (): void => { this.folderContent(this.homeTopInsetVp, narrowBarClearance(this.homeBottomInsetVp), true); },
@@ -592,8 +582,8 @@ struct HomePage {
       if (this.started && this.docked() && !this.collapsed) {
         Column() {
           FloatingSidebar({
-            openingContinueId: this.openingVideoKey, continueItems: this.sidebarCache.continueItems(this.continueList(), this.loader.facts, this.loader.frames),
-            folders: this.sidebarCache.folders(this.savedFolders(), this.counts), servers: this.sidebarCache.servers(this.savedServers()),
+            openingContinueId: this.openingVideoKey, continueItems: this.sidebarCache.continueItems(this.continueList(), this.loader.facts, this.loader.frames, this.posterTitles),
+            folders: this.sidebarCache.folders(this.savedFolders(), this.counts), servers: this.sidebarCache.servers(this.savedServers(), this.serverMonitor.snapshot(), this.serverStatusRev),
             selectedRootId: this.btSection !== undefined || this.location === undefined ? '' : this.location.rootId,
             btSection: this.btSection,
             onBtSection: (section: BtHomeSection): void => { this.btSection = section; this.settingsVisible = false; this.loader.reset(); },

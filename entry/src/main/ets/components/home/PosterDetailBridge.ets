@@ -296,7 +296,7 @@ export function releasePosterDetailPayload(token: string): void {
   payloads.delete(token);
 }
 
-function formatEpisodeDisplayTitle(entry: MediaServerItem, fallbackSeriesName?: string): string {
+export function formatEpisodeDisplayTitle(entry: MediaServerItem, fallbackSeriesName?: string): string {
   if (entry.type !== 'Episode') return entry.name;
   const show: string = (entry.seriesName ?? fallbackSeriesName ?? '').trim();
   const parts: Array<string> = [];

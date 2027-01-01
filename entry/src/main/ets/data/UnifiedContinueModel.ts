@@ -11,6 +11,7 @@ export interface NetworkProgressEntry extends NetworkProgressRecord {
   readonly sourceKind: ServerProtocol;
   readonly serverId: string;
   readonly title: string;
+  readonly remotePath?: string;
 }
 
 export interface BtProgressEntry {
@@ -66,6 +67,7 @@ export interface UnifiedContinueItem {
   readonly localUri?: string;
   readonly serverId?: string;
   readonly networkKey?: string;
+  readonly networkPath?: string;
   readonly btInfoHash?: string;
   readonly btFileIndex?: number;
   readonly btTrackers?: ReadonlyArray<string>;
@@ -163,7 +165,7 @@ export function mergeContinueWatching(local: ReadonlyArray<PlaybackHistoryRecord
     for (const row of vod) {
       const workKey: string = row.workKey.trim();
       const episodeLabel: string = row.episodeLabel.trim();
-      if (workKey.length === 0 || (row.sourceKind !== 'stremio-http' && row.sourceKind !== 'web-selector')) continue;
+      if (workKey.length === 0 || (row.sourceKind !== 'stremio-http' && row.sourceKind !== 'web-selector' && row.sourceKind !== 'maccms')) continue;
       const displayTitle: string = episodeLabel.length > 0 && !row.title.includes(episodeLabel)
         ? `${row.title} · ${episodeLabel}`
         : row.title;

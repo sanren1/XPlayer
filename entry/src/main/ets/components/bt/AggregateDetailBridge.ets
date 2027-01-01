@@ -6,7 +6,7 @@ import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
 import { PreferencesStore } from '../../data/Preferences';
 import { SavedLocalFolder } from '../../data/LocalFolderModel';
 import { SavedServer, getServerProtocol, isMediaServerProtocol } from '../../data/ServerModel';
-import { PlaybackHistoryStore } from '../../data/PlaybackHistory';
+import { notifyPlaybackHistoryChanged, PlaybackHistoryStore } from '../../data/PlaybackHistory';
 import { PlaybackHistoryRecord } from '../../data/PlaybackHistoryModel';
 import { MediaLibraryIndex } from '../../data/MediaLibraryIndex';
 import { FolderView, VideoEntry } from '../../media/FolderBrowseModel';
@@ -21,7 +21,7 @@ import { CredentialVault } from '../../data/CredentialVault';
 import { MediaItem } from '../../media/MediaItem';
 import { relativeServerView, toServerAbsolute } from '../../data/HomePageModel';
 import { localRoute, networkRoute, pushNetworkPlaylist, pushPlayer, PlayerRouteParams } from '../home/HomePlayback';
-import { buildPosterDetailPayload, openMediaServerDetail, openPosterDetail } from '../home/PosterDetailBridge';
+import { buildPosterDetailPayload, formatEpisodeDisplayTitle, openMediaServerDetail, openPosterDetail } from '../home/PosterDetailBridge';
 import { MediaFacts } from '../../data/MediaInfoModel';
 import { BtStreamPlayback } from '../../media/BtStreamSession';
 import { BtSourceCategory } from '../../media/BtSubscriptionModel';
@@ -94,6 +94,7 @@ export function openVodContinueAggregateDetail(ui: UIContext, item: UnifiedConti
     initialSeason: item.vodSeasonNumber !== undefined && item.vodSeasonNumber > 0 ? item.vodSeasonNumber : undefined,
     initialPosterFile: item.thumbPath
   });
+  notifyPlaybackHistoryChanged();
 }
 
 async function loadLatestSettings(context: common.UIAbilityContext, fallback?: AppPreferences): Promise<AppPreferences> {
@@ -191,6 +192,7 @@ export async function playOwnedMediaMatch(
       settings.rememberPlaybackPosition,
       record
     );
+    notifyPlaybackHistoryChanged();
     await pushPlayer(ui, route);
     return;
   }
@@ -237,7 +239,9 @@ export async function playOwnedMediaMatch(
       const leaseItems: Array<MediaServerLeaseItem> = queue.map((entry: MediaServerItem): MediaServerLeaseItem => ({
         itemId: entry.id,
         title: entry.name,
-        displayTitle: entry.type === 'Episode' && detail.type === 'Series' ? `${detail.name} · ${entry.name}` : entry.name,
+        displayTitle: entry.type === 'Episode'
+          ? formatEpisodeDisplayTitle(entry, detail.type === 'Series' ? detail.name : undefined)
+          : entry.name,
         durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined
       }));
       const leaseId: string = MediaServerPlaybackLeaseRegistry.create(server, token, leaseItems, settings.networkBufferMb);
@@ -248,6 +252,7 @@ export async function playOwnedMediaMatch(
       if (settings.rememberPlaybackPosition && picked.userData.playbackPositionMs > 0 && !picked.userData.played) {
         route.resumePositionMs = picked.userData.playbackPositionMs;
       }
+      notifyPlaybackHistoryChanged();
       await pushPlayer(ui, route, leaseId);
     } catch (_) {
       showToast(ui, '连接媒体服务器失败');
@@ -296,7 +301,7 @@ export async function playOwnedMediaMatch(
       { items: view.videos, index: idx },
       settings.defaultEngine,
       (): boolean => true,
-      (): void => {}
+      (): void => { notifyPlaybackHistoryChanged(); }
     );
   } catch (_) {
     await browser.close();
@@ -423,7 +428,7 @@ export async function openOwnedMediaDetail(
         recordFor: (id: string): PlaybackHistoryRecord | undefined => historyMap.get(id),
         mediaIdFor,
         isCurrent: (): boolean => true,
-        onBeforePush: (): void => {},
+        onBeforePush: (): void => { notifyPlaybackHistoryChanged(); },
         beginNetworkOpening: (): boolean => true,
         endNetworkOpening: (): void => {}
       },
@@ -469,7 +474,7 @@ export async function openOwnedMediaDetail(
       recordFor: (): undefined => undefined,
       mediaIdFor: (rel: string): string => rel,
       isCurrent: (): boolean => true,
-      onBeforePush: (): void => {},
+      onBeforePush: (): void => { notifyPlaybackHistoryChanged(); },
       beginNetworkOpening: (): boolean => true,
       endNetworkOpening: (): void => {}
     },

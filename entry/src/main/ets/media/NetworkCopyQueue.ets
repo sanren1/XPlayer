@@ -322,6 +322,24 @@ export class NetworkCopyQueue {
     NetworkCopyManager.setTransferListener((): void => {
       this.publishViews();
     });
+    NetworkCopyManager.setQueuedCountProvider((): number => this.queuedCount());
+    NetworkCopyManager.setNotificationCancelListener((taskId?: string): void => {
+      if (taskId === undefined || taskId.length === 0) return;
+      this.cancelledIds.add(taskId);
+      this.cancellingIds.add(taskId);
+      void this.cancel(taskId);
+    });
+  }
+
+  private queuedCount(): number {
+    let count: number = 0;
+    for (let i: number = 0; i < this.records.length; i++) {
+      const r: ResumableCopyJobRecord = this.records[i];
+      if (r.state === 'queued' && !this.cancelledIds.has(r.taskId) && !this.cancellingIds.has(r.taskId)) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   static get(context: common.UIAbilityContext): NetworkCopyQueue {
@@ -419,6 +437,7 @@ export class NetworkCopyQueue {
 
   private publishViews(): void {
     AppStorage.setOrCreate('networkCopyQueue', this.listViews());
+    NetworkCopyManager.notifyQueueStateChanged();
   }
 
   private completedFileCount(rec: ResumableCopyJobRecord): number {
@@ -800,6 +819,7 @@ export class NetworkCopyQueue {
     const nextIdx: number = this.records.findIndex((r: ResumableCopyJobRecord): boolean =>
       r.state === 'queued' && !this.cancelledIds.has(r.taskId) && !this.cancellingIds.has(r.taskId));
     if (nextIdx < 0) {
+      await NetworkCopyManager.releaseIdleNotification();
       return;
     }
     this.pumping = true;
@@ -883,6 +903,8 @@ export class NetworkCopyQueue {
       if (this.records.some((r: ResumableCopyJobRecord): boolean =>
         r.state === 'queued' && !this.cancelledIds.has(r.taskId) && !this.cancellingIds.has(r.taskId))) {
         void this.pump();
+      } else {
+        await NetworkCopyManager.releaseIdleNotification();
       }
     }
   }

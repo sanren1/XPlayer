@@ -1,4 +1,4 @@
-import { Configuration, ConfigurationConstant, UIAbility } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { WindowSystemControls, installWindowSystemControls } from '../player/WindowSystemControls';
 import { beginDiagnosticSession, recordDiagnostic } from '../diagnostics/DiagnosticLog';
@@ -8,6 +8,21 @@ import torrentNapi from 'libxplayer_torrent.so';
 
 export default class EntryAbility extends UIAbility {
   private windowSystemControls: WindowSystemControls | undefined = undefined;
+
+  private applyPendingOpenSection(want: Want | undefined): void {
+    const section: Object | undefined = want?.parameters?.['openSection'];
+    if (section === 'bt-downloads') {
+      AppStorage.setOrCreate('pendingOpenSection', 'bt-downloads');
+    }
+  }
+
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.applyPendingOpenSection(want);
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.applyPendingOpenSection(want);
+  }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     void cleanBtDownloadCache(this.context.cacheDir);

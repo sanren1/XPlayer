@@ -2,8 +2,8 @@ import type { MaterialLevelOption } from '../../data/PreferencesModel';
 import { Tokens } from '../../theme/Tokens';
 import { recordPosterMetric } from '../../media/PosterMetrics';
 import { FolderView } from '../../media/FolderBrowseModel';
-import { PosterGroup } from '../../media/PosterAggregateModel';
-import { PosterMatch, matchSource } from '../../media/TmdbModel';
+import { mergeGroupsByTmdbId, PosterGroup } from '../../media/PosterAggregateModel';
+import { PosterMatch } from '../../media/TmdbModel';
 import { POSTER_LAYOUT_CACHE_VERSION, PosterLayoutSnapshot } from '../../data/PosterLayoutCacheModel';
 import { PosterAggregator } from '../../media/PosterAggregateTask';
 import type { VideoTileInfo } from './FolderContent';
@@ -42,6 +42,12 @@ export class PosterWallDataSource implements IDataSource {
   private snapshot: PosterLayoutSnapshot | undefined = undefined;
   private readonly changedArtwork: Set<string> = new Set<string>();
   private rawGroups: Array<PosterGroup> = [];
+  private lastMergedGroupCount: number = -1;
+  private lastMergedSignature: string = '';
+  private lastHydratedScope: string = '';
+  private lastHydratedSnapshot: PosterLayoutSnapshot | undefined = undefined;
+  private lastHydratedUpdatedAt: number = -1;
+  private mergedInTransform: boolean = false;
   private aggregatingScope: string = '';
   private hasLiveGroups: boolean = false;
   private lastSearching: boolean = false;
@@ -61,17 +67,43 @@ export class PosterWallDataSource implements IDataSource {
     this.onGroupsApplied = callback;
   }
 
+  recordMergedGroups(groups: ReadonlyArray<PosterGroup>): void {
+    this.mergedInTransform = true;
+    this.lastMergedGroupCount = groups.length;
+    this.lastMergedSignature = this.mergedSignature(groups);
+  }
+
+  private mergedSignature(groups: ReadonlyArray<PosterGroup>): string {
+    if (groups.length === 0) return '';
+    return groups.map((g: PosterGroup): string => {
+      if (g.kind !== 'tv') return g.id;
+      let count: number = 0;
+      for (const s of g.seasons) count += s.episodes.length;
+      return `${g.id}:${count}`;
+    }).join('\u0001');
+  }
+
   hydrateFromSnapshot(scope: string, snapshot: PosterLayoutSnapshot): void {
     if (this.scope === scope && (this.hasLiveGroups || this.aggregatingScope === scope)) {
+      return;
+    }
+    const sameUpdatedAt: boolean = snapshot.updatedAt !== undefined && snapshot.updatedAt === this.lastHydratedUpdatedAt;
+    if (this.scope === scope && this.lastHydratedScope === scope &&
+      (snapshot === this.lastHydratedSnapshot || (sameUpdatedAt && this.rawGroups.length === snapshot.groups.length))) {
       return;
     }
     if (this.scope !== scope) {
       this.aggregator.cancel();
       this.aggregatingScope = '';
+      this.lastMergedGroupCount = -1;
+      this.lastMergedSignature = '';
     }
     this.scope = scope;
     this.hasLiveGroups = false;
     this.resetArtwork();
+    this.lastHydratedScope = scope;
+    this.lastHydratedSnapshot = snapshot;
+    this.lastHydratedUpdatedAt = snapshot.updatedAt ?? -1;
     for (const key of Object.keys(snapshot.posters)) {
       this.posters.set(key, snapshot.posters[key]);
     }
@@ -123,22 +155,15 @@ export class PosterWallDataSource implements IDataSource {
 
   hasMergeCandidate(matchOf: (key: string) => PosterMatch | undefined): boolean {
     if (this.rawGroups.length === 0) return false;
-    const seen: Set<string> = new Set<string>();
-    let mergedAway: number = 0;
-    for (const group of this.rawGroups) {
-      if (group.kind !== 'tv') continue;
-      const match: PosterMatch | undefined = matchOf(group.matchKey);
-      if (match === undefined || match.kind !== 'tv') continue;
-      const idKey: string = `${matchSource(match)}|${match.id}`;
-      if (seen.has(idKey)) mergedAway += 1;
-      else seen.add(idKey);
+    const merged: Array<PosterGroup> = mergeGroupsByTmdbId(this.rawGroups, matchOf);
+    if (this.lastMergedGroupCount >= 0) {
+      return merged.length !== this.lastMergedGroupCount || this.mergedSignature(merged) !== this.lastMergedSignature;
     }
-    const expectedGroups: number = this.rawGroups.length - mergedAway;
     let currentGroups: number = 0;
     for (const row of this.rows) {
       if (row.group !== undefined) currentGroups += 1;
     }
-    return currentGroups !== expectedGroups;
+    return currentGroups !== merged.length;
   }
 
   private tilesPending: boolean = false;
@@ -187,6 +212,11 @@ export class PosterWallDataSource implements IDataSource {
     if (scope !== this.scope) {
       this.scope = scope;
       this.rawGroups = [];
+      this.lastMergedGroupCount = -1;
+      this.lastMergedSignature = '';
+      this.lastHydratedScope = '';
+      this.lastHydratedSnapshot = undefined;
+      this.lastHydratedUpdatedAt = -1;
       this.hasLiveGroups = false;
       this.lastSearching = false;
       this.resetArtwork();
@@ -216,7 +246,12 @@ export class PosterWallDataSource implements IDataSource {
 
   private apply(rawGroups: Array<PosterGroup>, searching: boolean): void {
     const start: number = Date.now();
+    this.mergedInTransform = false;
     const groups: Array<PosterGroup> = this.groupTransform !== undefined ? this.groupTransform(rawGroups) : rawGroups;
+    if (!this.mergedInTransform) {
+      this.lastMergedGroupCount = rawGroups.length;
+      this.lastMergedSignature = this.mergedSignature(rawGroups);
+    }
     const recognized: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'tv' || g.kind === 'movie');
     const folders: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-folder');
     const videos: Array<PosterGroup> = groups.filter((g: PosterGroup): boolean => g.kind === 'unrecognized-video');
@@ -317,6 +352,8 @@ export class PosterWallDataSource implements IDataSource {
     this.changedArtwork.clear();
     this.posters.clear();
     this.titles.clear();
+    this.lastHydratedSnapshot = undefined;
+    this.lastHydratedUpdatedAt = -1;
   }
 
   clearPosters(): void {

@@ -11,9 +11,10 @@ import { DEFAULT_TRACKER_LIST_URL } from '../../media/TrackerListModel';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
-import { PlaybackHistoryStore } from '../../data/PlaybackHistory';
+import { notifyPlaybackHistoryChanged, PlaybackHistoryStore } from '../../data/PlaybackHistory';
 import { BtProgressStore } from '../../data/BtProgressStore';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
+import { VodProgressStore } from '../../data/VodProgressStore';
 import { PreferencesStore } from '../../data/Preferences';
 import type { PlaybackHistorySaveResult } from '../../data/PlaybackHistory';
 import { Tokens } from '../../theme/Tokens';
@@ -394,8 +395,10 @@ export struct SettingsContent {
     const results: Array<boolean> = await Promise.all([
       new PlaybackHistoryStore(context).clear().then((result: PlaybackHistorySaveResult): boolean => result.status === 'saved'),
       new NetworkProgressStore(context).clear().then((): boolean => true, (): boolean => false),
-      new BtProgressStore(context).clear().then((): boolean => true, (): boolean => false)
+      new BtProgressStore(context).clear().then((): boolean => true, (): boolean => false),
+      new VodProgressStore(context).clear().then((): boolean => true, (): boolean => false)
     ]);
+    notifyPlaybackHistoryChanged();
     this.onHistoryCleared();
     promptAction.showToast({ message: results.every((saved: boolean): boolean => saved) ? '已清除' : '部分记录清除失败，请重试' });
   }

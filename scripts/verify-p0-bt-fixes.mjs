@@ -112,7 +112,7 @@ const Manager = runInNewContext(stripTypeScriptTypes(managerSource.replace(/^imp
   LocalFolderRepository: class {
     async writablePath(uri) { activated.push(uri); return uri.replace('file://docs', ''); }
   },
-  CopyNotifier: class { async start() {} async keepAlive() {} async finish() {} update() {} },
+  CopyNotifier: class { async start() {} async keepAlive() {} async finish() {} update() {} updateSnapshot() {} },
   formatBtErrorMessage: error => error.message,
   setTimeout: callback => timers.push(callback),
   DEFAULT_TRACKER_LIST_URL: 'test',

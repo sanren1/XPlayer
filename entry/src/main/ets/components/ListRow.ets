@@ -2,6 +2,8 @@ import { fileUri } from '@kit.CoreFileKit';
 import { FormatBadge } from './FormatBadge';
 import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
+import { serverReachabilityLabel } from '../media/ServerStatusModel';
+import type { ServerReachability } from '../media/ServerStatusModel';
 
 const ROW_INSETS: Padding = { left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 };
 
@@ -11,6 +13,7 @@ export struct ListRow {
   @Prop title: string = '';
   @Prop detail?: string;
   @Prop trailing?: string;
+  @Prop status?: ServerReachability;
   @Prop thumbPath?: string;
   @Prop thumbWidth: number = 48;
   @Prop progress: number = 0;
@@ -63,6 +66,15 @@ export struct ListRow {
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
+      if (this.status === 'online' || this.status === 'offline' || this.status === 'checking') {
+        Row()
+          .width(7)
+          .height(7)
+          .borderRadius(3.5)
+          .backgroundColor(this.status === 'online' ? '#22C55E' : (this.status === 'offline' ? Tokens.danger : Tokens.textSecondary))
+          .opacity(this.status === 'checking' ? 0.45 : 1)
+          .accessibilityText(serverReachabilityLabel(this.status))
+      }
       if (this.trailing !== undefined) {
         Text(this.trailing)
           .fontSize(Tokens.fontBody)

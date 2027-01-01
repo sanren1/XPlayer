@@ -123,7 +123,7 @@ import { SubtitleLanguagePreference } from '../data/PreferencesModel';
 import { fileNameOfUri, SiblingAudioFile } from '../media/LocalSubtitleDiscovery';
 import { DocumentViewPickerAdapter } from '../media/DocumentPickerAdapter';
 import { findSiblingSubtitleUris } from '../media/LocalFolderRepository';
-import { PlaybackHistoryStore } from '../data/PlaybackHistory';
+import { notifyPlaybackHistoryChanged, PlaybackHistoryStore } from '../data/PlaybackHistory';
 import { NetworkProgressStore } from '../data/NetworkProgressStore';
 import { isUnfinishedProgress } from '../data/ContinueWatchingModel';
 import { PlaybackCheckpointGate, PlaybackHistoryRecord, VideoPlaybackPreferences } from '../data/PlaybackHistoryModel';
@@ -936,7 +936,10 @@ struct PlayerPage {
     this.cancelActiveSniff();
     VodPlaybackLeaseRegistry.unregisterActiveSniffer(this.vodSnifferHandler);
     this.injectedSystemControls.setKeepScreenOn?.(false);
-    if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+    if (this.btStream && this.routeMedia !== undefined) {
+      notifyPlaybackHistoryChanged();
+      void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+    }
     this.pageActive = false;
     this.finishAvSurfaceWait(false);
     this.handleLongPressEnd();
@@ -1462,6 +1465,7 @@ struct PlayerPage {
     const durationMs: number = state.durationMs ?? 0;
     if (completed || (durationMs > 0 && state.positionMs >= durationMs - 3000)) {
       await store.remove(meta.workKey, meta.episodeLabel, meta.seasonNumber);
+      notifyPlaybackHistoryChanged();
       return;
     }
     if (state.positionMs < 5000) return;
@@ -1483,6 +1487,7 @@ struct PlayerPage {
       durationMs,
       updatedAtMs: Date.now()
     });
+    notifyPlaybackHistoryChanged();
   }
 
   private async leavePlayback(): Promise<void> {
@@ -1506,7 +1511,10 @@ struct PlayerPage {
         void this.persistVodProgress(leaveState).catch((): void => {});
       }
       this.stopMediaServerSync(leaveState);
-      if (this.btStream && this.routeMedia !== undefined) void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+      if (this.btStream && this.routeMedia !== undefined) {
+        notifyPlaybackHistoryChanged();
+        void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+      }
       void router.back();
     } finally {
       this.leavingPlayback = false;
@@ -1576,7 +1584,10 @@ struct PlayerPage {
       void this.persistVodProgress(state, true).catch((): void => {});
     }
     this.stopMediaServerSync(state, state.durationMs ?? state.positionMs);
-    if (this.btStream && state.media !== undefined) void stopBtPlayerPlayback(state.media.uri, 0).catch((): void => {});
+    if (this.btStream && state.media !== undefined) {
+      notifyPlaybackHistoryChanged();
+      void stopBtPlayerPlayback(state.media.uri, 0).catch((): void => {});
+    }
     if (this.repeatOne && !this.btStream && this.pageActive && !this.teardownCompleted) {
       this.ended = false;
       this.autoNext = false;
@@ -1619,12 +1630,18 @@ struct PlayerPage {
       (this.completedGeneration !== state.generation && shouldSavePosition(state.positionMs, this.currentVideoHistory !== undefined));
     if (!canSavePosition && !preferencesChanged) return Promise.resolve();
     const previous: PlaybackHistoryRecord | undefined = this.currentVideoHistory;
+    const rawDurationMs: number | undefined = canSavePosition ? state.durationMs : (previous?.durationMs ?? state.durationMs);
+    const safeDurationMs: number | undefined = rawDurationMs !== undefined && Number.isFinite(rawDurationMs) && rawDurationMs > 0
+      ? Math.round(rawDurationMs)
+      : undefined;
     const positionMs: number = canSavePosition
       ? (completed && state.durationMs !== undefined ? state.durationMs : state.positionMs)
       : (previous?.positionMs ?? 0);
+    const clampedBaseMs: number = Number.isFinite(positionMs) ? Math.max(0, Math.round(positionMs)) : 0;
+    const safePositionMs: number = safeDurationMs !== undefined ? Math.min(clampedBaseMs, safeDurationMs) : clampedBaseMs;
     const record: PlaybackHistoryRecord = {
-      mediaId: state.media.id, uri: state.media.uri, title: state.media.title, positionMs,
-      durationMs: canSavePosition ? state.durationMs : (previous?.durationMs ?? state.durationMs),
+      mediaId: state.media.id, uri: state.media.uri, title: state.media.title, positionMs: safePositionMs,
+      durationMs: safeDurationMs,
       completed: canSavePosition ? completed : (previous?.completed ?? false),
       lastPlayedAtMs: Date.now(), preferences: this.currentVideoPrefs
     };
@@ -1636,6 +1653,7 @@ struct PlayerPage {
     this.lastPersistedFingerprint = fingerprint;
     this.checkpointGate.mark(record);
     this.currentVideoHistory = record;
+    notifyPlaybackHistoryChanged();
     return store.save(record).then((result): void => {
       if (result.status === 'error' && fingerprint === this.lastPersistedFingerprint) {
         this.lastPersistedFingerprint = '';
@@ -1794,6 +1812,7 @@ struct PlayerPage {
     if (this.networkProgressStore === undefined) this.networkProgressStore = new NetworkProgressStore(host as common.UIAbilityContext);
     await this.networkProgressStore.save(identity, state.positionMs, durationMs,
       state.phase === 'ended' || state.positionMs >= durationMs * 0.95, now);
+    notifyPlaybackHistoryChanged();
   }
 
   private readRoute(): PlayerRoute | undefined {
@@ -2153,6 +2172,7 @@ struct PlayerPage {
     const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
     if (ctx === undefined) return;
     this.mediaServerSync.onProgress(ctx, state.positionMs, state.phase !== 'playing', true);
+    notifyPlaybackHistoryChanged();
   }
 
   private notifyMediaServerSeek(targetMs: number): void {
@@ -2169,6 +2189,7 @@ struct PlayerPage {
     const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
     const posMs: number = positionOverrideMs !== undefined ? positionOverrideMs : state.positionMs;
     this.mediaServerSync.onStopped(ctx, posMs);
+    notifyPlaybackHistoryChanged();
   }
 
   private errorKind(): PlayerErrorKind {

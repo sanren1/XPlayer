@@ -168,53 +168,57 @@ function cloneGroup(raw: Record<string, Object>): PosterGroup {
   };
 }
 
+/** Strict validation & cloning for an already-parsed snapshot object; returns undefined on malformed or wrong-version data. */
+export function decodePosterLayoutSnapshotObject(raw: Object): PosterLayoutSnapshot | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const obj: Record<string, Object> = raw as Record<string, Object>;
+  if (obj['version'] !== POSTER_LAYOUT_CACHE_VERSION) return undefined;
+  const scopeKey: Object = obj['scopeKey'];
+  const kind: Object = obj['kind'];
+  const rootId: Object = obj['rootId'];
+  const path: Object = obj['path'];
+  const updatedAt: Object = obj['updatedAt'];
+  const groupsRaw: Object = obj['groups'];
+  const postersRaw: Object = obj['posters'];
+  const titlesRaw: Object = obj['titles'];
+  if (typeof scopeKey !== 'string' || (kind !== 'local' && kind !== 'server') ||
+    typeof rootId !== 'string' || typeof path !== 'string' ||
+    typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < 0 ||
+    !Array.isArray(groupsRaw) || !isStringRecord(postersRaw) || !isStringRecord(titlesRaw)) {
+    return undefined;
+  }
+  const groups: Array<PosterGroup> = [];
+  for (const item of groupsRaw as Array<Object>) {
+    if (!isValidGroup(item, 0)) return undefined;
+    groups.push(cloneGroup(item as Record<string, Object>));
+  }
+  const posters: Record<string, string> = {};
+  const postersRec: Record<string, string> = postersRaw as Record<string, string>;
+  for (const key of Object.keys(postersRec)) {
+    posters[key] = postersRec[key];
+  }
+  const titles: Record<string, string> = {};
+  const titlesRec: Record<string, string> = titlesRaw as Record<string, string>;
+  for (const key of Object.keys(titlesRec)) {
+    titles[key] = titlesRec[key];
+  }
+  return {
+    version: POSTER_LAYOUT_CACHE_VERSION,
+    scopeKey,
+    kind: kind === 'local' ? 'local' : 'server',
+    rootId,
+    path,
+    updatedAt,
+    groups,
+    posters,
+    titles
+  };
+}
+
 /** Strict JSON decoding & validation; returns undefined on corrupt, malformed, or wrong-version data. */
 export function decodePosterLayoutSnapshot(raw: string): PosterLayoutSnapshot | undefined {
   try {
-    const parsed: Object = JSON.parse(raw) as Object;
-    if (!isPlainRecord(parsed)) return undefined;
-    const obj: Record<string, Object> = parsed as Record<string, Object>;
-    if (obj['version'] !== POSTER_LAYOUT_CACHE_VERSION) return undefined;
-    const scopeKey: Object = obj['scopeKey'];
-    const kind: Object = obj['kind'];
-    const rootId: Object = obj['rootId'];
-    const path: Object = obj['path'];
-    const updatedAt: Object = obj['updatedAt'];
-    const groupsRaw: Object = obj['groups'];
-    const postersRaw: Object = obj['posters'];
-    const titlesRaw: Object = obj['titles'];
-    if (typeof scopeKey !== 'string' || (kind !== 'local' && kind !== 'server') ||
-      typeof rootId !== 'string' || typeof path !== 'string' ||
-      typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < 0 ||
-      !Array.isArray(groupsRaw) || !isStringRecord(postersRaw) || !isStringRecord(titlesRaw)) {
-      return undefined;
-    }
-    const groups: Array<PosterGroup> = [];
-    for (const item of groupsRaw as Array<Object>) {
-      if (!isValidGroup(item, 0)) return undefined;
-      groups.push(cloneGroup(item as Record<string, Object>));
-    }
-    const posters: Record<string, string> = {};
-    const postersRec: Record<string, string> = postersRaw as Record<string, string>;
-    for (const key of Object.keys(postersRec)) {
-      posters[key] = postersRec[key];
-    }
-    const titles: Record<string, string> = {};
-    const titlesRec: Record<string, string> = titlesRaw as Record<string, string>;
-    for (const key of Object.keys(titlesRec)) {
-      titles[key] = titlesRec[key];
-    }
-    return {
-      version: POSTER_LAYOUT_CACHE_VERSION,
-      scopeKey,
-      kind: kind === 'local' ? 'local' : 'server',
-      rootId,
-      path,
-      updatedAt,
-      groups,
-      posters,
-      titles
-    };
+    return decodePosterLayoutSnapshotObject(JSON.parse(raw) as Object);
   } catch (_) {
     return undefined;
   }

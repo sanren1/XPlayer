@@ -74,20 +74,52 @@ function mediaServerItemProgressRatio(item: MediaServerItem): number {
   return 0.05;
 }
 
-function mediaServerItemKey(item: MediaServerItem): string {
-  return `${item.id}|${item.userData.played ? 1 : 0}|${item.userData.playbackPositionMs}|${item.userData.unplayedItemCount ?? -1}`;
+function sameMediaServerItem(a: MediaServerItem, b: MediaServerItem): boolean {
+  return a === b || (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.originalTitle === b.originalTitle &&
+    a.tmdbId === b.tmdbId &&
+    a.type === b.type &&
+    a.overview === b.overview &&
+    a.productionYear === b.productionYear &&
+    a.communityRating === b.communityRating &&
+    a.runTimeMs === b.runTimeMs &&
+    a.primaryImageTag === b.primaryImageTag &&
+    a.backdropImageTag === b.backdropImageTag &&
+    a.seriesId === b.seriesId &&
+    a.seriesName === b.seriesName &&
+    a.seasonId === b.seasonId &&
+    a.parentIndexNumber === b.parentIndexNumber &&
+    a.indexNumber === b.indexNumber &&
+    a.userData.played === b.userData.played &&
+    a.userData.playbackPositionMs === b.userData.playbackPositionMs &&
+    a.userData.unplayedItemCount === b.userData.unplayedItemCount &&
+    a.userData.lastPlayedAtMs === b.userData.lastPlayedAtMs
+  );
+}
+
+@Observed
+export class MediaServerRow {
+  readonly id: string;
+  item: MediaServerItem;
+
+  constructor(item: MediaServerItem) {
+    this.id = item.id;
+    this.item = item;
+  }
 }
 
 export class MediaServerItemsDataSource implements IDataSource {
-  private items: Array<MediaServerItem> = [];
+  private rows: Array<MediaServerRow> = [];
   private listeners: Array<DataChangeListener> = [];
 
   totalCount(): number {
-    return this.items.length;
+    return this.rows.length;
   }
 
-  getData(index: number): MediaServerItem {
-    return this.items[index];
+  getData(index: number): MediaServerRow {
+    return this.rows[index];
   }
 
   registerDataChangeListener(listener: DataChangeListener): void {
@@ -104,7 +136,40 @@ export class MediaServerItemsDataSource implements IDataSource {
   }
 
   reset(items: ReadonlyArray<MediaServerItem>): void {
-    this.items = items.slice();
+    let sameIds: boolean = items.length === this.rows.length;
+    if (sameIds) {
+      for (let i: number = 0; i < items.length; i++) {
+        if (this.rows[i].id !== items[i].id) {
+          sameIds = false;
+          break;
+        }
+      }
+    }
+    if (sameIds) {
+      for (let i: number = 0; i < items.length; i++) {
+        if (!sameMediaServerItem(this.rows[i].item, items[i])) {
+          this.rows[i].item = items[i];
+        }
+      }
+      return;
+    }
+    const existing: Map<string, MediaServerRow> = new Map<string, MediaServerRow>();
+    for (const row of this.rows) {
+      existing.set(row.id, row);
+    }
+    const nextRows: Array<MediaServerRow> = [];
+    for (const item of items) {
+      const reused: MediaServerRow | undefined = existing.get(item.id);
+      if (reused !== undefined) {
+        if (!sameMediaServerItem(reused.item, item)) {
+          reused.item = item;
+        }
+        nextRows.push(reused);
+      } else {
+        nextRows.push(new MediaServerRow(item));
+      }
+    }
+    this.rows = nextRows;
     this.listeners.forEach((listener: DataChangeListener): void => {
       listener.onDataReloaded();
     });
@@ -112,9 +177,9 @@ export class MediaServerItemsDataSource implements IDataSource {
 
   append(more: ReadonlyArray<MediaServerItem>): void {
     if (more.length === 0) return;
-    const start: number = this.items.length;
+    const start: number = this.rows.length;
     for (const entry of more) {
-      this.items.push(entry);
+      this.rows.push(new MediaServerRow(entry));
     }
     this.listeners.forEach((listener: DataChangeListener): void => {
       for (let i: number = 0; i < more.length; i++) {
@@ -123,17 +188,14 @@ export class MediaServerItemsDataSource implements IDataSource {
     });
   }
 
-  keyOf(item: MediaServerItem): string {
-    return mediaServerItemKey(item);
+  keyOf(row: MediaServerRow): string {
+    return row.id;
   }
 }
 
 @Component
 struct MediaServerPosterCard {
-  item: MediaServerItem = {
-    id: '', name: '', type: 'Other', runTimeMs: 0, genres: [], mediaSources: [],
-    userData: { played: false, playbackPositionMs: 0 }
-  };
+  @ObjectLink @Watch('onRowChanged') row: MediaServerRow;
   browser: MediaServerBrowser = new MediaServerBrowser();
   serverId: string = '';
   onTap: (item: MediaServerItem, posterFile?: string) => void = () => {};
@@ -141,10 +203,13 @@ struct MediaServerPosterCard {
   @State private pressed: boolean = false;
   private requested: boolean = false;
   private alive: boolean = true;
+  private isVisible: boolean = false;
+  private loadedTag: string = '';
 
   aboutToAppear(): void {
     this.alive = true;
-    const hit: string | undefined = this.browser.peekImagePath(this.item.id, 'Primary', 500, this.item.primaryImageTag, this.serverId);
+    this.loadedTag = this.row.item.primaryImageTag ?? '';
+    const hit: string | undefined = this.browser.peekImagePath(this.row.item.id, 'Primary', 500, this.row.item.primaryImageTag, this.serverId);
     if (hit !== undefined) this.imagePath = hit;
   }
 
@@ -152,14 +217,28 @@ struct MediaServerPosterCard {
     this.alive = false;
   }
 
+  private onRowChanged(): void {
+    const nextTag: string = this.row.item.primaryImageTag ?? '';
+    if (nextTag === this.loadedTag) return;
+    this.loadedTag = nextTag;
+    this.requested = false;
+    const hit: string | undefined = this.browser.peekImagePath(this.row.item.id, 'Primary', 500, this.row.item.primaryImageTag, this.serverId);
+    this.imagePath = hit ?? '';
+    if (hit === undefined && nextTag.length > 0 && this.isVisible) {
+      this.requestImage();
+    }
+  }
+
   private requestImage(): void {
-    const tag: string | undefined = this.item.primaryImageTag;
+    const tag: string | undefined = this.row.item.primaryImageTag;
     if (this.requested || this.imagePath.length > 0 || tag === undefined || tag.length === 0) return;
     if (!this.browser.ownsServer(this.serverId)) return;
     this.requested = true;
     const serverId: string = this.serverId;
-    void this.browser.resolveImage(this.item.id, 'Primary', 500, tag).then((path: string | undefined): void => {
-      if (!this.alive || this.serverId !== serverId || path === undefined) return;
+    const itemId: string = this.row.item.id;
+    const requestedTag: string = tag;
+    void this.browser.resolveImage(itemId, 'Primary', 500, requestedTag).then((path: string | undefined): void => {
+      if (!this.alive || this.serverId !== serverId || this.row.item.id !== itemId || this.loadedTag !== requestedTag || path === undefined) return;
       this.imagePath = path;
     });
   }
@@ -179,11 +258,11 @@ struct MediaServerPosterCard {
             .clip(true)
         } else {
           Column() {
-            SymbolGlyph(this.item.type === 'Folder' || this.item.type === 'BoxSet'
+            SymbolGlyph(this.row.item.type === 'Folder' || this.row.item.type === 'BoxSet'
               ? $r('sys.symbol.folder_fill')
               : $r('sys.symbol.video_fill'))
-              .fontSize(this.item.type === 'Folder' || this.item.type === 'BoxSet' ? 42 : 32)
-              .fontColor([this.item.type === 'Folder' || this.item.type === 'BoxSet' ? Tokens.accent : Tokens.textSecondary])
+              .fontSize(this.row.item.type === 'Folder' || this.row.item.type === 'BoxSet' ? 42 : 32)
+              .fontColor([this.row.item.type === 'Folder' || this.row.item.type === 'BoxSet' ? Tokens.accent : Tokens.textSecondary])
           }
           .width('100%')
           .height('100%')
@@ -191,7 +270,7 @@ struct MediaServerPosterCard {
           .alignItems(HorizontalAlign.Center)
         }
 
-        if (this.item.userData.played) {
+        if (this.row.item.userData.played) {
           Row() {
             SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
               .fontSize(20)
@@ -205,8 +284,8 @@ struct MediaServerPosterCard {
           .hitTestBehavior(HitTestMode.None)
         }
 
-        if (mediaServerItemBadge(this.item) !== undefined && !this.item.userData.played) {
-          Text(mediaServerItemBadge(this.item) as string)
+        if (mediaServerItemBadge(this.row.item) !== undefined && !this.row.item.userData.played) {
+          Text(mediaServerItemBadge(this.row.item) as string)
             .fontSize(Tokens.fontCaption)
             .fontColor(Color.White)
             .padding({ left: Tokens.space2, right: Tokens.space2, top: Tokens.space1, bottom: Tokens.space1 })
@@ -216,11 +295,11 @@ struct MediaServerPosterCard {
             .hitTestBehavior(HitTestMode.None)
         }
 
-        if (mediaServerItemProgressRatio(this.item) > 0) {
+        if (mediaServerItemProgressRatio(this.row.item) > 0) {
           Stack({ alignContent: Alignment.Start }) {
             Row().width('100%').height(3).backgroundColor('#4DFFFFFF')
             Row()
-              .width(`${Math.round(mediaServerItemProgressRatio(this.item) * 100)}%`)
+              .width(`${Math.round(mediaServerItemProgressRatio(this.row.item) * 100)}%`)
               .height(3)
               .backgroundColor(Tokens.accentOnDark)
           }
@@ -235,7 +314,7 @@ struct MediaServerPosterCard {
       .borderRadius(Tokens.radiusM)
       .clip(true)
 
-      Text(this.item.name)
+      Text(this.row.item.name)
         .fontSize(Tokens.fontBody)
         .fontColor(Tokens.text)
         .maxLines(1)
@@ -251,11 +330,12 @@ struct MediaServerPosterCard {
       else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressed = false;
     })
     .onVisibleAreaChange([0.01], (visible: boolean): void => {
+      this.isVisible = visible;
       if (visible) this.requestImage();
     })
     .focusable(true)
     .hoverEffect(HoverEffect.Highlight)
-    .onClick((): void => this.onTap(this.item, this.imagePath.length > 0 ? this.imagePath : undefined))
+    .onClick((): void => this.onTap(this.row.item, this.imagePath.length > 0 ? this.imagePath : undefined))
   }
 }
 
@@ -389,6 +469,7 @@ export struct MediaServerBrowseContent {
   private listSeq: number = 0;
   private restored: boolean = false;
   private pendingScrollOffset: number = 0;
+  private pulseTimer: number = -1;
 
   private readonly handleBack: () => boolean = (): boolean => {
     if (this.isCompactTools() && this.searchExpanded) {
@@ -414,8 +495,25 @@ export struct MediaServerBrowseContent {
   aboutToDisappear(): void {
     this.saveViewState(this.lastServerId);
     this.alive = false;
+    this.clearPulseTimer();
     this.clearSearchTimer();
     this.onBackHandlerChanged(this.handleBack, false);
+  }
+
+  private clearPulseTimer(): void {
+    if (this.pulseTimer >= 0) {
+      clearTimeout(this.pulseTimer);
+      this.pulseTimer = -1;
+    }
+  }
+
+  private schedulePulse(target: number): void {
+    this.clearPulseTimer();
+    this.pulseTimer = setTimeout((): void => {
+      this.pulseTimer = -1;
+      if (!this.alive || this.pulse === target) return;
+      this.pulse = target;
+    }, 0);
   }
 
   private onServerPropChanged(): void {
@@ -1076,8 +1174,8 @@ export struct MediaServerBrowseContent {
     .height('100%')
     .opacity(this.pulse)
     .animation({ duration: Motion.fadeNormal * 4, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate })
-    .onAppear((): void => { this.pulse = 0.45; })
-    .onDisAppear((): void => { this.pulse = 1; })
+    .onAppear((): void => { this.schedulePulse(0.45); })
+    .onDisAppear((): void => { this.schedulePulse(1); })
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 
@@ -1148,16 +1246,16 @@ export struct MediaServerBrowseContent {
       .justifyContent(FlexAlign.Center)
     } else {
       Grid(this.gridScroller) {
-        LazyForEach(this.itemsSource, (item: MediaServerItem) => {
+        LazyForEach(this.itemsSource, (row: MediaServerRow) => {
           GridItem() {
             MediaServerPosterCard({
-              item: item,
+              row: row,
               browser: this.browser,
               serverId: this.server.id,
               onTap: (it: MediaServerItem, posterFile?: string): void => this.handleItemTap(it, posterFile)
             })
           }
-        }, (item: MediaServerItem): string => `${this.server.id}|${this.itemsSource.keyOf(item)}`)
+        }, (row: MediaServerRow): string => `${this.server.id}|${this.itemsSource.keyOf(row)}`)
 
         if (this.loadingMore) {
           GridItem() {
@@ -1175,6 +1273,7 @@ export struct MediaServerBrowseContent {
       .columnsTemplate(this.gridTemplate(this.posterColumns()))
       .columnsGap(Tokens.space3)
       .rowsGap(Tokens.space4)
+      .cachedCount(2, true)
       .padding({
         left: Tokens.space4,
         right: Tokens.space4,

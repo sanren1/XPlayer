@@ -109,7 +109,33 @@ await store.save({ ...locator, path: '/'.padEnd(1025, 'a') }, 22000, 100000, fal
 assert.equal(additions, 2, 'locators beyond the Asset Store limit do not enter it');
 assert.equal((await store.load(longPathKey)).positionMs, 22000, 'long paths retain hashed in-folder resume');
 
-assert.match(read('components/settings/SettingsContent.ets'), /new PlaybackHistoryStore\(context\)\.clear\(\)[\s\S]*?new NetworkProgressStore\(context\)\.clear\(\)[\s\S]*?new BtProgressStore\(context\)\.clear\(\)[\s\S]*?this\.onHistoryCleared\(\)/);
+assert.match(read('components/settings/SettingsContent.ets'), /new PlaybackHistoryStore\(context\)\.clear\(\)[\s\S]*?new NetworkProgressStore\(context\)\.clear\(\)[\s\S]*?new BtProgressStore\(context\)\.clear\(\)[\s\S]*?new VodProgressStore\(context\)\.clear\(\)[\s\S]*?notifyPlaybackHistoryChanged\(\)[\s\S]*?this\.onHistoryCleared\(\)/);
+
+const maccmsMerged = mergeContinueWatching([], [], [], undefined, undefined, [{
+  workKey: 'tmdb:movie:9001',
+  sourceId: 'mac-1',
+  sourceName: 'MacCMS Site',
+  sourceKind: 'maccms',
+  title: 'Test Movie',
+  episodeLabel: 'HD',
+  mediaCategory: 'movie',
+  positionMs: 120000,
+  durationMs: 600000,
+  updatedAtMs: 500
+}]);
+assert.equal(maccmsMerged.length, 1);
+assert.equal(maccmsMerged[0].sourceKind, 'vod');
+assert.equal(maccmsMerged[0].vodSourceKind, 'maccms');
+assert.equal(maccmsMerged[0].progress, 0.2);
+
+const homePage = read('pages/HomePage.ets');
+assert.match(homePage, /onPageShow\(\): void \{[\s\S]*?currentPlaybackHistoryRevision\(\)[\s\S]*?this\.historyDirty \|\| rev !== this\.lastHistoryRevision[\s\S]*?this\.loadHistory\(\)/);
+assert.match(homePage, /private async loadHistory\(\): Promise<void> \{[\s\S]*?this\.lastHistoryRevision = currentPlaybackHistoryRevision\(\);/);
+assert.match(homePage, /if \(this\.location\?\.kind === 'server'\)[\s\S]*?await store\.save\([\s\S]*?await this\.loadHistory\(\); this\.openPath\(this\.location\.path\);/);
+
+const mediaServerBrowser = read('media/MediaServerBrowser.ets');
+assert.match(mediaServerBrowser, /updatedAtMs:\s*item\.userData\.lastPlayedAtMs \?\? Math\.max\(1, items\.length - i\)/);
+assert.doesNotMatch(mediaServerBrowser, /now - i/);
 
 const player = read('pages/PlayerPage.ets');
 function playerMethod(name) {

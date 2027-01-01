@@ -15,6 +15,8 @@ import {
   ParsedTitle, PosterMatch, PosterSource, StoredMatch, TmdbCandidate, isMissFresh, matchSource, matchTitle, needsTitle, parseMediaTitle, requiresExactPosterTitle, withTitle, withYear
 } from '../../media/TmdbModel';
 
+const PRELOAD_DEFER_MS: number = 500;
+
 /**
  * Poster look-ups for one directory. A new session (and TmdbClient) per directory; entries are keyed by matchKey hashes only.
  * Episodes of one series share a single TMDB request because TmdbClient dedupes by parsed query.
@@ -42,6 +44,7 @@ export class PosterSession {
   private readonly prefetchQueue: RequestQueue = new RequestQueue(1); // low-priority silent detail + rating prefetch
   private readonly ratingService: RatingService;
   private readonly prefetchedIds: Set<string> = new Set<string>();
+  private readonly preloadTimers: Map<string, number> = new Map<string, number>();
   private pending: number = 0;
   private succeeded: number = 0;
   private failed: number = 0;
@@ -69,6 +72,8 @@ export class PosterSession {
   /** Leaving the directory: nothing queued may start, and the longest line of each queue is reported as numbers. */
   dispose(): void {
     this.alive = false;
+    this.preloadTimers.forEach((timer: number): void => clearTimeout(timer));
+    this.preloadTimers.clear();
     this.apiQueue.clear();
     this.imageQueue.clear();
     this.prefetchQueue.clear();
@@ -82,6 +87,11 @@ export class PosterSession {
     this.apiQueue.cancel(key);
     this.imageQueue.cancel(key);
     this.prefetchQueue.cancel(key);
+    const timer: number | undefined = this.preloadTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.preloadTimers.delete(key);
+    }
   }
 
   fileOf(key: string): string | undefined {
@@ -334,17 +344,27 @@ export class PosterSession {
       if (prefSeason !== undefined && value.kind === 'tv' && matchSource(value) === 'tmdb') {
         void this.loadSeasonPoster(key, value, prefSeason);
       }
-      void this.schedulePreload(key, value);
+      this.schedulePreload(key, value);
     }
     if (this.alive) this.onChange(key);
   }
 
   /** Silently warms 7-day detail, backdrop, and multi-source rating caches at concurrency 1 so detail pages open instantly. */
-  private async schedulePreload(key: string, match: PosterMatch): Promise<void> {
+  private schedulePreload(key: string, match: PosterMatch): void {
     if (!this.alive) return;
     const src: PosterSource = matchSource(match);
     const cacheKey: string = `${src}_${match.kind}_${match.id}`;
-    if (this.prefetchedIds.has(cacheKey)) return;
+    if (this.prefetchedIds.has(cacheKey) || this.preloadTimers.has(key)) return;
+    const timer: number = setTimeout((): void => {
+      this.preloadTimers.delete(key);
+      if (!this.alive) return;
+      void this.runPreload(key, match, src, cacheKey);
+    }, PRELOAD_DEFER_MS);
+    this.preloadTimers.set(key, timer);
+  }
+
+  private async runPreload(key: string, match: PosterMatch, src: PosterSource, cacheKey: string): Promise<void> {
+    if (!this.alive || this.prefetchedIds.has(cacheKey)) return;
     this.prefetchedIds.add(cacheKey);
     const parsed: ParsedTitle | undefined = this.parsed.get(key);
     const res: QueueResult<void> = await this.prefetchQueue.run(key, async (): Promise<void> => {

@@ -167,6 +167,7 @@ export class MpvPlayerEngine implements PlayerEngine {
   private readonly gpuContext: 'ohos' | 'ohosvk';
   private backgroundAudioOnly: boolean;
   private pendingRestoreVideo: boolean = false;
+  private hasCustomHttpHeaders: boolean = false;
 
   constructor(surfaceControllerSink?: MpvSurfaceControllerSink, onRelease?: () => void, networkBufferMb?: number,
     gpuContext: 'ohos' | 'ohosvk' = 'ohos', initialBackgroundAudioOnly: boolean = false, configDir?: string) {
@@ -656,6 +657,7 @@ export class MpvPlayerEngine implements PlayerEngine {
     this.player.setSurfaceAttachedListener(undefined);
     this.notifySurfaceController(undefined);
     this.lastMpvProps.clear();
+    this.hasCustomHttpHeaders = false;
     try {
       this.player.stop();
     } catch (_) {
@@ -697,12 +699,15 @@ export class MpvPlayerEngine implements PlayerEngine {
       const isLocalSource: boolean = this.source.fd !== undefined || !/^https?:\/\//i.test(uri);
       this.setMpvProperty('hr-seek', isLocalSource ? 'yes' : 'no');
       if (!isLocalSource) {
-        this.setMpvProperty('stream-lavf-o',
-          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=429,502,503,504,reconnect_delay_max=3,http_persistent=1,multiple_requests=1');
-        this.setMpvProperty('demuxer-lavf-o', 'allowed_extensions=ALL,extension_picky=0,http_persistent=1,multiple_requests=1');
-        if (/^http:\/\/127\.0\.0\.1:/i.test(uri)) {
+        const isLoopback: boolean = /^http:\/\/127\.0\.0\.1:/i.test(uri);
+        this.setMpvProperty('stream-lavf-o', isLoopback
+          ? 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%15%429,502,503,504,reconnect_delay_max=3'
+          : 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%15%429,502,503,504,reconnect_delay_max=3,http_persistent=1,multiple_requests=1');
+        if (isLoopback) {
+          this.setMpvProperty('demuxer-lavf-o', 'allowed_extensions=ALL,extension_picky=0');
           this.applyLoopbackBuffer(this.networkBufferMb);
         } else {
+          this.setMpvProperty('demuxer-lavf-o', 'allowed_extensions=ALL,extension_picky=0,http_persistent=1,multiple_requests=1');
           this.applyRemoteHttpBuffer(this.networkBufferMb);
         }
       } else {
@@ -747,10 +752,13 @@ export class MpvPlayerEngine implements PlayerEngine {
           }
         }
       }
-      this.setMpvProperty('user-agent', userAgent);
-      this.setMpvProperty('referrer', referrer);
-      if (httpHeaders === undefined) {
-        this.setMpvProperty('http-header-fields', '');
+      if (this.source.httpHeaders !== undefined || this.hasCustomHttpHeaders) {
+        this.setMpvProperty('user-agent', userAgent);
+        this.setMpvProperty('referrer', referrer);
+        if (httpHeaders === undefined) {
+          this.setMpvProperty('http-header-fields', '');
+        }
+        this.hasCustomHttpHeaders = this.source.httpHeaders !== undefined;
       }
       if (startSec > 0) {
         this.lastSteadyPosMs = Math.round(startSec * 1000);

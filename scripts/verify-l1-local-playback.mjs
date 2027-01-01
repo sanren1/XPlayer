@@ -52,6 +52,22 @@ assert.equal(decodePlaybackHistoryRecords(stored).records.length, PLAYBACK_HISTO
 assert.equal(encodePlaybackHistoryRecords(bounded), undefined);
 const unknownDuration = { ...record('unknown'), durationMs: undefined };
 assert.deepEqual(decodePlaybackHistoryRecords(encodePlaybackHistoryRecords([unknownDuration])).records, [unknownDuration]);
+const mixedWithCorrupt = JSON.stringify({
+  schemaVersion: 2,
+  records: [
+    unknownDuration,
+    null,
+    { ...record('over'), positionMs: 1200, durationMs: 1000 },
+    { ...record('unknown') },
+    record('good')
+  ]
+});
+const skippedResult = decodePlaybackHistoryRecords(mixedWithCorrupt);
+assert.equal(skippedResult.status, 'valid');
+assert.deepEqual(skippedResult.records.map((entry) => entry.mediaId), ['unknown', 'good']);
+assert.equal(decodePlaybackHistoryRecords(JSON.stringify({ schemaVersion: 2, records: 'bad' })).errorCode, 'INVALID_RECORD');
+assert.equal(decodePlaybackHistoryRecords(JSON.stringify({ schemaVersion: 99, records: [] })).errorCode, 'UNSUPPORTED_SCHEMA');
+assert.equal(decodePlaybackHistoryRecords('{broken').errorCode, 'INVALID_JSON');
 assert.equal(stepPlaylistIndex(1, -1, 3), 0);
 assert.equal(stepPlaylistIndex(1, 1, 3), 2);
 assert.equal(stepPlaylistIndex(0, -1, 3), undefined);
@@ -82,5 +98,9 @@ assert.match(player, /private async movePlaylist\(delta: number, fromSession: bo
 assert.match(player, /await this\.openWithIntro\(media, this\.routeEngineId, target\)/);
 assert.match(player, /const rawPlaylist: Object \| undefined = route\['playlist'\]/);
 assert.match(player, /this\.historyOpenPending = route\.historyEntry \|\| this\.routeHasResume/);
+assert.match(player, /const safeDurationMs: number \| undefined = rawDurationMs !== undefined && Number\.isFinite\(rawDurationMs\) && rawDurationMs > 0[\s\S]*?\? Math\.round\(rawDurationMs\)\s*:\s*undefined;/);
+assert.match(player, /const safePositionMs: number = safeDurationMs !== undefined \? Math\.min\(clampedBaseMs, safeDurationMs\) : clampedBaseMs;/);
+assert.match(player, /durationMs: safeDurationMs,/);
+assert.match(player, /notifyPlaybackHistoryChanged\(\);/);
 
 process.stdout.write('L1 history migration, bounded list, delete, local search and folder queue checks passed.\n');

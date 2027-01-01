@@ -29,7 +29,15 @@ export interface FolderView {
   readonly localChildEntries?: ReadonlyArray<ChildFolderSnapshotEntry>;
 }
 
+const NATURAL_COLLATOR: Intl.Collator | undefined =
+  typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+    ? new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' })
+    : undefined;
+
 export function naturalCompare(a: string, b: string): number {
+  if (NATURAL_COLLATOR !== undefined) {
+    return NATURAL_COLLATOR.compare(a, b);
+  }
   return a.localeCompare(b, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 }
 

@@ -116,19 +116,35 @@ assert.doesNotMatch(ui, /['"](?:@kit\.NetworkKit|@ohos\.net\.[^'"]+|[^'"]*\/(?:F
   'home and ServerBrowser must use the FTP source factory');
 assert.doesNotMatch(uiFiles.filter((f) => !f.endsWith('ServerBrowser.ets')).map(read).join('\n'),
   /['"][^'"]*\/SystemFtpSocketTransport(?:\.[^'"]+)?['"]/, 'home UI must reach FTP through ServerBrowser');
-const rematchOpen = /setTimeout\(\(\): void => \{\s*if \(this\.rematchAlive\(session\)\) this\.rematchDialog\?\.open\(\);\s*\}, 0\);/;
-const frameTimers = new Map([
-  ['FolderContent.ets', /this\.scanFrame = setTimeout\(\(\): void => \{[^]*?\}, SCAN_BATCH_THROTTLE_MS\);/],
-  ['PosterWallView.ets', /this\.frame = setTimeout\(\(\): void => \{[^]*?\}, 16\);/]
+const allowedTimers = new Map([
+  ['FolderContent.ets', [
+    /this\.scanFrame = setTimeout\(\(\): void => \{[^]*?\}, SCAN_BATCH_THROTTLE_MS\);/,
+    /this\.persistSnapshotTimer = setTimeout\(\(\): void => \{[^]*?\}, PERSIST_SNAPSHOT_DEBOUNCE_MS\);/,
+    /this\.pulseTimer = setTimeout\(\(\): void => \{[^]*?\}, 0\);/,
+    /setTimeout\(\(\): void => \{\s*if \(this\.rematchAlive\(session\)\) this\.rematchDialog\?\.open\(\);\s*\}, 0\);/
+  ]],
+  ['PosterWallView.ets', [
+    /this\.frame = setTimeout\(\(\): void => \{[^]*?\}, 16\);/
+  ]],
+  ['PosterWall.ets', [
+    /const timer: number = setTimeout\(\(\): void => \{[^]*?\}, PRELOAD_DEFER_MS\);/
+  ]],
+  ['HomePage.ets', [
+    /this\.deferredStartupTimer = setTimeout\(\(\): void => \{[^]*?\}, 600\);/
+  ]],
+  ['MediaServerBrowseContent.ets', [
+    /this\.pulseTimer = setTimeout\(\(\): void => \{[^]*?\}, 0\);/
+  ]]
 ]);
 for (const f of uiFiles) {
-  const source = read(f);
-  const frameTimer = frameTimers.get(f.split('/').at(-1));
-  if (frameTimer !== undefined) assert.match(source, frameTimer);
-  if (f.endsWith('FolderContent.ets')) assert.match(source, rematchOpen);
-  assert.doesNotMatch((frameTimer === undefined ? source : source.replace(frameTimer, '')).replace(rematchOpen, ''),
-    /JSON\.stringify|copyFile|localStorage|setInterval|setTimeout/);
-  assert.doesNotMatch(source, /JSON\.stringify|copyFile|localStorage/);
+  let stripped = read(f);
+  const timers = allowedTimers.get(f.split('/').at(-1)) ?? [];
+  for (const timer of timers) {
+    assert.match(stripped, timer);
+    stripped = stripped.replace(timer, '');
+  }
+  assert.doesNotMatch(stripped, /JSON\.stringify|copyFile|localStorage|setInterval|setTimeout/);
+  assert.doesNotMatch(read(f), /JSON\.stringify|copyFile|localStorage/);
 }
 assert.match(settingsPanel, /this\.correlationId = currentDiagnosticCorrelationId\(\)/);
 assert.match(settingsPanel, /private clearDiagnostics\(\): void \{\s*clearDiagnosticEvents\(\)/);

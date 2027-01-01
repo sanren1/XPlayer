@@ -11,18 +11,22 @@ import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
 import { buildChildFolderViews, ChildFolderSnapshotEntry, defaultAscending, FolderView, sortVideos, VideoEntry } from '../../media/FolderBrowseModel';
 import { MediaItem } from '../../media/MediaItem';
 import { WebDavPlaybackLeaseRegistry } from '../../media/WebDavPlaybackLease';
-import { baseName, formatTileDuration, continueCaption, tileAudioBadge, tileBadge, tileMetaCaption } from '../../data/HomePageModel';
+import { baseName, formatTileDuration, tileAudioBadge, tileBadge, tileMetaCaption } from '../../data/HomePageModel';
+import { buildPosterContinueTitleLookup, EMPTY_POSTER_TITLE_LOOKUP, formatContinueEntryCaption, PosterContinueTitleLookup, resolveContinuePosterTitle } from '../../data/ContinueTitleModel';
 import { MediaFacts } from '../../data/MediaInfoModel';
 import { BtProgressStore } from '../../data/BtProgressStore';
 import { VodProgressStore } from '../../data/VodProgressStore';
 import { NetworkProgressStore } from '../../data/NetworkProgressStore';
 import { BtProgressEntry, MediaServerContinueEntry, mergeContinueWatching, NetworkProgressEntry, UnifiedContinueItem, VodProgressRecord } from '../../data/UnifiedContinueModel';
 import { loadMediaServerContinueEntries } from '../../media/MediaServerBrowser';
-import { MediaLibraryIndex } from '../../data/MediaLibraryIndex';
+import { IndexedPosterLayoutSummary, MediaLibraryIndex } from '../../data/MediaLibraryIndex';
 import { CachedDirRecord, folderViewFingerprint, isFreshTimestamp, SERVER_DIR_FRESH_TTL_MS } from '../../data/MediaLibraryIndexModel';
 import { PosterLayoutSnapshot } from '../../data/PosterLayoutCache';
+import type { ServerReachability } from '../../media/ServerStatusModel';
 export { canUseMaterial, immersiveMenuMaterial } from '../GlassSurface';
 export { checkAutoAppUpdate } from '../../media/AppUpdateService';
+export { createServerStatusMonitor } from '../../media/ServerStatusProbe';
+export { ServerStatusTracker } from '../../media/ServerStatusModel';
 
 export interface HomeFolderEntries {
   readonly view: FolderView;
@@ -58,9 +62,12 @@ export function homeFolderEntries(raw: FolderView, location: BrowseLocation | un
   };
 }
 
+let cachedPosterTitleFingerprint: string = '';
+let cachedPosterTitleLookup: PosterContinueTitleLookup | undefined = undefined;
+
 // Display data for the sidebar, the narrow lists and the tiles, built from the page's state.
 export async function loadHomeHistory(context: common.UIAbilityContext, history: PlaybackHistoryStore,
-  network: NetworkProgressStore): Promise<HomeHistory> {
+  network: NetworkProgressStore, servers?: ReadonlyArray<SavedServer>): Promise<HomeHistory> {
   const local: Promise<PlaybackHistoryLoadResult> = history.load();
   const remote: Promise<Array<NetworkProgressEntry>> = network.loadContinueEntries().catch((): Array<NetworkProgressEntry> => []);
   const bt: Promise<Array<BtProgressEntry>> = new BtProgressStore(context).loadAll().catch((): Array<BtProgressEntry> => []);
@@ -69,11 +76,40 @@ export async function loadHomeHistory(context: common.UIAbilityContext, history:
   const remoteEntries: Array<NetworkProgressEntry> = await remote;
   const btEntries: Array<BtProgressEntry> = await bt;
   const vodEntries: Array<VodProgressRecord> = await vod;
+  let baseLookup: PosterContinueTitleLookup = EMPTY_POSTER_TITLE_LOOKUP;
+  if (records.length > 0 || remoteEntries.length > 0) {
+    const layouts: Array<IndexedPosterLayoutSummary> = await ensureLibraryIndexReady()
+      .then((): Promise<Array<IndexedPosterLayoutSummary>> => MediaLibraryIndex.shared().listAllPosterLayoutSummaries())
+      .catch((): Array<IndexedPosterLayoutSummary> => []);
+    const fingerprint: string = layouts.map((s: IndexedPosterLayoutSummary): string =>
+      `${s.rootId}|${s.groupsJson.length}|${s.titlesJson.length}`).join(';');
+    if (cachedPosterTitleLookup !== undefined && fingerprint === cachedPosterTitleFingerprint) {
+      baseLookup = cachedPosterTitleLookup;
+    } else {
+      baseLookup = buildPosterContinueTitleLookup(layouts);
+      cachedPosterTitleFingerprint = fingerprint;
+      cachedPosterTitleLookup = baseLookup;
+    }
+  }
+  const networkPaths: Map<string, string> = new Map<string, string>();
+  for (const entry of remoteEntries) {
+    if (entry.remotePath !== undefined && entry.remotePath.length > 0) networkPaths.set(entry.key, entry.remotePath);
+  }
+  const serverPrefixes: Map<string, string> = new Map<string, string>();
+  if (servers !== undefined) {
+    for (const server of servers) {
+      if (server.path.length > 0) serverPrefixes.set(server.id, server.path);
+    }
+  }
+  const posterTitles: PosterContinueTitleLookup = networkPaths.size > 0 || serverPrefixes.size > 0
+    ? { byKey: baseLookup.byKey, networkPaths, serverPrefixes }
+    : baseLookup;
   return {
     records,
     network: remoteEntries,
     bt: btEntries,
     vod: vodEntries,
+    posterTitles,
     items: mergeContinueWatching(records, remoteEntries, btEntries, undefined, undefined, vodEntries)
   };
 }
@@ -83,6 +119,7 @@ export interface HomeHistory {
   readonly network: Array<NetworkProgressEntry>;
   readonly bt: Array<BtProgressEntry>;
   readonly vod?: Array<VodProgressRecord>;
+  readonly posterTitles: PosterContinueTitleLookup;
   readonly items: Array<UnifiedContinueItem>;
 }
 
@@ -117,7 +154,7 @@ export async function clearContinueItems(items: ReadonlyArray<UnifiedContinueIte
 }
 
 export function continueEntries(records: ReadonlyArray<UnifiedContinueItem>, facts: ReadonlyMap<string, MediaFacts>,
-  frames: ReadonlyMap<string, string>): Array<SidebarEntry> {
+  frames: ReadonlyMap<string, string>, posterTitles?: PosterContinueTitleLookup): Array<SidebarEntry> {
   return records.map((item: UnifiedContinueItem): SidebarEntry => {
     const uri: string | undefined = item.localUri;
     const badge: string = item.sourceKind === 'local' ? '' :
@@ -125,7 +162,7 @@ export function continueEntries(records: ReadonlyArray<UnifiedContinueItem>, fac
       item.sourceKind === 'jellyfin' ? 'Jellyfin' :
       item.sourceKind === 'emby' ? 'Emby' :
       item.sourceKind === 'vod' ? '在线' : item.sourceKind.toUpperCase();
-    const caption = continueCaption(item.title, item.positionMs, item.durationMs);
+    const caption = formatContinueEntryCaption(item, resolveContinuePosterTitle(posterTitles, item));
     const entry: SidebarEntry = { id: item.id, title: caption.title, badge, detail: caption.detail, removable: !isMediaServerContinue(item),
       thumbPath: uri === undefined ? undefined : frames.get(uri) ?? facts.get(uri)?.thumbPath, progress: item.progress };
     if (entry.thumbPath === undefined && item.thumbPath !== undefined) entry.thumbPath = item.thumbPath;
@@ -138,33 +175,44 @@ export function folderEntries(folders: ReadonlyArray<SavedLocalFolder>, counts: 
     ({ id: f.uri, title: f.title, needsReauth: f.status === 'authorization-lost', count: counts.get(f.uri) }));
 }
 
-export function serverEntries(servers: ReadonlyArray<SavedServer>): Array<SidebarEntry> {
-  return servers.map((s: SavedServer): SidebarEntry => ({ id: s.id, title: s.name, detail: serverProtocolLabel(s) }));
+export function serverEntries(servers: ReadonlyArray<SavedServer>,
+  statuses?: ReadonlyMap<string, ServerReachability>): Array<SidebarEntry> {
+  return servers.map((s: SavedServer): SidebarEntry => ({
+    id: s.id,
+    title: s.name,
+    detail: serverProtocolLabel(s),
+    status: statuses?.get(s.id)
+  }));
 }
 
 export class SidebarEntriesCache {
   private lastRecent: ReadonlyArray<UnifiedContinueItem> | undefined = undefined;
   private lastFactsSize: number = -1;
   private lastFramesSize: number = -1;
+  private lastPosterTitles: PosterContinueTitleLookup | undefined = undefined;
   private cachedContinue: Array<SidebarEntry> = [];
   private lastFolders: ReadonlyArray<SavedLocalFolder> | undefined = undefined;
   private lastCounts: ReadonlyMap<string, number> | undefined = undefined;
   private cachedFolders: Array<SidebarEntry> = [];
   private lastServers: ReadonlyArray<SavedServer> | undefined = undefined;
+  private lastStatuses: ReadonlyMap<string, ServerReachability> | undefined = undefined;
+  private lastStatusRevision: number = -1;
   private cachedServers: Array<SidebarEntry> = [];
 
   continueItems(records: ReadonlyArray<UnifiedContinueItem>, facts: ReadonlyMap<string, MediaFacts>,
-    frames: ReadonlyMap<string, string>): Array<SidebarEntry> {
+    frames: ReadonlyMap<string, string>, posterTitles?: PosterContinueTitleLookup): Array<SidebarEntry> {
     if (records.length === 0 && this.cachedContinue.length === 0 && this.lastRecent !== undefined) {
       return this.cachedContinue;
     }
-    if (records === this.lastRecent && facts.size === this.lastFactsSize && frames.size === this.lastFramesSize) {
+    if (records === this.lastRecent && facts.size === this.lastFactsSize && frames.size === this.lastFramesSize &&
+      posterTitles === this.lastPosterTitles) {
       return this.cachedContinue;
     }
     this.lastRecent = records;
     this.lastFactsSize = facts.size;
     this.lastFramesSize = frames.size;
-    this.cachedContinue = continueEntries(records, facts, frames);
+    this.lastPosterTitles = posterTitles;
+    this.cachedContinue = continueEntries(records, facts, frames, posterTitles);
     return this.cachedContinue;
   }
 
@@ -176,10 +224,17 @@ export class SidebarEntriesCache {
     return this.cachedFolders;
   }
 
-  servers(saved: ReadonlyArray<SavedServer>): Array<SidebarEntry> {
-    if (saved === this.lastServers) return this.cachedServers;
+  servers(saved: ReadonlyArray<SavedServer>, statuses?: ReadonlyMap<string, ServerReachability>,
+    statusRevision?: number): Array<SidebarEntry> {
+    const rev: number = statusRevision ?? -1;
+    if (saved === this.lastServers && rev === this.lastStatusRevision &&
+      (rev >= 0 || statuses === this.lastStatuses)) {
+      return this.cachedServers;
+    }
     this.lastServers = saved;
-    this.cachedServers = serverEntries(saved);
+    this.lastStatuses = statuses;
+    this.lastStatusRevision = rev;
+    this.cachedServers = serverEntries(saved, statuses);
     return this.cachedServers;
   }
 }

@@ -597,7 +597,6 @@ export async function loadMediaServerContinueEntries(
         await client.listResume(server, token, RESUME_LIMIT, RESUME_TIMEOUT_MS);
       if (!isCurrent()) return;
       const sourceKind: 'jellyfin' | 'emby' = getServerProtocol(server) === 'emby' ? 'emby' : 'jellyfin';
-      const now: number = Date.now();
       for (let i: number = 0; i < items.length; i++) {
         const item: MediaServerItem = items[i];
         entries.push({
@@ -608,7 +607,7 @@ export async function loadMediaServerContinueEntries(
           subtitle: item.type === 'Episode' ? item.name : undefined,
           positionMs: item.userData.playbackPositionMs,
           durationMs: item.runTimeMs,
-          updatedAtMs: item.userData.lastPlayedAtMs ?? (now - i),
+          updatedAtMs: item.userData.lastPlayedAtMs ?? Math.max(1, items.length - i),
           completed: item.userData.played
         });
         if (item.primaryImageTag !== undefined || item.backdropImageTag !== undefined) {

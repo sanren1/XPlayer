@@ -2,7 +2,7 @@
   <img src="AppScope/resources/base/media/app_icon.png" alt="XPlayer" width="108" height="108" />
   <h1>XPlayer</h1>
   <p>面向 HarmonyOS 平板的开源视频播放器（AVPlayer / mpv 双引擎）。支持本地文件夹与海报墙、NAS 网络共享、Jellyfin / Emby 媒体服务器，也支持通过用户自定义订阅源进行聚合发现、在线播放与 BT 边下边播。</p>
-  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.3.1</code>　|　<a href="LICENSE">GPL-3.0</a></p>
+  <p><strong>HarmonyOS 6.1 · API 26 · arm64-v8a</strong>　|　版本 <code>1.3.2</code>　|　<a href="LICENSE">GPL-3.0</a></p>
   <p>
     <a href="#快速上手">快速上手</a> ·
     <a href="#海报墙与-tmdb-配置">海报墙与 TMDB</a> ·

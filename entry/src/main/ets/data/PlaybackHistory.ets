@@ -28,6 +28,16 @@ export interface PlaybackHistorySaveResult {
   readonly errorCode?: string;
 }
 
+export const PLAYBACK_HISTORY_REVISION_KEY: string = 'playbackHistoryRevision';
+
+export function currentPlaybackHistoryRevision(): number {
+  return AppStorage.get<number>(PLAYBACK_HISTORY_REVISION_KEY) ?? 0;
+}
+
+export function notifyPlaybackHistoryChanged(): void {
+  AppStorage.setOrCreate(PLAYBACK_HISTORY_REVISION_KEY, currentPlaybackHistoryRevision() + 1);
+}
+
 // ponytail: one module queue is enough for this small, bounded local store.
 let writeTail: Promise<void> = Promise.resolve();
 

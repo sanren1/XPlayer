@@ -35,8 +35,8 @@ assert.match(add, /DocumentViewPicker[\s\S]*?在线播放[\s\S]*?下载到本地
 assert.match(add, /fileSuffixFilters[^\n]*\.torrent/);
 
 const manager = read('media/NetworkCopyManager.ets');
-assert.match(manager, /setOrCreate\('networkCopyTransfer',[\s\S]*?notifier\.update\(progress\)/);
-assert.match(manager, /finally\s*\{[\s\S]*?notifier\.finish\(result\)/);
+assert.match(manager, /setOrCreate\('networkCopyTransfer',[\s\S]*?notifier\.updateSnapshot\(/);
+assert.match(manager, /finally\s*\{[\s\S]*?notifier\.finish\(result, hasMore\)/);
 for (const path of ['components/home/FolderContent.ets', 'pages/PosterDetailPage.ets']) {
   assert.match(read(path), /NetworkCopyManager\.runTracked/);
   assert.doesNotMatch(read(path), /new CopyNotifier|notifier === undefined/);

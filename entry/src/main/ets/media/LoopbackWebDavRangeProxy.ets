@@ -178,7 +178,13 @@ export class LoopbackWebDavRangeProxy {
       state.abortSignal
     ).then((status: number): void => {
       // Temporary: numeric HTTP status only, to confirm on device what mpv/AVPlayer was answered.
-      recordDiagnostic({ level: 'debug', category: 'network', eventCode: 'NETWORK_PROXY', platformCode: status });
+      recordDiagnostic({
+        level: 'debug',
+        category: 'network',
+        eventCode: 'NETWORK_PROXY',
+        platformCode: status,
+        quantity: status === 400 ? core.lastRejectCode() : -1
+      });
     }).catch((): void => undefined).finally((): void => this.closeConnection(state));
   }
 
@@ -208,7 +214,7 @@ function findHeaderEnd(buffer: Uint8Array, length: number): number {
 function decodeAscii(bytes: Uint8Array): string | undefined {
   let value: string = '';
   for (const byte of bytes) {
-    if ((byte < 32 && byte !== 13 && byte !== 10) || byte > 126) return undefined;
+    if ((byte < 32 && byte !== 9 && byte !== 13 && byte !== 10) || byte > 126) return undefined;
     value += String.fromCharCode(byte);
   }
   return value;

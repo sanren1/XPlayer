@@ -25,9 +25,13 @@ import { PosterCache } from './PosterCache';
 import {
   POSTER_LAYOUT_CACHE_VERSION,
   PosterLayoutSnapshot,
-  decodePosterLayoutSnapshot,
+  decodePosterLayoutSnapshotObject,
   posterLayoutScopeHash
 } from './PosterLayoutCacheModel';
+
+function escapeSqlLike(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
 
 const POSTER_LAYOUT_SAVE_DEBOUNCE_MS: number = 400;
 const MAX_POSTER_LAYOUTS_L1: number = 40;
@@ -496,16 +500,19 @@ export class MediaLibraryIndex {
     if (this.store === undefined) {
       return undefined;
     }
-    const bindArgs: Array<relationalStore.ValueType> = [kind, rootId];
+    const isRootAncestor: boolean = normAncestor === '/' || normAncestor === '';
+    const sql: string = isRootAncestor
+      ? 'SELECT scope_hash, dir_path, folders_json, videos_json, updated_at FROM dir_entries WHERE source_kind = ? AND root_id = ?'
+      : "SELECT scope_hash, dir_path, folders_json, videos_json, updated_at FROM dir_entries WHERE source_kind = ? AND root_id = ? AND (dir_path = ? OR dir_path LIKE ? ESCAPE '\\')";
+    const bindArgs: Array<relationalStore.ValueType> = isRootAncestor
+      ? [kind, rootId]
+      : [kind, rootId, normAncestor, `${escapeSqlLike(normAncestor)}/%`];
     let resultSet: relationalStore.ResultSet | undefined = undefined;
     const children: Map<string, FolderView> = new Map<string, FolderView>();
     const corruptHashes: Array<string> = [];
     let minUpdatedAt: number = 0;
     try {
-      resultSet = await this.store.querySql(
-        'SELECT scope_hash, dir_path, folders_json, videos_json, updated_at FROM dir_entries WHERE source_kind = ? AND root_id = ?',
-        bindArgs
-      );
+      resultSet = await this.store.querySql(sql, bindArgs);
       while (resultSet.goToNextRow()) {
         const rowHash: string = resultSet.getString(0);
         const rowDirPath: string = resultSet.getString(1);
@@ -873,7 +880,7 @@ export class MediaLibraryIndex {
         'posters': JSON.parse(postersJson) as Object,
         'titles': JSON.parse(titlesJson) as Object
       };
-      return decodePosterLayoutSnapshot(JSON.stringify(rawObj));
+      return decodePosterLayoutSnapshotObject(rawObj);
     } catch (_) {
       return undefined;
     }

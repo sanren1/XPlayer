@@ -5,6 +5,7 @@ import { common } from '@kit.AbilityKit';
 import { cleanupCopyJob } from './CopyCleanup';
 import { CopyNotifier } from './CopyNotifier';
 import { formatEta, RateMeter } from './CopyRate';
+import { TransferTaskPhase } from './TransferNotificationModel';
 import { HTTP_PARALLEL_MIN_BYTES } from './HttpParallelDownload';
 import { CopyTransferView, EMPTY_COPY_TRANSFER } from './TransferCenterModel';
 import { recordDiagnostic } from '../diagnostics/DiagnosticLog';
@@ -94,8 +95,13 @@ export function recordCopyFailure(stage: number, error: Object): void {
 export class NetworkCopyManager {
   private static active: NetworkCopyManager | undefined;
   private static notifier: CopyNotifier | undefined;
+  private static notifierHolding: boolean = false;
   private static transfer: CopyTransferView = EMPTY_COPY_TRANSFER;
   private static transferListener: (() => void) | undefined;
+  private static queuedCountProvider: (() => number) | undefined;
+  private static notificationCancelListener: ((taskId?: string) => void) | undefined;
+  private static lastRateBps: number = 0;
+  private static lastQueuedCount: number = -1;
   private cancelled: boolean = false;
   private paused: boolean = false;
   private ready: Promise<boolean> = Promise.resolve(true);
@@ -127,6 +133,68 @@ export class NetworkCopyManager {
     NetworkCopyManager.transferListener = listener;
   }
 
+  static setQueuedCountProvider(provider?: () => number): void {
+    NetworkCopyManager.queuedCountProvider = provider;
+  }
+
+  static setNotificationCancelListener(listener?: (taskId?: string) => void): void {
+    NetworkCopyManager.notificationCancelListener = listener;
+  }
+
+  private static queuedCount(): number {
+    if (NetworkCopyManager.queuedCountProvider === undefined) return 0;
+    try {
+      const count: number = NetworkCopyManager.queuedCountProvider();
+      return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  static notifyQueueStateChanged(): void {
+    if (NetworkCopyManager.notifier === undefined) return;
+    if (NetworkCopyManager.active === undefined) return;
+    const queued: number = NetworkCopyManager.queuedCount();
+    if (queued === NetworkCopyManager.lastQueuedCount) return;
+    NetworkCopyManager.lastQueuedCount = queued;
+    const t: CopyTransferView = NetworkCopyManager.transfer;
+    const phase: TransferTaskPhase = t.total > 0 ? 'copying' : 'preparing';
+    NetworkCopyManager.notifier.updateSnapshot({
+      kind: 'copy',
+      runningCount: 1,
+      queuedCount: queued,
+      title: t.name,
+      phase,
+      bytes: t.bytes,
+      total: t.total,
+      rateBps: NetworkCopyManager.lastRateBps,
+      index: t.index,
+      count: t.count
+    }, true);
+  }
+
+  static async releaseIdleNotification(text: string = '复制任务已结束'): Promise<void> {
+    if (!NetworkCopyManager.notifierHolding || NetworkCopyManager.active !== undefined) return;
+    if (NetworkCopyManager.notifier === undefined) {
+      NetworkCopyManager.notifierHolding = false;
+      return;
+    }
+    NetworkCopyManager.notifierHolding = false;
+    await NetworkCopyManager.notifier.finish(text, false);
+  }
+
+  static cancelActiveFromNotification(): void {
+    if (NetworkCopyManager.active === undefined) return;
+    const taskId: string | undefined = NetworkCopyManager.transfer.taskId;
+    // Notify the queue synchronously before flagging active.cancelled so it classifies this as user cancel.
+    if (NetworkCopyManager.notificationCancelListener !== undefined) {
+      try {
+        NetworkCopyManager.notificationCancelListener(taskId);
+      } catch (_) {}
+    }
+    NetworkCopyManager.cancelActive();
+  }
+
   static cancelActive(): void {
     if (NetworkCopyManager.active === undefined) return;
     NetworkCopyManager.active.cancel();
@@ -137,6 +205,7 @@ export class NetworkCopyManager {
   static pauseActive(): void {
     if (NetworkCopyManager.active === undefined) return;
     NetworkCopyManager.active.pause();
+    NetworkCopyManager.lastRateBps = 0;
     const t: CopyTransferView = NetworkCopyManager.transfer;
     NetworkCopyManager.publish({ active: t.active, name: t.name, index: t.index, count: t.count, bytes: t.bytes, total: t.total, rateText: '', etaText: '', cancelling: false, paused: true, taskId: t.taskId, ownerKey: t.ownerKey });
   }
@@ -161,9 +230,10 @@ export class NetworkCopyManager {
     execute: (task: NetworkCopyManager) => Promise<void>, ownerKey?: string): Promise<void> {
     if (NetworkCopyManager.hasActive()) throw new Error('NETWORK_COPY_BUSY');
     if (NetworkCopyManager.notifier === undefined) {
-      NetworkCopyManager.notifier = new CopyNotifier(context, () => NetworkCopyManager.cancelActive());
+      NetworkCopyManager.notifier = new CopyNotifier(context, () => NetworkCopyManager.cancelActiveFromNotification());
     }
     const notifier: CopyNotifier = NetworkCopyManager.notifier;
+    NetworkCopyManager.notifierHolding = false;
     const rate: RateMeter = new RateMeter();
     let lastUpdate: number = 0;
     const task: NetworkCopyManager = new NetworkCopyManager((progress: NetworkCopyProgress): void => {
@@ -175,12 +245,43 @@ export class NetworkCopyManager {
         NetworkCopyManager.publish({ active: true, name: progress.name, index: progress.index, count: progress.count,
           bytes: progress.bytes, total: progress.total, rateText, etaText, cancelling: task.cancelled, paused: task.paused, taskId: NetworkCopyManager.transfer.taskId, ownerKey });
       }
-      notifier.update(progress);
+      const rateBps: number = task.paused ? 0 : rate.lastBps();
+      const queued: number = NetworkCopyManager.queuedCount();
+      NetworkCopyManager.lastRateBps = rateBps;
+      NetworkCopyManager.lastQueuedCount = queued;
+      notifier.updateSnapshot({
+        kind: 'copy',
+        runningCount: 1,
+        queuedCount: queued,
+        title: progress.name,
+        phase: progress.total > 0 ? 'copying' : 'preparing',
+        bytes: progress.bytes,
+        total: progress.total,
+        rateBps,
+        index: progress.index,
+        count: progress.count
+      });
     });
     NetworkCopyManager.active = task;
+    NetworkCopyManager.lastRateBps = 0;
+    NetworkCopyManager.lastQueuedCount = NetworkCopyManager.queuedCount();
     NetworkCopyManager.publish({ active: true, name, index: 0, count: 0, bytes: 0, total: 0, rateText: '', etaText: '', cancelling: false, paused: false, ownerKey });
     setTransferKeepScreenOn(true);
-    task.ready = notifier.start(name).then((): Promise<boolean> => notifier.keepAlive());
+    task.ready = notifier.start(name).then(async (): Promise<boolean> => {
+      const queued: number = NetworkCopyManager.queuedCount();
+      NetworkCopyManager.lastQueuedCount = queued;
+      notifier.updateSnapshot({
+        kind: 'copy',
+        runningCount: 1,
+        queuedCount: queued,
+        title: name,
+        phase: 'preparing',
+        bytes: 0,
+        total: 0,
+        rateBps: 0
+      }, true);
+      return notifier.keepAlive();
+    });
     let result: string = '复制未完成';
     try {
       // Acquire the independent server session before a notification prompt can change the browse location.
@@ -194,8 +295,12 @@ export class NetworkCopyManager {
     } finally {
       setTransferKeepScreenOn(false);
       await task.ready;
-      await notifier.finish(result);
+      const hasMore: boolean = NetworkCopyManager.queuedCount() > 0;
+      NetworkCopyManager.notifierHolding = hasMore;
+      await notifier.finish(result, hasMore);
       NetworkCopyManager.active = undefined;
+      NetworkCopyManager.lastRateBps = 0;
+      NetworkCopyManager.lastQueuedCount = -1;
       NetworkCopyManager.publish(EMPTY_COPY_TRANSFER);
     }
   }

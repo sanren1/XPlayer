@@ -11,7 +11,7 @@ import {
   BT_STREAM_CACHE_LIMIT_BYTES, findMatchingSubtitleFiles, formatBtErrorMessage, matchBtSelectedFiles, planBtCacheEviction,
   sanitizeTorrentFileName
 } from '../entry/src/main/ets/media/BtStreamModel.ts';
-import { MAX_RANGE_PROXY_CONNECTIONS, ReadOnlyRangeProxyCore } from '../entry/src/main/ets/media/ReadOnlyRangeProxyCore.ts';
+import { MAX_RANGE_PROXY_CONNECTIONS, ReadOnlyRangeProxyCore, inferVideoContentType } from '../entry/src/main/ets/media/ReadOnlyRangeProxyCore.ts';
 import { btContinueMagnet } from '../entry/src/main/ets/data/UnifiedContinueModel.ts';
 import { btExtra, btPlaybackTitle, compareBtFilePaths } from '../entry/src/main/ets/components/bt/BtFileOrder.ts';
 import { planBtSavePaths, splitBtRelativePath } from '../entry/src/main/ets/media/BtFileTreeModel.ts';
@@ -372,6 +372,7 @@ const Manager = runInNewContext(stripTypeScriptTypes(downloads.replace(/^import\
     async keepAlive() { lifecycle.push('keepAlive'); }
     async finish() { lifecycle.push('finish'); }
     update() {}
+    updateSnapshot() {}
   },
   Date: { now: () => now },
   setTimeout: callback => { timers.push(callback); },
@@ -845,24 +846,129 @@ console.log('PASS: BT player ownership, isolated progress, and HTTPS settings wi
     'BtStreamSession.ets must wire reconnectTask and reconnect()');
   assert.ok(player.includes('btReconnecting') && player.includes('btPlayback.reconnect('),
     'PlayerPage.ets must manage btReconnecting and call btPlayback.reconnect()');
-  assert.ok(mpvEngineSrc.includes('reconnect_on_http_error=429,502,503,504'),
-    'MpvPlayerEngine.ets must enable reconnect_on_http_error=429,502,503,504');
+  assert.ok(mpvEngineSrc.includes('reconnect_on_http_error=%15%429,502,503,504'),
+    'MpvPlayerEngine.ets must escape reconnect_on_http_error=%15%429,502,503,504');
+  assert.ok(!mpvEngineSrc.includes('reconnect_on_http_error=429,'),
+    'MpvPlayerEngine.ets must not pass unescaped comma in reconnect_on_http_error');
+  assert.match(mpvEngineSrc, /isLoopback\s*\?\s*'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%15%429,502,503,504,reconnect_delay_max=3'/);
+  assert.match(mpvEngineSrc, /if \(isLoopback\) \{\s*this\.setMpvProperty\('demuxer-lavf-o', 'allowed_extensions=ALL,extension_picky=0'\);/);
+  assert.match(mpvEngineSrc, /private hasCustomHttpHeaders: boolean = false;/);
+  assert.match(mpvEngineSrc, /if \(this\.source\.httpHeaders !== undefined \|\| this\.hasCustomHttpHeaders\) \{[\s\S]*?this\.setMpvProperty\('http-header-fields', ''\);[\s\S]*?this\.hasCustomHttpHeaders = this\.source\.httpHeaders !== undefined;\s*\}/);
+
+  // BT loopback proxy RFC 7230 compatibility & reject diagnostics
+  assert.match(decode(await rangeCore.handleRequest(
+    `GET http://127.0.0.1:12345/stream/${token} HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n` +
+    `Connection: keep-alive\r\nConnection: close\r\nUser-Agent:\tmpv\r\nUser-Agent: mpv/2\r\n` +
+    `Icy-MetaData: 1\r\nIcy-MetaData: 1\r\nRange:\tbytes=0-3\r\n\r\n\r\n`)),
+  /^HTTP\/1\.1 206 /);
+  assert.equal(rangeCore.lastRejectCode(), 0);
+  assert.match(decode(await rangeCore.handleRequest(
+    `GET http://evil.example:12345/stream/${token} HTTP/1.1\r\nHost: evil.example:12345\r\nRange: bytes=0-3\r\n\r\n`)),
+  /^HTTP\/1\.1 400 /);
+  assert.equal(rangeCore.lastRejectCode(), 3);
+  assert.match(decode(await rangeCore.handleRequest(
+    `GET /stream/${token} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-3\r\n\r\nX`)),
+  /^HTTP\/1\.1 400 /);
+  assert.equal(rangeCore.lastRejectCode(), 2);
+  for (const dup of [
+    `GET /stream/${token} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n`,
+    `GET /stream/${token} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n`,
+    `GET /stream/${token} HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n`,
+    `GET /stream/${token} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n`
+  ]) {
+    assert.match(decode(await rangeCore.handleRequest(dup)), /^HTTP\/1\.1 400 /);
+    assert.equal(rangeCore.lastRejectCode(), 5);
+  }
+
+  // Content-Type inference and default header preservation
+  assert.equal(inferVideoContentType('dir/movie.mkv'), 'video/x-matroska');
+  assert.equal(inferVideoContentType('dir/movie.mp4'), 'video/mp4');
+  assert.equal(inferVideoContentType('dir/movie.m4v'), 'video/mp4');
+  assert.equal(inferVideoContentType('dir/movie.webm'), 'video/webm');
+  assert.equal(inferVideoContentType('dir/stream.ts'), 'video/mp2t');
+  assert.equal(inferVideoContentType('dir/stream.m2ts'), 'video/mp2t');
+  assert.equal(inferVideoContentType('dir/clip.mov'), 'video/quicktime');
+  assert.equal(inferVideoContentType('dir/clip.avi'), 'video/x-msvideo');
+  assert.equal(inferVideoContentType('dir.mkv/noext'), 'application/octet-stream');
+  assert.equal(inferVideoContentType(undefined), 'application/octet-stream');
+  const mimeProxy = new ReadOnlyRangeProxyCore({
+    size: 16,
+    readAt: async ({ length }) => new Uint8Array(length).buffer,
+    close: async () => {}
+  }, token, { btStream: true, contentType: 'video/x-matroska' });
+  assert.match(decode(await mimeProxy.handleRequest(req('0-3'))), /Content-Type: video\/x-matroska\r\n/);
+  await mimeProxy.close();
+  const defaultMimeProxy = new ReadOnlyRangeProxyCore({
+    size: 16,
+    readAt: async ({ length }) => new Uint8Array(length).buffer,
+    close: async () => {}
+  }, token, { btStream: true });
+  assert.match(decode(await defaultMimeProxy.handleRequest(req('0-3'))), /Content-Type: application\/octet-stream\r\n/);
+  await defaultMimeProxy.close();
+
+  // Tail probe <= 2 MiB must issue a single read instead of splitting into two 1 MiB reads
+  const tailSingleReads = [];
+  const tailSingleSize = 10 * mib;
+  const tailSingleLen = Math.floor(1.5 * mib);
+  const tailSingleStart = tailSingleSize - tailSingleLen;
+  const tailSingleProxy = new ReadOnlyRangeProxyCore({
+    size: tailSingleSize,
+    readAt: async (r) => {
+      tailSingleReads.push(r);
+      return new Uint8Array(r.length).buffer;
+    },
+    close: async () => {}
+  }, token, { btStream: true, chunkBytes: mib, bufferBytes: 4 * mib });
+  assert.match(decode(await tailSingleProxy.handleRequest(req(`${tailSingleStart}-${tailSingleSize - 1}`))), /^HTTP\/1\.1 206 /);
+  assert.deepEqual(tailSingleReads, [{ offset: tailSingleStart, length: tailSingleLen }]);
+  await tailSingleProxy.close();
+
+  // btStream chunk 0 prefetch must stop at 1 chunk ahead instead of racing chunks 1..8
+  const chunk0PrefetchOffsets = [];
+  const chunk0Proxy = new ReadOnlyRangeProxyCore({
+    size: 20 * mib,
+    readAt: async ({ offset, length }) => {
+      chunk0PrefetchOffsets.push(offset);
+      return new Uint8Array(length).buffer;
+    },
+    close: async () => {}
+  }, token, { btStream: true, chunkBytes: mib, bufferBytes: 12 * mib });
+  assert.match(decode(await chunk0Proxy.handleRequest(req('0-1023'))), /^HTTP\/1\.1 206 /);
+  await tick();
+  await tick();
+  assert.ok(chunk0PrefetchOffsets.includes(mib), 'chunk 0 must still prefetch chunk 1');
+  assert.equal(chunk0PrefetchOffsets.includes(2 * mib), false, 'chunk 0 must not prefetch chunk 2+');
+  await chunk0Proxy.close();
 
   let supersededCalls = 0;
   const retryProxy = new ReadOnlyRangeProxyCore({
     size: 256,
     readAt: async ({ offset, length }) => {
       supersededCalls += 1;
-      if (supersededCalls === 1) throw new Error('BT_RANGE_SUPERSEDED');
+      if (supersededCalls <= 5) throw new Error('BT_RANGE_SUPERSEDED');
       return Uint8Array.from({ length }, (_, i) => (offset + i) & 0xff).buffer;
     },
     close: async () => {}
   }, token, { btStream: true });
   const retryReply = await retryProxy.handleRequest(req('0-15'));
-  assert.match(decode(retryReply), /^HTTP\/1\.1 206 /, 'BT_RANGE_SUPERSEDED must retry instead of returning 502');
-  assert.equal(supersededCalls, 2, 'BT_RANGE_SUPERSEDED should succeed on second attempt');
+  assert.match(decode(retryReply), /^HTTP\/1\.1 206 /, 'BT_RANGE_SUPERSEDED must retry up to 5 times instead of returning 502');
+  assert.equal(supersededCalls, 6, 'BT_RANGE_SUPERSEDED should succeed on 6th attempt (5 retries)');
   assert.deepEqual([...retryReply.slice(-4)], [12, 13, 14, 15]);
   await retryProxy.close();
+
+  let exhaustCalls = 0;
+  const exhaustProxy = new ReadOnlyRangeProxyCore({
+    size: 256,
+    readAt: async () => {
+      exhaustCalls += 1;
+      throw new Error('BT_RANGE_SUPERSEDED');
+    },
+    close: async () => {}
+  }, token, { btStream: true });
+  const exhaustReply = await exhaustProxy.handleRequest(req('0-15'));
+  assert.match(decode(exhaustReply), /^HTTP\/1\.1 502 /, 'BT_RANGE_SUPERSEDED should return 502 after exhausting 5 retries');
+  assert.equal(exhaustCalls, 6, 'BT_RANGE_SUPERSEDED must stop after 1 initial + 5 retries');
+  await exhaustProxy.close();
 
   console.log('PASS: BT continue trackers, prefetch epoch jump abort, and native/engine contracts.');
 }

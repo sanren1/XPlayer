@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
-import { aggregatePosterWall } from '../entry/src/main/ets/media/PosterAggregateModel.ts';
+import { aggregatePosterWall, mergeGroupsByTmdbId } from '../entry/src/main/ets/media/PosterAggregateModel.ts';
 import { buildFolderView } from '../entry/src/main/ets/media/FolderBrowseModel.ts';
 import { RequestQueue } from '../entry/src/main/ets/media/PosterRequestQueue.ts';
 import { scanCacheKey, encodeScan, decodeScan, SCAN_CACHE_TTL_MS } from '../entry/src/main/ets/data/ScanCacheModel.ts';
@@ -26,9 +26,9 @@ const view = home('PosterWallView.ets');
 {
   const source = view.slice(view.indexOf('class PosterWallRow'), view.indexOf('@Component')).replace('export class', 'class');
   let frame;
-  const rows = Function('POSTER_LAYOUT_CACHE_VERSION', 'PosterAggregator', 'recordPosterMetric', 'setTimeout', 'clearTimeout',
+  const rows = Function('POSTER_LAYOUT_CACHE_VERSION', 'PosterAggregator', 'mergeGroupsByTmdbId', 'recordPosterMetric', 'setTimeout', 'clearTimeout',
     stripTypeScriptTypes(source) + '\nreturn new PosterWallDataSource()')(
-    1, class { cancel() {} }, () => {}, callback => { frame = callback; return 1; }, () => { frame = undefined; });
+    1, class { cancel() {} }, mergeGroupsByTmdbId, () => {}, callback => { frame = callback; return 1; }, () => { frame = undefined; });
   const groups = Array.from({ length: 300 }, (_, i) => ({
     kind: 'tv', id: String(i), matchKey: i < 2 ? 'shared' : String(i),
     seasons: [{ episodes: Array.from({ length: 10 }, (_, e) => ({ video: { relativePath: i + '/' + e } })) }]
@@ -63,6 +63,56 @@ const view = home('PosterWallView.ets');
   assert.equal(last.posters.shared, 'poster.jpg', 'switching directories preserves the previous pending save');
   rows.clearPosters();
   assert.equal(rows.getData(1).title, undefined);
+}
+// hasMergeCandidate must match real mergeGroupsByTmdbId results (no storm on conflicts or search filtering)
+// and hydrateFromSnapshot must skip duplicate snapshots for the same scope.
+{
+  const source = view.slice(view.indexOf('class PosterWallRow'), view.indexOf('@Component')).replace('export class', 'class');
+  let applyCount = 0;
+  const rows = Function('POSTER_LAYOUT_CACHE_VERSION', 'PosterAggregator', 'mergeGroupsByTmdbId', 'recordPosterMetric', 'setTimeout', 'clearTimeout',
+    stripTypeScriptTypes(source) + '\nreturn new PosterWallDataSource()')(
+    1, class { cancel() {} }, mergeGroupsByTmdbId, (code) => { if (code === 'POSTER_BATCH_APPLY') applyCount += 1; },
+    () => 1, () => {});
+  const tvConflict = [
+    { kind: 'tv', id: 'c1', matchKey: 'm1', title: 'Show A', parsed: { query: 'show a', year: 2020 },
+      seasons: [{ season: 1, episodes: [{ video: { name: 'E01.mkv', relativePath: '/a/e1.mkv' }, season: 1, episode: 1, folderPath: '/a' }] }] },
+    { kind: 'tv', id: 'c2', matchKey: 'm2', title: 'Show A', parsed: { query: 'show a', year: 2024 },
+      seasons: [{ season: 1, episodes: [{ video: { name: 'E01.mkv', relativePath: '/b/e1.mkv' }, season: 1, episode: 1, folderPath: '/b' }] }] }
+  ];
+  const sameId = () => ({ id: 999, kind: 'tv', source: 'tmdb' });
+  const snap = { version: 2, scopeKey: 's|', kind: 'server', rootId: 's', path: '', updatedAt: 12345, groups: tvConflict, posters: {}, titles: {} };
+  rows.hydrateFromSnapshot('s|', snap);
+  assert.equal(applyCount, 1);
+  rows.hydrateFromSnapshot('s|', snap);
+  assert.equal(applyCount, 1, 'identical snapshot ref must skip duplicate apply');
+  rows.hydrateFromSnapshot('s|', { ...snap });
+  assert.equal(applyCount, 1, 'identical snapshot updatedAt must skip duplicate apply');
+  assert.equal(rows.hasMergeCandidate(sameId), false, 'conflicting TV groups refused by mergeGroupsByTmdbId must not trigger reapply loop');
+
+  const tvComplementary = [
+    { kind: 'tv', id: 's1', matchKey: 'k1', title: 'Series', parsed: { query: 'series', year: 2020 },
+      seasons: [{ season: 1, episodes: [{ video: { name: 'S01E01.mkv', relativePath: '/s1/e1.mkv' }, season: 1, episode: 1, folderPath: '/s1' }] }] },
+    { kind: 'tv', id: 's2', matchKey: 'k2', title: 'Series 2', parsed: { query: 'series 2', year: 2020 },
+      seasons: [{ season: 2, episodes: [{ video: { name: 'S02E01.mkv', relativePath: '/s2/e1.mkv' }, season: 2, episode: 1, folderPath: '/s2' }] }] },
+    { kind: 'movie', id: 'mv1', matchKey: 'km1', title: 'Other', parsed: { query: 'other', year: 2021 }, seasons: [] }
+  ];
+  let activeMatch = () => undefined;
+  let searchOnlyFirst = false;
+  rows.setGroupTransform((groups) => {
+    const merged = mergeGroupsByTmdbId(groups, activeMatch);
+    rows.recordMergedGroups(merged);
+    return searchOnlyFirst ? merged.slice(0, 1) : merged;
+  });
+  rows.hydrateFromSnapshot('s|/comp', { version: 2, scopeKey: 's|/comp', kind: 'server', rootId: 's', path: '/comp', updatedAt: 200, groups: tvComplementary, posters: {}, titles: {} });
+  assert.equal(rows.totalCount(), 3);
+  searchOnlyFirst = true;
+  rows.reapplyGroups();
+  assert.equal(rows.totalCount(), 1);
+  assert.equal(rows.hasMergeCandidate(activeMatch), false, 'search-filtered rows must not cause false-positive merge candidate');
+  activeMatch = (k) => (k === 'k1' || k === 'k2') ? { id: 777, kind: 'tv', source: 'tmdb' } : undefined;
+  assert.equal(rows.hasMergeCandidate(activeMatch), true, 'complementary TV groups with same TMDB id must trigger one merge');
+  rows.reapplyGroups();
+  assert.equal(rows.hasMergeCandidate(activeMatch), false, 'after reapplyGroups merges them, hasMergeCandidate must settle to false');
 }
 assert.match(view, /Grid\(this\.scroller\)[\s\S]*LazyForEach\([\s\S]*\.cachedCount\(2(?:,\s*true)?\)/);
 assert.match(view, /\(row: PosterWallRow\): string => row\.id/);
