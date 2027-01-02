@@ -150,7 +150,7 @@ process.stdout.write('Preferences schema 2 migration, round trip, range and secr
     schemaVersion: 2, defaultEngine: 'avplayer', decodeMode: 'hw',
     mpvGpuBackend: 'vulkan',
     anime4kPreset: 'fast', interpolationMode: 'on',
-    debandMode: 'low', toneMappingMode: 'bt.2390', deinterlaceMode: 'yes',
+    debandMode: 'low', sdrToHdrMode: 'medium', toneMappingMode: 'bt.2390', deinterlaceMode: 'yes',
     enhanceSessionOnly: false, showStatsOverlay: true,
     volumeBoostPercent: 150, nightMode: true,
     audioEffectPreset: 'cinema', audioChannelMode: 'stereo', audioPitchCorrection: false,

@@ -78,6 +78,7 @@ import {
   formatAudioBadge,
   formatColorGamutTag,
   formatPlayerInfoLine,
+  isHdrVideoSource,
   aspectLabel,
   errorSummary,
   MpvRenderStats,
@@ -115,6 +116,7 @@ import {
   OnlineSubtitleItem,
   OnlineSubtitleLangFilter,
   buildDefaultOnlineSubtitleQuery,
+  buildOnlineSubtitleQuerySuggestions,
   subtitleLangCodeForOnline
 } from '../media/OnlineSubtitleModel';
 import { OnlineSubtitleSearchResult, OnlineSubtitleService } from '../media/OnlineSubtitleService';
@@ -135,16 +137,24 @@ import { FolderTrackEntry, TrackChoice, choiceOf, parentFolderKey, pickTrack } f
 import { saveFolderChoice } from '../data/FolderTracks';
 import { IntroOutroEntry, IntroOutroStep, introOutroOf, introOutroStep, introSkipTarget, noticeDue } from '../data/IntroOutroModel';
 import { saveIntroOutro } from '../data/IntroOutros';
+import { isVideoWatchCompleted } from '../data/WatchCompletionModel';
+import {
+  syncLocalCompletedToWatchMark,
+  syncMediaServerCompletedToWatchMark,
+  syncNetworkCompletedToWatchMark
+} from '../data/WatchMarkSync';
 import {
   AppPreferences,
   Anime4kPreset,
   AudioChannelMode,
   AudioEffectPreset,
   DebandMode,
+  SdrToHdrMode,
   DecodeMode,
   DEFAULT_PREFERENCES,
   DeinterlaceMode,
   InterpolationMode,
+  MpvGpuBackend,
   mpvGpuContextValue,
   NETWORK_BUFFER_DEFAULT_MB,
   SUBTITLE_FONT_SIZE_DEFAULT,
@@ -217,6 +227,7 @@ struct PlayerPage {
   private enhancementsGeneration: number = -1;
   @State private decodeText: string = '';
   @State private decodeMode: DecodeMode = 'auto';
+  @State private mpvGpuBackend: MpvGpuBackend = 'opengl';
   @State private mediaServerQuality: MediaServerQuality | undefined = undefined;
   @State private vodAlternatives: Array<VodStreamCandidate> = [];
   @State private vodActiveCandidateId: string = '';
@@ -232,6 +243,8 @@ struct PlayerPage {
   @State private anime4kPreset: Anime4kPreset = 'off';
   @State private interpolationMode: InterpolationMode = 'off';
   @State private debandMode: DebandMode = 'off';
+  @State private sdrToHdrMode: SdrToHdrMode = 'off';
+  @State private sourceIsHdr: boolean = false;
   @State private toneMappingMode: ToneMappingMode = 'auto';
   @State private deinterlaceMode: DeinterlaceMode = 'auto';
   @State private videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
@@ -253,6 +266,8 @@ struct PlayerPage {
   @State private onlineSubError: string = '';
   @State private onlineSubLoadingId: string = '';
   @State private onlineSubAppliedIds: Array<string> = [];
+  @State private onlineSubSuggestions: Array<string> = [];
+  private onlineSubTrackByItemId: Map<string, string> = new Map<string, string>();
   private onlineSubSearchedOnce: boolean = false;
   private onlineSubSearchSeq: number = 0;
   private onlineSubSessionKey: string = '';
@@ -304,6 +319,7 @@ struct PlayerPage {
   private lastColorUpdateMs: number = 0;
   private pendingColorUpdate: MpvVideoColor | undefined = undefined;
   private colorFlushTimer: number = -1;
+  private sdrToHdrRedrawTimer: number = -1;
   @State private bufferSpeedText: string = '';
   private gestureOsdTimer: number = -1;
   @State private osdText: string = '';
@@ -417,6 +433,8 @@ struct PlayerPage {
   private teardownPending: boolean = false;
   private teardownCompleted: boolean = false;
   private completedGeneration: number | undefined = undefined;
+  private syncedCompletedGeneration: number = -1;
+  private mediaServerMarkedPlayedGeneration: number = -1;
   private introHandled: number | undefined = undefined;
   private speedBeforeLongPress: number | undefined = undefined;
   private hapticUnavailable: boolean = false;
@@ -431,6 +449,7 @@ struct PlayerPage {
   private lastPipKey: string = '';
   private wasPlayingBeforeSeek: boolean = false;
   private resumeAfterSliderDrag: boolean = false;
+  private lastSeekBarInteractAt: number = 0;
   @State private sliderDragging: boolean = false;
   @State private snappedChapterIndex: number = -1;
   @State private canvasWidthVp: number = 0;
@@ -505,9 +524,12 @@ struct PlayerPage {
         this.introOutro = this.routeFolderKey === undefined ? undefined : introOutroOf(loaded.settings.introOutros, this.routeFolderKey);
         this.gesturesEnabled = loaded.settings.gesturesEnabled ?? true;
         this.decodeMode = loaded.settings.decodeMode ?? 'auto';
+        this.mpvGpuBackend = loaded.settings.mpvGpuBackend ?? 'opengl';
+        this.trackCommandPort.setGpuBackend(this.mpvGpuBackend);
         this.anime4kPreset = loaded.settings.anime4kPreset ?? 'off';
         this.interpolationMode = loaded.settings.interpolationMode ?? 'off';
         this.debandMode = loaded.settings.debandMode ?? 'off';
+        this.sdrToHdrMode = loaded.settings.sdrToHdrMode ?? 'off';
         this.toneMappingMode = loaded.settings.toneMappingMode ?? 'auto';
         this.deinterlaceMode = loaded.settings.deinterlaceMode ?? 'auto';
         this.screenshotIncludeSubtitles = loaded.settings.screenshotIncludeSubtitles ?? false;
@@ -518,6 +540,7 @@ struct PlayerPage {
         this.trackCommandPort.applySubtitleStyle(loaded.settings);
         this.trackCommandPort.setInterpolation(this.interpolationMode);
         this.trackCommandPort.setDeband(this.debandMode);
+        this.trackCommandPort.setSdrToHdr(this.sdrToHdrMode, this.sourceIsHdr);
         this.trackCommandPort.setToneMapping(this.toneMappingMode);
         this.trackCommandPort.setDeinterlace(this.deinterlaceMode);
         this.mpvAudio = this.trackCommandPort.resetPlaybackAudio(loaded.settings);
@@ -638,6 +661,11 @@ struct PlayerPage {
         this.lastMetaKey = metaKey;
         this.infoLine = formatPlayerInfoLine(state);
         this.colorTag = formatColorGamutTag(state);
+        const hdrSource: boolean = isHdrVideoSource(state);
+        if (hdrSource !== this.sourceIsHdr) {
+          this.sourceIsHdr = hdrSource;
+          this.trackCommandPort.setSourceIsHdr(hdrSource);
+        }
         this.audioBadge = formatAudioBadge(state);
         this.decodeText = decodeLabel(state.outputInfo.hardwareDecodeEnabled);
         this.recomputeVideoScale(state);
@@ -717,6 +745,9 @@ struct PlayerPage {
     if (state.generation !== this.enhancementsGeneration) {
       // MPV publishes ready after file-loaded; the port also observes FPS reported later.
       this.enhancementsGeneration = state.generation;
+      const hdrSource: boolean = isHdrVideoSource(state);
+      this.sourceIsHdr = hdrSource;
+      this.trackCommandPort.setSourceIsHdr(hdrSource);
       this.syncMpvViewportTransform();
       this.trackCommandPort.reapplyEnhancements();
       this.trackCommandPort.refresh();
@@ -829,6 +860,7 @@ struct PlayerPage {
   aboutToDisappear(): void {
     recordDiagnostic({ level: 'info', category: 'page', eventCode: 'PAGE_DISAPPEAR',
       controllerGeneration: this.controller.getState().generation });
+    this.clearSdrToHdrRedrawTimer();
     if (this.subtitlePickerInFlight) {
       this.teardownPending = true;
       return;
@@ -938,7 +970,15 @@ struct PlayerPage {
     this.injectedSystemControls.setKeepScreenOn?.(false);
     if (this.btStream && this.routeMedia !== undefined) {
       notifyPlaybackHistoryChanged();
-      void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+      const btState: PlayerState = this.controller.getState();
+      const btDone: boolean = isVideoWatchCompleted(
+        btState.positionMs,
+        btState.durationMs,
+        btState.phase === 'ended',
+        this.introOutro?.outroMs,
+        this.chapters
+      );
+      void stopBtPlayerPlayback(this.routeMedia.uri, btDone ? 0 : undefined).catch((): void => {});
     }
     this.pageActive = false;
     this.finishAvSurfaceWait(false);
@@ -951,6 +991,7 @@ struct PlayerPage {
       clearTimeout(this.colorFlushTimer);
       this.colorFlushTimer = -1;
     }
+    this.clearSdrToHdrRedrawTimer();
     this.clearLockAutoHide();
     this.clearSleepTimer();
     if (this.noticeClearTimer !== undefined) {
@@ -1147,6 +1188,57 @@ struct PlayerPage {
       // The controller publishes the engine failure.
     } finally {
       this.engineSwitchPending = false;
+    }
+  }
+
+  private async selectMpvGpuBackend(backend: MpvGpuBackend): Promise<void> {
+    if (backend === this.mpvGpuBackend) {
+      this.menuState = CLOSED_MENU;
+      this.refreshAutoHide(true);
+      return;
+    }
+    this.mpvGpuBackend = backend;
+    const nextPrefs: AppPreferences = withPreferences(this.prefs, { mpvGpuBackend: backend });
+    this.prefs = nextPrefs;
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext !== undefined) {
+      void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    this.trackCommandPort.setGpuBackend(backend);
+    const state: PlayerState = this.controller.getState();
+    if (state.engineId === 'mpv' && state.media !== undefined &&
+      state.phase !== 'idle' && state.phase !== 'error' && state.phase !== 'ended') {
+      if (!this.pageActive || this.teardownCompleted || this.engineSwitchPending || this.leavingPlayback || this.playlistBusy || this.retryInFlight) {
+        this.menuState = CLOSED_MENU;
+        this.refreshAutoHide(true);
+        return;
+      }
+      this.cancelActiveSniff();
+      this.engineSwitchPending = true;
+      this.autoNext = false;
+      this.menuState = CLOSED_MENU;
+      try {
+        if (!(await this.pipController.stop())) {
+          if (this.pageActive) this.showTransientOsd('画中画未关闭');
+          return;
+        }
+        this.pipRequested = false;
+        if (!this.pageActive || !this.pageShown || this.teardownCompleted || this.leavingPlayback) return;
+        this.handleLongPressEnd();
+        await this.presenter.reloadEngine();
+        const after: PlayerState = this.controller.getState();
+        if (this.pageActive && this.pageShown && after.generation !== state.generation && after.engineId === 'mpv') {
+          this.showTopNotice(backend === 'vulkan' ? '已切至 Vulkan 渲染后端' : '已切至 OpenGL 渲染后端');
+        }
+      } catch (_) {
+        // The controller publishes the engine failure.
+      } finally {
+        this.engineSwitchPending = false;
+      }
+    } else {
+      this.menuState = CLOSED_MENU;
+      this.showTransientOsd(backend === 'vulkan' ? '已设为 Vulkan（切至 MPV 后生效）' : '已设为 OpenGL（切至 MPV 后生效）');
+      this.refreshAutoHide(true);
     }
   }
 
@@ -1463,7 +1555,9 @@ struct PlayerPage {
     if (hostContext === undefined) return;
     const store: VodProgressStore = new VodProgressStore(hostContext);
     const durationMs: number = state.durationMs ?? 0;
-    if (completed || (durationMs > 0 && state.positionMs >= durationMs - 3000)) {
+    if (completed ||
+      isVideoWatchCompleted(state.positionMs, durationMs, false, this.introOutro?.outroMs, this.chapters) ||
+      (durationMs > 0 && state.positionMs >= durationMs - 3000)) {
       await store.remove(meta.workKey, meta.episodeLabel, meta.seasonNumber);
       notifyPlaybackHistoryChanged();
       return;
@@ -1513,7 +1607,14 @@ struct PlayerPage {
       this.stopMediaServerSync(leaveState);
       if (this.btStream && this.routeMedia !== undefined) {
         notifyPlaybackHistoryChanged();
-        void stopBtPlayerPlayback(this.routeMedia.uri).catch((): void => {});
+        const btDone: boolean = isVideoWatchCompleted(
+          leaveState.positionMs,
+          leaveState.durationMs,
+          leaveState.phase === 'ended',
+          this.introOutro?.outroMs,
+          this.chapters
+        );
+        void stopBtPlayerPlayback(this.routeMedia.uri, btDone ? 0 : undefined).catch((): void => {});
       }
       void router.back();
     } finally {
@@ -1580,6 +1681,9 @@ struct PlayerPage {
       this.completedGeneration === state.generation) return;
     this.completedGeneration = state.generation;
     void this.persistCurrentPlaybackHistory(true, true, state);
+    if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media?.uri ?? '')) {
+      void this.persistNetworkProgress(state, true, true).catch((): void => {});
+    }
     if (VodPlaybackLeaseRegistry.isLeaseUri(this.routeMedia?.uri ?? '')) {
       void this.persistVodProgress(state, true).catch((): void => {});
     }
@@ -1626,6 +1730,16 @@ struct PlayerPage {
     const state: PlayerState = stateOverride ?? this.controller.getState();
     if (store === undefined || state.media === undefined || state.engineId === undefined) return Promise.resolve();
     if (WebDavPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || MediaServerPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || VodPlaybackLeaseRegistry.isLeaseUri(state.media.uri) || state.media.id !== this.routeMedia?.id) return Promise.resolve();
+    const autoCompleted: boolean = isVideoWatchCompleted(
+      state.positionMs,
+      state.durationMs,
+      completed,
+      this.introOutro?.outroMs,
+      this.chapters
+    );
+    if (autoCompleted) {
+      completed = true;
+    }
     const canSavePosition: boolean = completed ||
       (this.completedGeneration !== state.generation && shouldSavePosition(state.positionMs, this.currentVideoHistory !== undefined));
     if (!canSavePosition && !preferencesChanged) return Promise.resolve();
@@ -1645,7 +1759,8 @@ struct PlayerPage {
       completed: canSavePosition ? completed : (previous?.completed ?? false),
       lastPlayedAtMs: Date.now(), preferences: this.currentVideoPrefs
     };
-    if (!force && !this.checkpointGate.shouldCheckpoint(record)) return Promise.resolve();
+    const completedTransition: boolean = record.completed && previous?.completed !== true;
+    if (!force && !completedTransition && !this.checkpointGate.shouldCheckpoint(record)) return Promise.resolve();
     const prefs: VideoPlaybackPreferences | undefined = record.preferences;
     const fingerprint: string = `${record.mediaId}:${record.positionMs}:${record.durationMs ?? 'unknown'}:${record.completed}` +
       `:${prefs?.audioTrackId}:${prefs?.subtitleTrackId}:${prefs?.subtitleDelayMs}:${prefs?.subtitleScalePercent}:${prefs?.audioDelayMs}`;
@@ -1654,10 +1769,20 @@ struct PlayerPage {
     this.checkpointGate.mark(record);
     this.currentVideoHistory = record;
     notifyPlaybackHistoryChanged();
+    const shouldSyncWatchMark: boolean = record.completed && this.syncedCompletedGeneration !== state.generation;
+    const syncGeneration: number = state.generation;
+    const syncUri: string = state.media.uri;
+    const hostForSync: common.Context | undefined = shouldSyncWatchMark ? this.getUIContext().getHostContext() : undefined;
     return store.save(record).then((result): void => {
       if (result.status === 'error' && fingerprint === this.lastPersistedFingerprint) {
         this.lastPersistedFingerprint = '';
         this.checkpointGate.reset();
+        return;
+      }
+      if (result.status === 'saved' && shouldSyncWatchMark && hostForSync !== undefined &&
+        this.syncedCompletedGeneration !== syncGeneration) {
+        this.syncedCompletedGeneration = syncGeneration;
+        void syncLocalCompletedToWatchMark(hostForSync as common.UIAbilityContext, syncUri).catch((): void => {});
       }
     });
   }
@@ -1798,21 +1923,33 @@ struct PlayerPage {
     await this.persistCurrentPlaybackHistory(true, false, undefined, true);
   }
 
-  private async persistNetworkProgress(state: PlayerState, force: boolean = false): Promise<void> {
+  private async persistNetworkProgress(state: PlayerState, force: boolean = false, forceEnded: boolean = false): Promise<void> {
     if (!this.prefs.rememberPlaybackPosition) return;
     const durationMs: number | undefined = state.durationMs;
     if (state.media === undefined || state.media.id !== this.routeMedia?.id || durationMs === undefined || durationMs <= 0) return;
+    const ended: boolean = forceEnded || state.phase === 'ended';
+    if (!ended && state.phase !== 'playing' && state.phase !== 'paused') return;
+    const completed: boolean = isVideoWatchCompleted(
+      state.positionMs,
+      durationMs,
+      ended,
+      this.introOutro?.outroMs,
+      this.chapters
+    );
     const now: number = Date.now();
-    if (state.phase !== 'playing' && state.phase !== 'paused' && state.phase !== 'ended') return;
-    if (!force && now - this.lastNetworkProgressAt < 10000 && state.phase !== 'ended') return;
+    const completedTransition: boolean = completed && this.syncedCompletedGeneration !== state.generation;
+    if (!force && !ended && !completedTransition && now - this.lastNetworkProgressAt < 10000) return;
     this.lastNetworkProgressAt = now;
     const identity = WebDavPlaybackLeaseRegistry.progressIdentity(state.media.uri);
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (identity === undefined || host === undefined) return;
     if (this.networkProgressStore === undefined) this.networkProgressStore = new NetworkProgressStore(host as common.UIAbilityContext);
-    await this.networkProgressStore.save(identity, state.positionMs, durationMs,
-      state.phase === 'ended' || state.positionMs >= durationMs * 0.95, now);
+    await this.networkProgressStore.save(identity, state.positionMs, durationMs, completed, now);
     notifyPlaybackHistoryChanged();
+    if (completed && this.syncedCompletedGeneration !== state.generation) {
+      this.syncedCompletedGeneration = state.generation;
+      void syncNetworkCompletedToWatchMark(host as common.UIAbilityContext, identity.serverId, identity.path).catch((): void => {});
+    }
   }
 
   private readRoute(): PlayerRoute | undefined {
@@ -2160,9 +2297,36 @@ struct PlayerPage {
       } else {
         this.mediaServerSync.onProgress(ctx, state.positionMs, false, false);
       }
+      this.maybeMarkMediaServerPlayed(state, ctx, state.positionMs, false);
     } else if (state.phase === 'paused' && phaseChanged) {
       this.mediaServerSync.onProgress(ctx, state.positionMs, true, true);
+      this.maybeMarkMediaServerPlayed(state, ctx, state.positionMs, false);
+    } else if (state.phase === 'ended') {
+      this.maybeMarkMediaServerPlayed(state, ctx, state.positionMs, true);
     }
+  }
+
+  private maybeMarkMediaServerPlayed(
+    state: PlayerState,
+    ctx: MediaServerSyncContext,
+    positionMs: number,
+    ended: boolean
+  ): void {
+    if (!this.prefs.rememberPlaybackPosition) return;
+    if (this.mediaServerMarkedPlayedGeneration === state.generation) return;
+    if (!isVideoWatchCompleted(positionMs, state.durationMs, ended, this.introOutro?.outroMs, this.chapters)) return;
+    this.mediaServerMarkedPlayedGeneration = state.generation;
+    const host: common.Context | undefined = this.getUIContext().getHostContext();
+    void this.mediaServerSync.markPlayed(ctx).then((ok: boolean): void => {
+      if (ok && host !== undefined && ctx.watchWork !== undefined) {
+        void syncMediaServerCompletedToWatchMark(
+          host as common.UIAbilityContext,
+          ctx.server,
+          ctx.token,
+          ctx.watchWork
+        ).catch((): void => {});
+      }
+    });
   }
 
   private syncMediaServerProgressOnHide(state: PlayerState): void {
@@ -2172,6 +2336,7 @@ struct PlayerPage {
     const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
     if (ctx === undefined) return;
     this.mediaServerSync.onProgress(ctx, state.positionMs, state.phase !== 'playing', true);
+    this.maybeMarkMediaServerPlayed(state, ctx, state.positionMs, false);
     notifyPlaybackHistoryChanged();
   }
 
@@ -2189,6 +2354,9 @@ struct PlayerPage {
     const ctx: MediaServerSyncContext | undefined = MediaServerPlaybackLeaseRegistry.syncContextOf(uri);
     const posMs: number = positionOverrideMs !== undefined ? positionOverrideMs : state.positionMs;
     this.mediaServerSync.onStopped(ctx, posMs);
+    if (ctx !== undefined) {
+      this.maybeMarkMediaServerPlayed(state, ctx, posMs, positionOverrideMs !== undefined || state.phase === 'ended');
+    }
     notifyPlaybackHistoryChanged();
   }
 
@@ -2272,6 +2440,8 @@ struct PlayerPage {
     this.onlineSubError = '';
     this.onlineSubLoadingId = '';
     this.onlineSubAppliedIds = [];
+    this.onlineSubSuggestions = [];
+    this.onlineSubTrackByItemId.clear();
     this.onlineSubSearchedOnce = false;
     this.onlineSubSessionKey = '';
   }
@@ -2289,11 +2459,14 @@ struct PlayerPage {
       this.menuState = openMenuSubPage(this.menuState, 'subtitle-online');
     });
     this.refreshAutoHide(true);
+    const hint: PlaybackSubtitleHint | undefined = media !== undefined ? getPlaybackSubtitleHint(media.uri) : undefined;
+    const hintTitle: string | undefined = hint?.englishTitle ?? hint?.title;
+    this.onlineSubSuggestions = media !== undefined
+      ? buildOnlineSubtitleQuerySuggestions(media.title, media.displayTitle, hintTitle)
+      : [];
     const shouldAutoSearch: boolean = !this.onlineSubSearchedOnce || (this.onlineSubError.length > 0 && this.onlineSubItems.length === 0);
     if (!shouldAutoSearch || this.onlineSubLoading) return;
-    const hint: PlaybackSubtitleHint | undefined = media !== undefined ? getPlaybackSubtitleHint(media.uri) : undefined;
     if (this.onlineSubQuery.trim().length === 0 && media !== undefined) {
-      const hintTitle: string | undefined = hint?.englishTitle ?? hint?.title;
       this.onlineSubQuery = buildDefaultOnlineSubtitleQuery(media.title, media.displayTitle, hintTitle);
     }
     if (this.onlineSubQuery.trim().length > 0 || (hint?.imdbId?.trim().length ?? 0) > 0) {
@@ -2347,6 +2520,10 @@ struct PlayerPage {
 
   private async applyOnlineSubtitle(item: OnlineSubtitleItem): Promise<void> {
     if (!this.mpvSubtitleCommandsEnabled() || this.onlineSubLoadingId.length > 0) return;
+    if (this.onlineSubAppliedIds.indexOf(item.id) >= 0) {
+      this.removeOnlineSubtitle(item.id);
+      return;
+    }
     const host: common.Context | undefined = this.getUIContext().getHostContext();
     if (host === undefined) return;
     const generation: number = this.controller.getState().generation;
@@ -2354,8 +2531,11 @@ struct PlayerPage {
     try {
       const path: string = await OnlineSubtitleService.downloadToCache(item, (host as common.UIAbilityContext).cacheDir);
       if (!this.pageActive || this.teardownCompleted || this.controller.getState().generation !== generation) return;
-      const ok: boolean = this.trackCommandPort.addLocalSubtitleFile(path, item.title, subtitleLangCodeForOnline(item.langGroup));
-      if (ok) {
+      const trackId: string | undefined = this.trackCommandPort.addLocalSubtitleTrack(path, item.title, subtitleLangCodeForOnline(item.langGroup));
+      if (trackId !== undefined) {
+        if (trackId.length > 0) {
+          this.onlineSubTrackByItemId.set(item.id, trackId);
+        }
         if (this.onlineSubAppliedIds.indexOf(item.id) < 0) {
           this.onlineSubAppliedIds = this.onlineSubAppliedIds.concat([item.id]);
         }
@@ -2372,6 +2552,106 @@ struct PlayerPage {
         this.onlineSubLoadingId = '';
       }
     }
+  }
+
+  private countUnusedOnlineSubtitles(): number {
+    const primaryId: string | null | undefined = this.trackSnapshot?.selectedSubtitleTrackId;
+    const secondaryId: string | null = this.secondarySubtitleTrackId;
+    let count: number = 0;
+    for (let i: number = 0; i < this.onlineSubAppliedIds.length; i++) {
+      const trackId: string | undefined = this.onlineSubTrackByItemId.get(this.onlineSubAppliedIds[i]);
+      if (trackId !== undefined && trackId.length > 0 && trackId !== primaryId && trackId !== secondaryId) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private syncRemovedSubtitleState(removedTrackIds: ReadonlyArray<string>): void {
+    if (removedTrackIds.length === 0) return;
+    if (this.secondarySubtitleTrackId !== null && removedTrackIds.indexOf(this.secondarySubtitleTrackId) >= 0) {
+      this.secondarySubtitleTrackId = null;
+    }
+    const removedItemIds: Array<string> = [];
+    this.onlineSubTrackByItemId.forEach((trackId: string, itemId: string): void => {
+      if (removedTrackIds.indexOf(trackId) >= 0) {
+        removedItemIds.push(itemId);
+      }
+    });
+    for (let i: number = 0; i < removedItemIds.length; i++) {
+      this.onlineSubTrackByItemId.delete(removedItemIds[i]);
+    }
+    if (removedItemIds.length > 0) {
+      this.onlineSubAppliedIds = this.onlineSubAppliedIds.filter((id: string): boolean => removedItemIds.indexOf(id) < 0);
+    }
+  }
+
+  private removeOnlineSubtitle(itemId: string): void {
+    const trackId: string | undefined = this.onlineSubTrackByItemId.get(itemId);
+    if (trackId !== undefined && trackId.length > 0) {
+      this.trackCommandPort.removeExternalSubtitleTrack(trackId);
+      if (this.secondarySubtitleTrackId === trackId) {
+        this.secondarySubtitleTrackId = null;
+      }
+    }
+    this.onlineSubTrackByItemId.delete(itemId);
+    this.onlineSubAppliedIds = this.onlineSubAppliedIds.filter((id: string): boolean => id !== itemId);
+    this.showTransientOsd('已移除字幕');
+  }
+
+  private pruneUnusedOnlineSubtitles(): void {
+    const primaryId: string | null | undefined = this.trackSnapshot?.selectedSubtitleTrackId;
+    const secondaryId: string | null = this.secondarySubtitleTrackId;
+    const unusedItemIds: Array<string> = [];
+    const unusedTrackIds: Array<string> = [];
+    for (let i: number = 0; i < this.onlineSubAppliedIds.length; i++) {
+      const itemId: string = this.onlineSubAppliedIds[i];
+      const trackId: string | undefined = this.onlineSubTrackByItemId.get(itemId);
+      if (trackId !== undefined && trackId.length > 0 && trackId !== primaryId && trackId !== secondaryId) {
+        unusedItemIds.push(itemId);
+        unusedTrackIds.push(trackId);
+      }
+    }
+    if (unusedTrackIds.length === 0) return;
+    this.trackCommandPort.removeExternalSubtitleTracks(unusedTrackIds);
+    for (let i: number = 0; i < unusedItemIds.length; i++) {
+      this.onlineSubTrackByItemId.delete(unusedItemIds[i]);
+    }
+    this.onlineSubAppliedIds = this.onlineSubAppliedIds.filter((id: string): boolean => unusedItemIds.indexOf(id) < 0);
+    this.showTransientOsd(`已清理 ${unusedItemIds.length} 条未用字幕`);
+  }
+
+  private clearOnlineSubtitles(): void {
+    const trackIds: Array<string> = [];
+    this.onlineSubTrackByItemId.forEach((trackId: string): void => {
+      if (trackId.length > 0) trackIds.push(trackId);
+    });
+    if (trackIds.length > 0) {
+      this.trackCommandPort.removeExternalSubtitleTracks(trackIds);
+    }
+    if (this.secondarySubtitleTrackId !== null && trackIds.indexOf(this.secondarySubtitleTrackId) >= 0) {
+      this.secondarySubtitleTrackId = null;
+    }
+    this.onlineSubTrackByItemId.clear();
+    this.onlineSubAppliedIds = [];
+    this.showTransientOsd('已清空在线字幕');
+  }
+
+  private removeExternalSubtitleTrack(trackId: string): void {
+    this.trackCommandPort.removeExternalSubtitleTrack(trackId);
+    this.syncRemovedSubtitleState([trackId]);
+    this.showTransientOsd('已移除外挂字幕');
+  }
+
+  private clearAllExternalSubtitles(): void {
+    const extIds: Array<string> = this.trackSnapshot.subtitles.tracks
+      .filter((t: TrackDescriptor): boolean => t.source === 'external')
+      .map((t: TrackDescriptor): string => t.id);
+    this.trackCommandPort.removeAllExternalSubtitleTracks();
+    this.syncRemovedSubtitleState(extIds);
+    this.onlineSubTrackByItemId.clear();
+    this.onlineSubAppliedIds = [];
+    this.showTransientOsd('已清空外挂字幕');
   }
 
   private blockers(): AutoHideBlockers {
@@ -2537,6 +2817,10 @@ struct PlayerPage {
     }
     if (this.menuState.root !== 'none') {
       this.menuState = CLOSED_MENU;
+      this.refreshAutoHide(true);
+      return;
+    }
+    if (this.presentation.controlsVisible && Date.now() - this.lastSeekBarInteractAt < 350) {
       this.refreshAutoHide(true);
       return;
     }
@@ -2745,6 +3029,41 @@ struct PlayerPage {
     this.refreshAutoHide(true);
   }
 
+  private clearSdrToHdrRedrawTimer(): void {
+    if (this.sdrToHdrRedrawTimer !== -1) {
+      clearTimeout(this.sdrToHdrRedrawTimer);
+      this.sdrToHdrRedrawTimer = -1;
+    }
+  }
+
+  private selectSdrToHdr(mode: SdrToHdrMode): void {
+    this.clearSdrToHdrRedrawTimer();
+    this.sdrToHdrMode = mode;
+    this.trackCommandPort.setSdrToHdr(mode, this.sourceIsHdr);
+    const sessionOnly: boolean = this.prefs.enhanceSessionOnly ?? true;
+    if (!sessionOnly) {
+      const nextPrefs: AppPreferences = withPreferences(this.prefs, { sdrToHdrMode: mode });
+      this.prefs = nextPrefs;
+      const hostContext = this.getUIContext().getHostContext();
+      if (hostContext !== undefined) void new PreferencesStore(hostContext as common.UIAbilityContext).save(nextPrefs);
+    }
+    const label: string = mode === 'high' ? '高' : (mode === 'medium' ? '中' : (mode === 'low' ? '低' : '关闭'));
+    if (mode !== 'off' && this.sourceIsHdr) {
+      this.showTransientOsd(`SDR 转 HDR：${label}（当前为 HDR 片源，自动旁路）`);
+    } else {
+      this.showTransientOsd(sessionOnly ? `SDR 转 HDR：${label}（仅本次播放）` : `SDR 转 HDR：${label}`);
+    }
+    this.refreshAutoHide(true);
+    if (this.controller.getState().phase === 'paused') {
+      this.sdrToHdrRedrawTimer = setTimeout((): void => {
+        this.sdrToHdrRedrawTimer = -1;
+        if (this.pageActive && !this.teardownCompleted && this.controller.getState().phase === 'paused') {
+          this.trackCommandPort.refreshPausedSdrToHdrFrame();
+        }
+      }, 60);
+    }
+  }
+
   private selectToneMapping(mode: ToneMappingMode): void {
     this.toneMappingMode = mode;
     this.trackCommandPort.setToneMapping(mode);
@@ -2812,6 +3131,7 @@ struct PlayerPage {
       clearTimeout(this.colorFlushTimer);
       this.colorFlushTimer = -1;
     }
+    this.clearSdrToHdrRedrawTimer();
     this.pendingColorUpdate = undefined;
     this.lastColorUpdateMs = 0;
     this.videoColor = this.trackCommandPort.resetVideoColor();
@@ -3320,6 +3640,7 @@ struct PlayerPage {
   }
 
   private handleTimelineSliderChange(value: number, mode: SliderChangeMode, trackWidthVp: number = 0): void {
+    this.lastSeekBarInteractAt = Date.now();
     const duration: number = this.presentation.durationMs;
     const current: number = this.presentation.positionMs;
     const effectiveTrackWidthVp: number = Math.max(0, trackWidthVp - 16);
@@ -3394,11 +3715,11 @@ struct PlayerPage {
         this.beginSeekLoading(target);
         void this.presenter.commitSeek(target).then((): void => {
           if (shouldResume && !this.teardownCompleted && !this.ended) {
-            void this.controller.play().catch((): void => {});
+            void this.controller.play().then((): void => { this.refreshAutoHide(true); }).catch((): void => {});
           }
         }).catch((): void => {
           if (shouldResume && !this.teardownCompleted && !this.ended) {
-            void this.controller.play().catch((): void => {});
+            void this.controller.play().then((): void => { this.refreshAutoHide(true); }).catch((): void => {});
           }
         }).finally((): void => {
           if (this.pendingSeekTargetMs !== target) return;
@@ -3413,7 +3734,7 @@ struct PlayerPage {
       } else {
         this.presenter.cancelSeekPreview();
         if (shouldResume && !this.teardownCompleted && !this.ended) {
-          void this.controller.play().catch((): void => {});
+          void this.controller.play().then((): void => { this.refreshAutoHide(true); }).catch((): void => {});
         }
       }
       this.refreshAutoHide(true);
@@ -3421,6 +3742,7 @@ struct PlayerPage {
   }
 
   private handleTimelineSliderCancel(): void {
+    this.lastSeekBarInteractAt = Date.now();
     const shouldResume: boolean = this.resumeAfterSliderDrag;
     this.cancelActiveSeek();
     if (shouldResume && !this.teardownCompleted && !this.ended) {
@@ -3671,7 +3993,7 @@ struct PlayerPage {
         leftInsetVp: this.playerLeftInsetVp,
         rightInsetVp: this.playerRightInsetVp,
         seekBarActive: this.sliderDragging,
-        bottomGuardVp: this.presentation.controlsVisible ? Math.max(120, this.playerBottomInsetVp + 112) : 0,
+        bottomGuardVp: this.presentation.controlsVisible ? Math.max(148, this.playerBottomInsetVp + 136) : 0,
         onZoom: (scale: number, cx: number, cy: number) => this.setZoom(scale, cx, cy),
         onZoomEnd: () => {
           const target: number = snapZoomScale(this.zoomScale);
@@ -3799,11 +4121,14 @@ struct PlayerPage {
         },
         decodeText: this.decodeText,
         decodeMode: this.decodeMode,
+        mpvGpuBackend: this.mpvGpuBackend,
         mediaServerQuality: this.mediaServerQuality,
         vodAlternatives: this.vodAlternatives,
         vodActiveCandidateId: this.vodActiveCandidateId,
         anime4kPreset: this.anime4kPreset,
         debandMode: this.debandMode,
+        sdrToHdrMode: this.sdrToHdrMode,
+        sourceIsHdr: this.sourceIsHdr,
         toneMappingMode: this.toneMappingMode,
         deinterlaceMode: this.deinterlaceMode,
         videoColor: this.videoColor,
@@ -3825,6 +4150,8 @@ struct PlayerPage {
         onlineSubError: this.onlineSubError,
         onlineSubLoadingId: this.onlineSubLoadingId,
         onlineSubAppliedIds: this.onlineSubAppliedIds,
+        onlineSubSuggestions: this.onlineSubSuggestions,
+        onlineSubUnusedCount: this.countUnusedOnlineSubtitles(),
         aspectMode: this.aspectMode,
         activeMenuRoot: this.menuState.root,
         menuSubPage: this.menuState.subPage,
@@ -3893,10 +4220,12 @@ struct PlayerPage {
         },
         onSelectEngine: (id: 'avplayer' | 'mpv') => { void this.switchPlaybackEngine(id); },
         onSelectDecodeMode: (mode: DecodeMode) => { this.selectDecodeMode(mode); },
+        onSelectMpvGpuBackend: (backend: MpvGpuBackend): void => { void this.selectMpvGpuBackend(backend); },
         onSelectMediaServerQuality: (quality: MediaServerQuality) => { void this.switchMediaServerQuality(quality); },
         onSelectVodCandidate: (candidateId: string) => { void this.switchVodCandidate(candidateId); },
         onSelectAnime4k: (preset: Anime4kPreset) => { this.selectAnime4k(preset); },
         onSelectDeband: (mode: DebandMode) => { this.selectDeband(mode); },
+        onSelectSdrToHdr: (mode: SdrToHdrMode): void => { this.selectSdrToHdr(mode); },
         onSelectToneMapping: (mode: ToneMappingMode) => { this.selectToneMapping(mode); },
         onSelectDeinterlace: (mode: DeinterlaceMode) => { this.selectDeinterlace(mode); },
         onUpdateVideoColor: (color: MpvVideoColor) => { this.updateVideoColor(color); },
@@ -3992,6 +4321,10 @@ struct PlayerPage {
         onSubmitOnlineSubSearch: () => { void this.runOnlineSubtitleSearch(this.onlineSubQuery); },
         onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => { this.onlineSubLangFilter = f; },
         onPickOnlineSub: (item: OnlineSubtitleItem) => { void this.applyOnlineSubtitle(item); },
+        onPruneUnusedOnlineSubs: (): void => this.pruneUnusedOnlineSubtitles(),
+        onClearOnlineSubs: (): void => this.clearOnlineSubtitles(),
+        onRemoveExternalSubtitle: (trackId: string): void => this.removeExternalSubtitleTrack(trackId),
+        onClearExternalSubtitles: (): void => this.clearAllExternalSubtitles(),
         onAdjustSubtitleDelay: (ms: number) => {
           void this.changeVideoPreference({ subtitleDelayMs: ms }, () => ms === 0
             ? this.trackPresenter.resetSubtitleDelay() : this.trackPresenter.adjustSubtitleDelay(ms - this.trackSnapshot.subtitleDelayMs));

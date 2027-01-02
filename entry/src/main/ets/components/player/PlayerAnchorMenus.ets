@@ -5,7 +5,8 @@ import { MediaItem } from '../../media/MediaItem';
 import {
   OnlineSubtitleItem,
   OnlineSubtitleLangFilter,
-  filterOnlineSubtitlesByLang
+  filterOnlineSubtitlesByLang,
+  isOnlineSubtitleDurationClose
 } from '../../media/OnlineSubtitleModel';
 import {
   MEDIA_SERVER_QUALITY_PRESETS,
@@ -14,12 +15,13 @@ import {
   getMediaServerQualityPreset
 } from '../../media/MediaServerCore';
 import { VodStreamCandidate } from '../../media/VodModel';
-import { GlassSurface } from '../GlassSurface';
+import { canUseMaterial, GlassSurface } from '../GlassSurface';
 import {
   ANIME4K_PRESETS,
   AUDIO_CHANNEL_MODES,
   AUDIO_EFFECT_PRESETS,
   DEBAND_MODES,
+  SDR_TO_HDR_MODES,
   DEINTERLACE_MODES,
   SUBTITLE_FONT_SIZE_DEFAULT,
   SUBTITLE_FONT_SIZE_MAX,
@@ -32,9 +34,12 @@ import type {
   AudioChannelMode,
   AudioEffectPreset,
   DebandMode,
+  SdrToHdrMode,
   DecodeMode,
   DeinterlaceMode,
   InterpolationMode,
+  MaterialLevelOption,
+  MpvGpuBackend,
   ToneMappingMode
 } from '../../data/PreferencesModel';
 import { anime4kLabel } from '../../player/Anime4kShaderManager';
@@ -124,6 +129,13 @@ function debandLabel(mode: DebandMode): string {
   return '关闭';
 }
 
+function sdrToHdrLabel(mode: SdrToHdrMode): string {
+  if (mode === 'high') return '高';
+  if (mode === 'medium') return '中';
+  if (mode === 'low') return '低';
+  return '关闭';
+}
+
 function toneMappingLabel(mode: ToneMappingMode): string {
   if (mode === 'spline') return 'Spline';
   if (mode === 'bt.2446a') return 'BT.2446a';
@@ -160,6 +172,16 @@ const MENU_TEXT_SEC: ResourceColor = '#B8FFFFFF';
 const MENU_DIVIDER: ResourceColor = '#24FFFFFF';
 const MENU_PILL_BG: ResourceColor = '#22FFFFFF';
 const MENU_ACTIVE_BG: ResourceColor = '#382F7BF5';
+
+function popupCardBackgroundEffect(level: MaterialLevelOption): BackgroundEffectOptions {
+  const radius: number = level === 'exquisite' ? 48 : (level === 'gentle' ? 30 : 40);
+  return {
+    radius,
+    saturation: 1.15,
+    brightness: 0.52,
+    color: '#A81E2228'
+  };
+}
 
 function subPageTransition(): TransitionEffect {
   return TransitionEffect.asymmetric(
@@ -321,6 +343,8 @@ struct PlayerMenuShell {
   @Prop popupWidth: number = MENU_WIDTH_VP;
   @Prop viewportWidthVp: number = 0;
   @Prop viewportHeightVp: number = 0;
+  @StorageLink('xp_material_enabled') private materialEnabled: boolean = true;
+  @StorageLink('xp_material_level') private materialLevel: MaterialLevelOption = 'adaptive';
   @BuilderParam body: () => void;
 
   build() {
@@ -330,13 +354,32 @@ struct PlayerMenuShell {
       }.width('100%')
     } else if (this.standaloneCard) {
       Column() {
-        GlassSurface({ radius: Tokens.radiusL, darkGlass: true, inPopup: false }) {
-          this.body()
+        if (canUseMaterial(this.materialEnabled, this.materialLevel)) {
+          Column() {
+            this.body()
+          }
+          .width('100%')
+          .backgroundColor(Color.Transparent)
+          .backgroundEffect(popupCardBackgroundEffect(this.materialLevel))
+          .border({ width: 0.8, color: '#30FFFFFF' })
+          .borderRadius(Tokens.radiusL)
+          .clip(true)
+        } else {
+          Column() {
+            this.body()
+          }
+          .width('100%')
+          .backgroundColor('#141A24')
+          .border({ width: 0.8, color: '#1FFFFFFF' })
+          .borderRadius(Tokens.radiusL)
+          .clip(true)
         }
       }
       .width(menuMaxWidth(this.popupWidth, this.viewportWidthVp))
       .borderRadius(Tokens.radiusL)
-      .shadow({ radius: 22, color: '#55000000', offsetY: 8 })
+      .shadow(canUseMaterial(this.materialEnabled, this.materialLevel)
+        ? { radius: 28, color: '#62000000', offsetY: 10 }
+        : { radius: 24, color: '#58000000', offsetY: 8 })
     } else {
       Column() {
         GlassSurface({ radius: Tokens.radiusL, darkGlass: true, inPopup: true }) {
@@ -373,6 +416,9 @@ export struct PlayerSubtitleMenu {
   @Prop onlineSubError: string = '';
   @Prop onlineSubLoadingId: string = '';
   @Prop onlineSubAppliedIds: Array<string> = [];
+  @Prop onlineSubSuggestions: Array<string> = [];
+  @Prop onlineSubUnusedCount: number = 0;
+  @Prop videoDurationMs: number = 0;
   onSelectTrack: (trackId: string) => void = () => {};
   onDisableSubtitle: () => void = () => {};
   onSelectSecondaryTrack: (trackId: string | null) => void = () => {};
@@ -384,6 +430,10 @@ export struct PlayerSubtitleMenu {
   onSubmitOnlineSubSearch: () => void = () => {};
   onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => void = () => {};
   onPickOnlineSub: (item: OnlineSubtitleItem) => void = () => {};
+  onPruneUnusedOnlineSubs: () => void = () => {};
+  onClearOnlineSubs: () => void = () => {};
+  onRemoveExternalSubtitle: (trackId: string) => void = () => {};
+  onClearExternalSubtitles: () => void = () => {};
   onAdjustDelay: (delayMs: number) => void = () => {};
   onAdjustScale: (scalePercent: number) => void = () => {};
   onAdjustFontSize: (fontSize: number) => void = () => {};
@@ -481,9 +531,16 @@ export struct PlayerSubtitleMenu {
   }
 
   private onlineFilterLabel(filter: OnlineSubtitleLangFilter): string {
-    if (filter === 'zh') return '中文';
-    if (filter === 'en') return '英文';
-    return '全部';
+    const base: string = filter === 'zh' ? '中文' : (filter === 'en' ? '英文' : '全部');
+    if (this.onlineSubItems.length === 0) return base;
+    const count: number = filterOnlineSubtitlesByLang(this.onlineSubItems, filter).length;
+    return `${base} ${count}`;
+  }
+
+  private externalTracks(): Array<TrackDescriptor> {
+    return (this.trackSnapshot?.subtitles.tracks ?? []).filter(
+      (t: TrackDescriptor): boolean => t.source === 'external'
+    );
   }
 
   @Builder
@@ -560,42 +617,111 @@ export struct PlayerSubtitleMenu {
         menuHeader('外挂字幕', !this.useSidePanel(), () => this.onStepBack(), this.getUIContext())
         menuDivider()
         Scroll() {
-          Column({ space: Tokens.space3 }) {
-            Text(this.trackSnapshot?.externalSubtitleMessage ?? '加载本地 SRT / ASS / SSA 字幕，或在线搜索字幕。')
-              .fontSize(Tokens.fontCaption)
-              .fontColor(MENU_TEXT_SEC)
+          Column({ space: Tokens.space2 }) {
+            Column({ space: Tokens.space3 }) {
+              Text(this.trackSnapshot?.externalSubtitleMessage ?? '加载本地 SRT / ASS / SSA 字幕，或在线搜索字幕。')
+                .fontSize(Tokens.fontCaption)
+                .fontColor(MENU_TEXT_SEC)
+                .width('100%')
+              Button('选择外挂字幕文件')
+                .type(ButtonType.Normal)
+                .width('100%')
+                .height(MENU_OPTION_HEIGHT)
+                .borderRadius(Tokens.radiusS)
+                .padding({ left: Tokens.space2, right: Tokens.space2 })
+                .fontSize(MENU_OPTION_FONT)
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .enabled(this.mpvCommandsEnabled)
+                .backgroundColor(this.mpvCommandsEnabled ? Tokens.accentFill : MENU_PILL_BG)
+                .fontColor(this.mpvCommandsEnabled ? Color.White : MENU_TEXT_SEC)
+                .stateEffect(false)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .onClick(() => this.onPickExternal())
+              Button('在线搜索字幕')
+                .type(ButtonType.Normal)
+                .width('100%')
+                .height(MENU_OPTION_HEIGHT)
+                .borderRadius(Tokens.radiusS)
+                .padding({ left: Tokens.space2, right: Tokens.space2 })
+                .fontSize(MENU_OPTION_FONT)
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .enabled(this.mpvCommandsEnabled)
+                .backgroundColor(MENU_PILL_BG)
+                .fontColor(this.mpvCommandsEnabled ? MENU_TEXT : MENU_TEXT_SEC)
+                .stateEffect(false)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .onClick(() => this.onOpenOnlineSubSearch())
+            }
+            .width('100%')
+            .padding(Tokens.space4)
+
+            if (this.externalTracks().length > 0) {
+              menuDivider()
+              Row() {
+                Text(`已加载外挂字幕 (${this.externalTracks().length})`)
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(MENU_TEXT_SEC)
+                  .layoutWeight(1)
+                Text('清空')
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(this.mpvCommandsEnabled ? MENU_TEXT : MENU_TEXT_SEC)
+                  .padding({ left: Tokens.space2, right: Tokens.space2, top: 4, bottom: 4 })
+                  .borderRadius(Tokens.radiusS)
+                  .backgroundColor('#1EFFFFFF')
+                  .enabled(this.mpvCommandsEnabled)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .onClick(() => this.onClearExternalSubtitles())
+              }
               .width('100%')
-            Button('选择外挂字幕文件')
-              .type(ButtonType.Normal)
+              .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1 })
+              .alignItems(VerticalAlign.Center)
+
+              Column({ space: Tokens.space1 }) {
+                ForEach(this.externalTracks(), (track: TrackDescriptor) => {
+                  Row({ space: Tokens.space1 }) {
+                    Row({ space: Tokens.space2 }) {
+                      Text(track.displayLabel)
+                        .fontSize(Tokens.fontBody)
+                        .fontColor(track.id === this.trackSnapshot?.selectedSubtitleTrackId ? Tokens.accentOnDark : MENU_TEXT)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      if (track.id === this.trackSnapshot?.selectedSubtitleTrackId) {
+                        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor([Tokens.accentOnDark])
+                      }
+                    }
+                    .layoutWeight(1)
+                    .constraintSize({ minHeight: 36 })
+                    .padding({ left: Tokens.space3, right: Tokens.space3 })
+                    .borderRadius(Tokens.radiusM)
+                    .backgroundColor(track.id === this.trackSnapshot?.selectedSubtitleTrackId ? MENU_ACTIVE_BG : Color.Transparent)
+                    .alignItems(VerticalAlign.Center)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onSelectTrack(track.id))
+
+                    Button({ type: ButtonType.Circle }) {
+                      SymbolGlyph($r('sys.symbol.xmark')).fontSize(14).fontColor([MENU_TEXT_SEC])
+                    }
+                    .width(32)
+                    .height(32)
+                    .padding(0)
+                    .backgroundColor(Color.Transparent)
+                    .accessibilityText('移除外挂字幕')
+                    .stateEffect(false)
+                    .enabled(this.mpvCommandsEnabled)
+                    .attributeModifier(new TouchFeedback(this.getUIContext()))
+                    .onClick(() => this.onRemoveExternalSubtitle(track.id))
+                  }
+                  .width('100%')
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .alignItems(VerticalAlign.Center)
+                }, (track: TrackDescriptor) => track.id)
+              }
               .width('100%')
-              .height(MENU_OPTION_HEIGHT)
-              .borderRadius(Tokens.radiusS)
-              .padding({ left: Tokens.space2, right: Tokens.space2 })
-              .fontSize(MENU_OPTION_FONT)
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .enabled(this.mpvCommandsEnabled)
-              .backgroundColor(this.mpvCommandsEnabled ? Tokens.accentFill : MENU_PILL_BG)
-              .fontColor(this.mpvCommandsEnabled ? Color.White : MENU_TEXT_SEC)
-              .stateEffect(false)
-              .attributeModifier(new TouchFeedback(this.getUIContext()))
-              .onClick(() => this.onPickExternal())
-            Button('在线搜索字幕')
-              .type(ButtonType.Normal)
-              .width('100%')
-              .height(MENU_OPTION_HEIGHT)
-              .borderRadius(Tokens.radiusS)
-              .padding({ left: Tokens.space2, right: Tokens.space2 })
-              .fontSize(MENU_OPTION_FONT)
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .enabled(this.mpvCommandsEnabled)
-              .backgroundColor(MENU_PILL_BG)
-              .fontColor(this.mpvCommandsEnabled ? MENU_TEXT : MENU_TEXT_SEC)
-              .stateEffect(false)
-              .attributeModifier(new TouchFeedback(this.getUIContext()))
-              .onClick(() => this.onOpenOnlineSubSearch())
+              .padding({ bottom: Tokens.space2 })
+            }
           }
           .width('100%')
-          .padding(Tokens.space4)
         }
         .width('100%')
         .constraintSize(this.inSheet ? {} : { maxHeight: menuBodyMaxHeight(MENU_LIST_MAX_HEIGHT_VP, this.viewportHeightVp) })
@@ -608,18 +734,38 @@ export struct PlayerSubtitleMenu {
         menuHeader('在线搜索字幕', true, () => this.onStepBack(), this.getUIContext())
         menuDivider()
         Row({ space: Tokens.space2 }) {
-          TextInput({ text: this.onlineSubQuery, placeholder: '输入片名或关键词' })
-            .layoutWeight(1)
-            .height(36)
-            .fontSize(MENU_OPTION_FONT)
-            .fontColor(MENU_TEXT)
-            .placeholderColor('#7AFFFFFF')
-            .backgroundColor('#1EFFFFFF')
-            .borderRadius(Tokens.radiusS)
-            .padding({ left: Tokens.space3, right: Tokens.space3 })
-            .enterKeyType(EnterKeyType.Search)
-            .onChange((value: string): void => this.onUpdateOnlineSubQuery(value))
-            .onSubmit((): void => this.onSubmitOnlineSubSearch())
+          Row({ space: Tokens.space1 }) {
+            TextInput({ text: this.onlineSubQuery, placeholder: '输入片名或关键词' })
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(MENU_OPTION_FONT)
+              .fontColor(MENU_TEXT)
+              .placeholderColor('#7AFFFFFF')
+              .backgroundColor(Color.Transparent)
+              .padding({ left: Tokens.space3, right: this.onlineSubQuery.trim().length > 0 ? Tokens.space1 : Tokens.space3 })
+              .enterKeyType(EnterKeyType.Search)
+              .onChange((value: string): void => this.onUpdateOnlineSubQuery(value))
+              .onSubmit((): void => this.onSubmitOnlineSubSearch())
+            if (this.onlineSubQuery.trim().length > 0) {
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(16).fontColor(['#99FFFFFF'])
+              }
+              .width(28)
+              .height(28)
+              .margin({ right: Tokens.space1 })
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .accessibilityText('清空搜索词')
+              .stateEffect(false)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .onClick(() => this.onUpdateOnlineSubQuery(''))
+            }
+          }
+          .layoutWeight(1)
+          .height(36)
+          .backgroundColor('#1EFFFFFF')
+          .borderRadius(Tokens.radiusS)
+          .alignItems(VerticalAlign.Center)
           Button('搜索')
             .type(ButtonType.Normal)
             .height(36)
@@ -635,6 +781,35 @@ export struct PlayerSubtitleMenu {
         }
         .width('100%')
         .padding({ left: Tokens.space3, right: Tokens.space3, top: Tokens.space1 })
+
+        if (this.onlineSubSuggestions.length > 1) {
+          Scroll() {
+            Row({ space: Tokens.space1 }) {
+              ForEach(this.onlineSubSuggestions, (chip: string) => {
+                Button(chip)
+                  .type(ButtonType.Normal)
+                  .height(26)
+                  .borderRadius(13)
+                  .padding({ left: Tokens.space2, right: Tokens.space2 })
+                  .fontSize(Tokens.fontCaption)
+                  .constraintSize({ maxWidth: 180 })
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                  .backgroundColor(this.onlineSubQuery.trim().toLowerCase() === chip.trim().toLowerCase() ? Tokens.accentFill : MENU_PILL_BG)
+                  .fontColor(Color.White)
+                  .stateEffect(false)
+                  .attributeModifier(new TouchFeedback(this.getUIContext()))
+                  .onClick(() => {
+                    this.onUpdateOnlineSubQuery(chip);
+                    this.onSubmitOnlineSubSearch();
+                  })
+              }, (chip: string): string => chip)
+            }
+            .padding({ left: Tokens.space3, right: Tokens.space3 })
+          }
+          .width('100%')
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+        }
 
         Row({ space: Tokens.space2 }) {
           ForEach(['all', 'zh', 'en'] as Array<OnlineSubtitleLangFilter>, (filter: OnlineSubtitleLangFilter) => {
@@ -655,6 +830,38 @@ export struct PlayerSubtitleMenu {
         }
         .width('100%')
         .padding({ left: Tokens.space3, right: Tokens.space3 })
+
+        if (this.onlineSubAppliedIds.length > 0) {
+          Row({ space: Tokens.space2 }) {
+            Text(`已加载 ${this.onlineSubAppliedIds.length} 条`)
+              .fontSize(Tokens.fontCaption)
+              .fontColor(MENU_TEXT_SEC)
+              .layoutWeight(1)
+            if (this.onlineSubUnusedCount > 0) {
+              Text('仅留当前')
+                .fontSize(Tokens.fontCaption)
+                .fontColor(this.mpvCommandsEnabled ? MENU_TEXT : MENU_TEXT_SEC)
+                .padding({ left: Tokens.space2, right: Tokens.space2, top: 4, bottom: 4 })
+                .borderRadius(Tokens.radiusS)
+                .backgroundColor('#1EFFFFFF')
+                .enabled(this.mpvCommandsEnabled)
+                .attributeModifier(new TouchFeedback(this.getUIContext()))
+                .onClick(() => this.onPruneUnusedOnlineSubs())
+            }
+            Text('清空')
+              .fontSize(Tokens.fontCaption)
+              .fontColor(this.mpvCommandsEnabled ? MENU_TEXT : MENU_TEXT_SEC)
+              .padding({ left: Tokens.space2, right: Tokens.space2, top: 4, bottom: 4 })
+              .borderRadius(Tokens.radiusS)
+              .backgroundColor('#1EFFFFFF')
+              .enabled(this.mpvCommandsEnabled)
+              .attributeModifier(new TouchFeedback(this.getUIContext()))
+              .onClick(() => this.onClearOnlineSubs())
+          }
+          .width('100%')
+          .padding({ left: Tokens.space3, right: Tokens.space3 })
+          .alignItems(VerticalAlign.Center)
+        }
 
         if (this.onlineSubLoading) {
           Column({ space: Tokens.space2 }) {
@@ -708,7 +915,7 @@ export struct PlayerSubtitleMenu {
               ForEach(this.filteredOnlineItems(), (item: OnlineSubtitleItem) => {
                 OnlineSubtitleOptionRow({
                   title: item.title,
-                  meta: `${item.languageLabel} · ${item.format.toUpperCase()} · ${item.sourceName}`,
+                  meta: `${item.languageLabel} · ${item.format.toUpperCase()} · ${item.sourceName}${isOnlineSubtitleDurationClose(item.durationMs, this.videoDurationMs) ? ' · 时长匹配' : ''}`,
                   active: this.isOnlineSubApplied(item.id),
                   loading: this.onlineSubLoadingId === item.id,
                   isEnabled: this.mpvCommandsEnabled && this.onlineSubLoadingId.length === 0,
@@ -1107,6 +1314,7 @@ export struct PlayerSubtitleMenu {
     } else {
       PlayerMenuShell({
         inSheet: this.inSheet,
+        standaloneCard: !this.inSheet,
         popupWidth: MENU_WIDTH_VP,
         viewportWidthVp: this.viewportWidthVp,
         viewportHeightVp: this.viewportHeightVp
@@ -1433,6 +1641,7 @@ export struct PlayerAudioMenu {
     } else {
       PlayerMenuShell({
         inSheet: this.inSheet,
+        standaloneCard: !this.inSheet,
         popupWidth: MENU_WIDTH_VP,
         viewportWidthVp: this.viewportWidthVp,
         viewportHeightVp: this.viewportHeightVp
@@ -1450,14 +1659,17 @@ export struct PlayerAudioMenu {
 @Component
 export struct PlayerEngineMenu {
   @Prop inSheet: boolean = false;
+  @Prop standaloneCard: boolean = false;
   @Prop viewportWidthVp: number = 0;
   @Prop viewportHeightVp: number = 0;
   @Prop engineId: string = '';
   @Prop switchable: boolean = true;
   @Prop decodeText: string = '';
   @Prop decodeMode: DecodeMode = 'auto';
+  @Prop mpvGpuBackend: MpvGpuBackend = 'opengl';
   onSelect: (id: 'avplayer' | 'mpv') => void = () => {};
   onSelectDecodeMode: (mode: DecodeMode) => void = () => {};
+  onSelectMpvGpuBackend: (backend: MpvGpuBackend) => void = () => {};
 
   @Builder
   private engineRow(id: 'avplayer' | 'mpv', label: string) {
@@ -1502,10 +1714,31 @@ export struct PlayerEngineMenu {
     .onClick(() => this.onSelectDecodeMode(mode))
   }
 
+  @Builder
+  private gpuBackendRow(backend: MpvGpuBackend, label: string) {
+    Row() {
+      Text(label)
+        .fontSize(Tokens.fontBody)
+        .fontColor(backend === this.mpvGpuBackend ? Tokens.accentOnDark : MENU_TEXT)
+        .layoutWeight(1)
+      if (backend === this.mpvGpuBackend) {
+        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([Tokens.accentOnDark])
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: Tokens.touchMin })
+    .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space2, bottom: Tokens.space2 })
+    .borderRadius(Tokens.radiusM)
+    .backgroundColor(backend === this.mpvGpuBackend ? MENU_ACTIVE_BG : Color.Transparent)
+    .attributeModifier(new TouchFeedback(this.getUIContext()))
+    .onClick(() => this.onSelectMpvGpuBackend(backend))
+  }
+
   build() {
     PlayerMenuShell({
       inSheet: this.inSheet,
-      popupWidth: SPEED_MENU_WIDTH_VP,
+      standaloneCard: !this.inSheet && this.standaloneCard,
+      popupWidth: 204,
       viewportWidthVp: this.viewportWidthVp,
       viewportHeightVp: this.viewportHeightVp
     }) {
@@ -1526,6 +1759,14 @@ export struct PlayerEngineMenu {
                 this.decodeRow('auto', '自动硬解')
                 this.decodeRow('hw', '强制硬解')
                 this.decodeRow('sw', '软件解码')
+                menuDivider()
+                Text('MPV 渲染后端')
+                  .fontSize(Tokens.fontCaption)
+                  .fontColor(MENU_TEXT_SEC)
+                  .width('100%')
+                  .padding({ left: Tokens.space4, right: Tokens.space4, top: Tokens.space1 })
+                this.gpuBackendRow('opengl', 'OpenGL（默认）')
+                this.gpuBackendRow('vulkan', 'Vulkan（实验）')
               }
               Text(this.decodeText)
                 .fontSize(Tokens.fontCaption)
@@ -1548,6 +1789,7 @@ export struct PlayerEngineMenu {
 @Component
 export struct PlayerSpeedMenu {
   @Prop inSheet: boolean = false;
+  @Prop standaloneCard: boolean = false;
   @Prop viewportWidthVp: number = 0;
   @Prop viewportHeightVp: number = 0;
   @Prop currentRate: number = 1;
@@ -1556,6 +1798,7 @@ export struct PlayerSpeedMenu {
   build() {
     PlayerMenuShell({
       inSheet: this.inSheet,
+      standaloneCard: !this.inSheet && this.standaloneCard,
       popupWidth: SPEED_MENU_WIDTH_VP,
       viewportWidthVp: this.viewportWidthVp,
       viewportHeightVp: this.viewportHeightVp
@@ -1597,6 +1840,7 @@ export struct PlayerSpeedMenu {
 @Component
 export struct PlayerOrientationMenu {
   @Prop inSheet: boolean = false;
+  @Prop standaloneCard: boolean = false;
   @Prop viewportWidthVp: number = 0;
   @Prop viewportHeightVp: number = 0;
   @Prop currentOrientation: PlayerDisplayOrientation = 'automatic';
@@ -1605,6 +1849,7 @@ export struct PlayerOrientationMenu {
   build() {
     PlayerMenuShell({
       inSheet: this.inSheet,
+      standaloneCard: !this.inSheet && this.standaloneCard,
       popupWidth: SPEED_MENU_WIDTH_VP,
       viewportWidthVp: this.viewportWidthVp,
       viewportHeightVp: this.viewportHeightVp
@@ -1647,6 +1892,7 @@ export struct PlayerOrientationMenu {
 @Component
 export struct PlayerPlaylistMenu {
   @Prop inSheet: boolean = false;
+  @Prop standaloneCard: boolean = false;
   @Prop viewportWidthVp: number = 0;
   @Prop viewportHeightVp: number = 0;
   @Prop items: ReadonlyArray<MediaItem> = [];
@@ -1680,6 +1926,7 @@ export struct PlayerPlaylistMenu {
   build() {
     PlayerMenuShell({
       inSheet: this.inSheet,
+      standaloneCard: !this.inSheet && this.standaloneCard,
       popupWidth: MENU_WIDTH_VP,
       viewportWidthVp: this.viewportWidthVp,
       viewportHeightVp: this.viewportHeightVp
@@ -1769,10 +2016,13 @@ export struct PlayerEnhanceMenu {
   @Prop mpvActive: boolean = false;
   @Prop anime4kPreset: Anime4kPreset = 'off';
   @Prop debandMode: DebandMode = 'off';
+  @Prop sdrToHdrMode: SdrToHdrMode = 'off';
+  @Prop sourceIsHdr: boolean = false;
   @Prop interpolationMode: InterpolationMode = 'off';
   @Prop showStatsOverlay: boolean = false;
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
   onSelectDeband: (mode: DebandMode) => void = () => {};
+  onSelectSdrToHdr: (mode: SdrToHdrMode) => void = () => {};
   onSelectInterpolation: (mode: InterpolationMode) => void = () => {};
   onToggleStatsOverlay: (enabled: boolean) => void = () => {};
   onStepBack: () => void = () => {};
@@ -1780,7 +2030,7 @@ export struct PlayerEnhanceMenu {
   build() {
     PlayerMenuShell({
       inSheet: this.inSheet,
-      standaloneCard: this.standaloneCard,
+      standaloneCard: !this.inSheet && this.standaloneCard,
       popupWidth: this.standaloneCard ? sideMenuWidth(MENU_WIDTH_VP, this.viewportWidthVp) : MENU_WIDTH_VP,
       viewportWidthVp: this.viewportWidthVp,
       viewportHeightVp: this.viewportHeightVp
@@ -1825,6 +2075,24 @@ export struct PlayerEnhanceMenu {
                       onSelect: () => this.onSelectDeband(mode)
                     })
                   }, (mode: DebandMode) => mode)
+                }.width('100%')
+              }.width('100%')
+
+              Column({ space: Tokens.space1 }) {
+                Row() {
+                  Text('SDR 转 HDR').fontSize(Tokens.fontBody).fontColor(MENU_TEXT).layoutWeight(1)
+                  if (this.sourceIsHdr) {
+                    Text('当前片源为 HDR').fontSize(Tokens.fontCaption).fontColor(MENU_TEXT_SEC)
+                  }
+                }.width('100%').alignItems(VerticalAlign.Center)
+                Row({ space: Tokens.space2 }) {
+                  ForEach(SDR_TO_HDR_MODES as Array<SdrToHdrMode>, (mode: SdrToHdrMode) => {
+                    EnhanceOption({
+                      label: sdrToHdrLabel(mode),
+                      selected: this.sdrToHdrMode === mode,
+                      onSelect: () => this.onSelectSdrToHdr(mode)
+                    })
+                  }, (mode: SdrToHdrMode) => mode)
                 }.width('100%')
               }.width('100%')
 
@@ -1912,10 +2180,13 @@ export struct PlayerMoreMenu {
   @Prop showEnhanceAction: boolean = false;
   @Prop anime4kPreset: Anime4kPreset = 'off';
   @Prop debandMode: DebandMode = 'off';
+  @Prop sdrToHdrMode: SdrToHdrMode = 'off';
+  @Prop sourceIsHdr: boolean = false;
   @Prop interpolationMode: InterpolationMode = 'off';
   @Prop showStatsOverlay: boolean = false;
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
   onSelectDeband: (mode: DebandMode) => void = () => {};
+  onSelectSdrToHdr: (mode: SdrToHdrMode) => void = () => {};
   onSelectInterpolation: (mode: InterpolationMode) => void = () => {};
   onToggleStatsOverlay: (enabled: boolean) => void = () => {};
   @Prop showPipAction: boolean = false;
@@ -2642,10 +2913,13 @@ export struct PlayerMoreMenu {
               mpvActive: this.mpvToolsEnabled,
               anime4kPreset: this.anime4kPreset,
               debandMode: this.debandMode,
+              sdrToHdrMode: this.sdrToHdrMode,
+              sourceIsHdr: this.sourceIsHdr,
               interpolationMode: this.interpolationMode,
               showStatsOverlay: this.showStatsOverlay,
               onSelectAnime4k: this.onSelectAnime4k,
               onSelectDeband: this.onSelectDeband,
+              onSelectSdrToHdr: this.onSelectSdrToHdr,
               onSelectInterpolation: this.onSelectInterpolation,
               onToggleStatsOverlay: this.onToggleStatsOverlay,
               onStepBack: this.onStepBack
@@ -2976,6 +3250,7 @@ export struct PlayerMoreMenu {
     } else {
       PlayerMenuShell({
         inSheet: this.inSheet,
+        standaloneCard: !this.inSheet,
         popupWidth: MENU_WIDTH_VP,
         viewportWidthVp: this.viewportWidthVp,
         viewportHeightVp: this.viewportHeightVp

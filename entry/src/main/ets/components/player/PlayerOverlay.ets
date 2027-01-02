@@ -18,10 +18,12 @@ import type {
   AudioChannelMode,
   AudioEffectPreset,
   DebandMode,
+  SdrToHdrMode,
   DecodeMode,
   DeinterlaceMode,
   InterpolationMode,
   MaterialLevelOption,
+  MpvGpuBackend,
   ToneMappingMode
 } from '../../data/PreferencesModel';
 import { anime4kLabel } from '../../player/Anime4kShaderManager';
@@ -202,8 +204,6 @@ export struct PlayerOverlay {
   @State private zoomHudVisible: boolean = false;
   private zoomHudTimer: number = -1;
   private zoomHudHideAtMs: number = 0;
-  private cachedPopupEffectKey: string = '';
-  private cachedPopupEffect: BackgroundEffectOptions | undefined = undefined;
   @ObjectLink clock: PlaybackClockState;
   @Prop canPrev: boolean = false;
   @Prop canNext: boolean = false;
@@ -232,11 +232,14 @@ export struct PlayerOverlay {
   @Prop bufferSpeedText: string = '';
   @Prop decodeText: string = '';
   @Prop decodeMode: DecodeMode = 'auto';
+  @Prop mpvGpuBackend: MpvGpuBackend = 'opengl';
   @Prop mediaServerQuality: MediaServerQuality | undefined = undefined;
   @Prop vodAlternatives: ReadonlyArray<VodStreamCandidate> = [];
   @Prop vodActiveCandidateId: string = '';
   @Prop anime4kPreset: Anime4kPreset = 'off';
   @Prop debandMode: DebandMode = 'off';
+  @Prop sdrToHdrMode: SdrToHdrMode = 'off';
+  @Prop sourceIsHdr: boolean = false;
   @Prop toneMappingMode: ToneMappingMode = 'auto';
   @Prop deinterlaceMode: DeinterlaceMode = 'auto';
   @Prop videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
@@ -258,6 +261,8 @@ export struct PlayerOverlay {
   @Prop onlineSubError: string = '';
   @Prop onlineSubLoadingId: string = '';
   @Prop onlineSubAppliedIds: Array<string> = [];
+  @Prop onlineSubSuggestions: Array<string> = [];
+  @Prop onlineSubUnusedCount: number = 0;
   @Prop @Watch('syncAutoNext') ended: boolean = false;
   @Prop @Watch('syncAutoNext') autoNext: boolean = false;
   @State private autoNextLeft: number = 0;
@@ -291,10 +296,12 @@ export struct PlayerOverlay {
   onCloseMenu: () => void = () => {};
   onSelectEngine: (id: 'avplayer' | 'mpv') => void = () => {};
   onSelectDecodeMode: (mode: DecodeMode) => void = () => {};
+  onSelectMpvGpuBackend: (backend: MpvGpuBackend) => void = () => {};
   onSelectMediaServerQuality: (quality: MediaServerQuality) => void = () => {};
   onSelectVodCandidate: (candidateId: string) => void = () => {};
   onSelectAnime4k: (preset: Anime4kPreset) => void = () => {};
   onSelectDeband: (mode: DebandMode) => void = () => {};
+  onSelectSdrToHdr: (mode: SdrToHdrMode) => void = () => {};
   onSelectToneMapping: (mode: ToneMappingMode) => void = () => {};
   onSelectDeinterlace: (mode: DeinterlaceMode) => void = () => {};
   onUpdateVideoColor: (color: MpvVideoColor) => void = () => {};
@@ -328,6 +335,10 @@ export struct PlayerOverlay {
   onSubmitOnlineSubSearch: () => void = () => {};
   onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => void = () => {};
   onPickOnlineSub: (item: OnlineSubtitleItem) => void = () => {};
+  onPruneUnusedOnlineSubs: () => void = () => {};
+  onClearOnlineSubs: () => void = () => {};
+  onRemoveExternalSubtitle: (trackId: string) => void = () => {};
+  onClearExternalSubtitles: () => void = () => {};
   onAdjustSubtitleDelay: (delayMs: number) => void = () => {};
   onAdjustSubtitleScale: (scalePercent: number) => void = () => {};
   onAdjustSubtitleFontSize: (fontSize: number) => void = () => {};
@@ -497,6 +508,9 @@ export struct PlayerOverlay {
       onlineSubError: this.onlineSubError,
       onlineSubLoadingId: this.onlineSubLoadingId,
       onlineSubAppliedIds: this.onlineSubAppliedIds,
+      onlineSubSuggestions: this.onlineSubSuggestions,
+      onlineSubUnusedCount: this.onlineSubUnusedCount,
+      videoDurationMs: this.snapshot?.durationMs ?? 0,
       onSelectTrack: (id: string) => this.onSelectSubtitle(id),
       onDisableSubtitle: () => this.onDisableSubtitle(),
       onSelectSecondaryTrack: (id: string | null) => this.onSelectSecondarySubtitle(id),
@@ -508,6 +522,10 @@ export struct PlayerOverlay {
       onSubmitOnlineSubSearch: () => this.onSubmitOnlineSubSearch(),
       onSelectOnlineSubLangFilter: (f: OnlineSubtitleLangFilter) => this.onSelectOnlineSubLangFilter(f),
       onPickOnlineSub: (item: OnlineSubtitleItem) => this.onPickOnlineSub(item),
+      onPruneUnusedOnlineSubs: () => this.onPruneUnusedOnlineSubs(),
+      onClearOnlineSubs: () => this.onClearOnlineSubs(),
+      onRemoveExternalSubtitle: (trackId: string) => this.onRemoveExternalSubtitle(trackId),
+      onClearExternalSubtitles: () => this.onClearExternalSubtitles(),
       onAdjustDelay: (ms: number) => this.onAdjustSubtitleDelay(ms),
       onAdjustScale: (pct: number) => this.onAdjustSubtitleScale(pct),
       onAdjustFontSize: (size: number) => this.onAdjustSubtitleFontSize(size),
@@ -544,14 +562,17 @@ export struct PlayerOverlay {
   private enginePopupBuilder() {
     PlayerEngineMenu({
       inSheet: this.usesBottomSheet(),
+      standaloneCard: !this.usesBottomSheet(),
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
       engineId: this.snapshot?.engineId ?? '',
       switchable: this.phase !== 'error' && this.phase !== 'ended' && this.snapshot?.previewOnly !== true,
       decodeText: this.decodeText,
       decodeMode: this.decodeMode,
+      mpvGpuBackend: this.mpvGpuBackend,
       onSelect: (id: 'avplayer' | 'mpv') => this.onSelectEngine(id),
-      onSelectDecodeMode: (mode: DecodeMode) => this.onSelectDecodeMode(mode)
+      onSelectDecodeMode: (mode: DecodeMode) => this.onSelectDecodeMode(mode),
+      onSelectMpvGpuBackend: (backend: MpvGpuBackend): void => this.onSelectMpvGpuBackend(backend)
     })
   }
 
@@ -559,6 +580,7 @@ export struct PlayerOverlay {
   private speedPopupBuilder() {
     PlayerSpeedMenu({
       inSheet: this.usesBottomSheet(),
+      standaloneCard: !this.usesBottomSheet(),
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
       currentRate: this.snapshot?.playbackRate ?? 1,
@@ -570,6 +592,7 @@ export struct PlayerOverlay {
   private orientationPopupBuilder() {
     PlayerOrientationMenu({
       inSheet: this.usesBottomSheet(),
+      standaloneCard: !this.usesBottomSheet(),
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
       currentOrientation: this.snapshot?.orientation ?? 'automatic',
@@ -584,6 +607,7 @@ export struct PlayerOverlay {
   private playlistPopupBuilder() {
     PlayerPlaylistMenu({
       inSheet: this.usesBottomSheet(),
+      standaloneCard: !this.usesBottomSheet(),
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
       items: this.playlist,
@@ -597,17 +621,20 @@ export struct PlayerOverlay {
   private enhancePopupBuilder() {
     PlayerEnhanceMenu({
       inSheet: this.usesBottomSheet(),
-      standaloneCard: false,
+      standaloneCard: !this.usesBottomSheet(),
       viewportWidthVp: this.effectiveWidthVp(),
       viewportHeightVp: this.effectiveHeightVp(),
       showBack: this.activeMenuRoot === 'more' && !this.supportsSideSubmenu(),
       mpvActive: this.snapshot?.engineId === 'mpv',
       anime4kPreset: this.anime4kPreset,
       debandMode: this.debandMode,
+      sdrToHdrMode: this.sdrToHdrMode,
+      sourceIsHdr: this.sourceIsHdr,
       interpolationMode: this.interpolationMode,
       showStatsOverlay: this.showStatsOverlay,
       onSelectAnime4k: (p: Anime4kPreset) => this.onSelectAnime4k(p),
       onSelectDeband: (m: DebandMode) => this.onSelectDeband(m),
+      onSelectSdrToHdr: (m: SdrToHdrMode) => this.onSelectSdrToHdr(m),
       onSelectInterpolation: (mode: InterpolationMode) => this.onSelectInterpolation(mode),
       onToggleStatsOverlay: (on: boolean) => this.onToggleStatsOverlay(on),
       onStepBack: () => this.onStepBackMenu()
@@ -671,10 +698,13 @@ export struct PlayerOverlay {
       showEnhanceAction: !showsEnhanceButton(this.widthVp, this.pipSupported),
       anime4kPreset: this.anime4kPreset,
       debandMode: this.debandMode,
+      sdrToHdrMode: this.sdrToHdrMode,
+      sourceIsHdr: this.sourceIsHdr,
       interpolationMode: this.interpolationMode,
       showStatsOverlay: this.showStatsOverlay,
       onSelectAnime4k: (p: Anime4kPreset) => this.onSelectAnime4k(p),
       onSelectDeband: (m: DebandMode) => this.onSelectDeband(m),
+      onSelectSdrToHdr: (m: SdrToHdrMode) => this.onSelectSdrToHdr(m),
       onSelectInterpolation: (mode: InterpolationMode) => this.onSelectInterpolation(mode),
       onToggleStatsOverlay: (on: boolean) => this.onToggleStatsOverlay(on),
       showPipAction: this.pipSupported && compactBottomBar(this.widthVp),
@@ -801,20 +831,6 @@ export struct PlayerOverlay {
   }
 
   aboutToDisappear(): void { clearTimeout(this.zoomHudTimer); clearTimeout(this.osdSnapTimer); clearTimeout(this.thumbAnimTimer); clearInterval(this.autoNextTimer); }
-
-  private popupEffect(): BackgroundEffectOptions | undefined {
-    const key: string = `${this.materialEnabled ? 1 : 0}:${this.materialLevel}`;
-    if (key !== this.cachedPopupEffectKey) {
-      this.cachedPopupEffectKey = key;
-      if (!canUseMaterial(this.materialEnabled, this.materialLevel)) {
-        this.cachedPopupEffect = undefined;
-      } else {
-        const radius: number = this.materialLevel === 'exquisite' ? 40 : (this.materialLevel === 'gentle' ? 28 : 34);
-        this.cachedPopupEffect = { radius, saturation: 1.25, brightness: 0.62, color: '#6B10141C' };
-      }
-    }
-    return this.cachedPopupEffect;
-  }
 
   private popupBgColor(): ResourceColor {
     return canUseMaterial(this.materialEnabled, this.materialLevel) ? Color.Transparent : '#141A24';
@@ -1354,11 +1370,11 @@ export struct PlayerOverlay {
                 autoCancel: true,
                 targetSpace: 6,
                 transition: this.popupTransition(true),
-                popupColor: this.supportsSideSubmenu() ? Color.Transparent : this.popupBgColor(),
+                popupColor: Color.Transparent,
                 backgroundBlurStyle: BlurStyle.NONE,
-                backgroundEffect: this.supportsSideSubmenu() ? undefined : this.popupEffect(),
+                backgroundEffect: undefined,
                 radius: Tokens.radiusL,
-                shadow: this.supportsSideSubmenu() ? { radius: 0, color: Color.Transparent } : { radius: 36, color: '#66000000', offsetY: 12 },
+                shadow: { radius: 0, color: Color.Transparent },
                 onStateChange: (event: PopupStateChangeParam): void => {
                   if (!event.isVisible && this.activeMenuRoot === 'subtitle') this.onCloseMenu();
                 }
@@ -1377,11 +1393,11 @@ export struct PlayerOverlay {
                   autoCancel: true,
                   targetSpace: 6,
                   transition: this.popupTransition(true),
-                  popupColor: this.audioSupportsSideSubmenu() ? Color.Transparent : this.popupBgColor(),
+                  popupColor: Color.Transparent,
                   backgroundBlurStyle: BlurStyle.NONE,
-                  backgroundEffect: this.audioSupportsSideSubmenu() ? undefined : this.popupEffect(),
+                  backgroundEffect: undefined,
                   radius: Tokens.radiusL,
-                  shadow: this.audioSupportsSideSubmenu() ? { radius: 0, color: Color.Transparent } : { radius: 36, color: '#66000000', offsetY: 12 },
+                  shadow: { radius: 0, color: Color.Transparent },
                   onStateChange: (event: PopupStateChangeParam): void => {
                     if (!event.isVisible && this.activeMenuRoot === 'audio') this.onCloseMenu();
                   }
@@ -1408,11 +1424,11 @@ export struct PlayerOverlay {
                   autoCancel: true,
                   targetSpace: 6,
                   transition: this.popupTransition(true),
-                  popupColor: this.popupBgColor(),
+                  popupColor: Color.Transparent,
                   backgroundBlurStyle: BlurStyle.NONE,
-                  backgroundEffect: this.popupEffect(),
+                  backgroundEffect: undefined,
                   radius: Tokens.radiusL,
-                  shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                  shadow: { radius: 0, color: Color.Transparent },
                   onStateChange: (event: PopupStateChangeParam): void => {
                     if (!event.isVisible && this.activeMenuRoot === 'engine') this.onCloseMenu();
                   }
@@ -1430,11 +1446,11 @@ export struct PlayerOverlay {
                 autoCancel: true,
                 targetSpace: 6,
                 transition: this.popupTransition(true),
-                popupColor: this.supportsSideSubmenu() ? Color.Transparent : this.popupBgColor(),
+                popupColor: Color.Transparent,
                 backgroundBlurStyle: BlurStyle.NONE,
-                backgroundEffect: this.supportsSideSubmenu() ? undefined : this.popupEffect(),
+                backgroundEffect: undefined,
                 radius: Tokens.radiusL,
-                shadow: this.supportsSideSubmenu() ? { radius: 0, color: Color.Transparent } : { radius: 36, color: '#66000000', offsetY: 12 },
+                shadow: { radius: 0, color: Color.Transparent },
                 onStateChange: (event: PopupStateChangeParam): void => {
                   if (!event.isVisible && this.activeMenuRoot === 'more') this.onCloseMenu();
                 }
@@ -1548,11 +1564,11 @@ export struct PlayerOverlay {
                   autoCancel: true,
                   targetSpace: 6,
                   transition: this.popupTransition(false),
-                  popupColor: this.popupBgColor(),
+                  popupColor: Color.Transparent,
                   backgroundBlurStyle: BlurStyle.NONE,
-                  backgroundEffect: this.popupEffect(),
+                  backgroundEffect: undefined,
                   radius: Tokens.radiusL,
-                  shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                  shadow: { radius: 0, color: Color.Transparent },
                   onStateChange: (event: PopupStateChangeParam): void => {
                     if (!event.isVisible && this.activeMenuRoot === 'speed') this.onCloseMenu();
                   }
@@ -1571,11 +1587,11 @@ export struct PlayerOverlay {
                   autoCancel: true,
                   targetSpace: 6,
                   transition: this.popupTransition(false),
-                  popupColor: this.popupBgColor(),
+                  popupColor: Color.Transparent,
                   backgroundBlurStyle: BlurStyle.NONE,
-                  backgroundEffect: this.popupEffect(),
+                  backgroundEffect: undefined,
                   radius: Tokens.radiusL,
-                  shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                  shadow: { radius: 0, color: Color.Transparent },
                   onStateChange: (event: PopupStateChangeParam): void => {
                     if (!event.isVisible && this.activeMenuRoot === 'orientation') this.onCloseMenu();
                   }
@@ -1595,8 +1611,8 @@ export struct PlayerOverlay {
                   .bindPopup(!compactBottomBar(this.widthVp) && this.activeMenuRoot === 'playlist', {
                     builder: this.playlistPopupBuilder, placement: Placement.TopLeft, enableArrow: false,
                     autoCancel: true, targetSpace: 6, transition: this.popupTransition(false),
-                    popupColor: this.popupBgColor(), backgroundBlurStyle: BlurStyle.NONE,
-                    backgroundEffect: this.popupEffect(), radius: Tokens.radiusL, shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                    popupColor: Color.Transparent, backgroundBlurStyle: BlurStyle.NONE,
+                    backgroundEffect: undefined, radius: Tokens.radiusL, shadow: { radius: 0, color: Color.Transparent },
                     onStateChange: (event: PopupStateChangeParam): void => {
                       if (!event.isVisible && this.activeMenuRoot === 'playlist') this.onCloseMenu();
                     }
@@ -1647,8 +1663,8 @@ export struct PlayerOverlay {
                   .bindPopup(!compactBottomBar(this.widthVp) && this.activeMenuRoot === 'enhance', {
                     builder: this.enhancePopupBuilder, placement: Placement.Top, enableArrow: false,
                     autoCancel: true, targetSpace: 6, transition: this.popupTransition(false),
-                    popupColor: this.popupBgColor(), backgroundBlurStyle: BlurStyle.NONE,
-                    backgroundEffect: this.popupEffect(), radius: Tokens.radiusL, shadow: { radius: 36, color: '#66000000', offsetY: 12 },
+                    popupColor: Color.Transparent, backgroundBlurStyle: BlurStyle.NONE,
+                    backgroundEffect: undefined, radius: Tokens.radiusL, shadow: { radius: 0, color: Color.Transparent },
                     onStateChange: (event: PopupStateChangeParam): void => {
                       if (!event.isVisible && this.activeMenuRoot === 'enhance') this.onCloseMenu();
                     }
@@ -1691,6 +1707,7 @@ export struct PlayerOverlay {
             bottom: Math.max(Tokens.space3, this.bottomInsetVp)
           })
           .onTouch((): void => {})
+          .onClick((): void => {})
           .hitTestBehavior(this.isVisible() ? HitTestMode.Default : HitTestMode.None)
         }
         .width('100%')
@@ -1969,6 +1986,7 @@ struct PlayerSeekBarRow {
           this.onSliderCancel();
         }
       })
+      .onClick((): void => {})
       Text(this.durMs() > 0 ? formatPlaybackTime(this.durMs()) : '--:--')
         .fontSize(Tokens.fontCaption)
         .fontColor(Color.White)

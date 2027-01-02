@@ -142,4 +142,22 @@ assert.equal(
 assert.match(overlay, /if \(this\.systemPerf !== undefined\) \{\s*Row\(\{ space: 8 \}\)[\s\S]*?Text\(formatSystemPerfCpuLine\(this\.systemPerf\)\)[\s\S]*?Text\(formatSystemPerfMemLine\(this\.systemPerf\)\)[\s\S]*?\.border\(\{ width: \{ top: 0\.5 \}, color: '#29FFFFFF' \}\)/);
 assert.doesNotMatch(overlay, /GPU\s*[^\n]*%|显存\s*[^\n]*%|gpuUsage|gpuPercent/i);
 
+// 10. Player Engine menu GPU backend selector, in-place MPV engine reload, and seek bar click auto-hide guard.
+const uiModel = read('ets/player/PlayerUiModel.ts');
+const controller = read('ets/player/PlayerController.ets');
+const presenter = read('ets/player/PlayerControlsPresenter.ets');
+const menus = read('ets/components/player/PlayerAnchorMenus.ets');
+assert.doesNotMatch(uiModel, /'more-gpu-backend'/);
+assert.match(controller, /async reloadActiveEngine\(\): Promise<void>/);
+assert.match(presenter, /reloadEngine\(\): Promise<void>/);
+assert.match(page, /selectMpvGpuBackend/);
+assert.match(page, /this\.presenter\.reloadEngine\(\)/);
+const engineMenuBlock = menus.match(/export struct PlayerEngineMenu \{[\s\S]*?\nexport struct PlayerSpeedMenu/);
+assert.ok(engineMenuBlock, 'PlayerEngineMenu block not found');
+assert.match(engineMenuBlock[0], /'MPV 渲染后端'/);
+assert.match(engineMenuBlock[0], /gpuBackendRow/);
+assert.match(engineMenuBlock[0], /onSelectMpvGpuBackend/);
+assert.doesNotMatch(menus, /'more-gpu-backend'/);
+assert.match(page, /lastSeekBarInteractAt/);
+
 console.log('MPV batch 2 contracts passed.');

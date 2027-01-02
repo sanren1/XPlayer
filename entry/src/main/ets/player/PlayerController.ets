@@ -109,6 +109,27 @@ export class PlayerController {
     });
   }
 
+  /** Reloads the current engine in place (e.g. after changing MPV GPU backend), keeping position, phase, and speed. */
+  async reloadActiveEngine(): Promise<void> {
+    recordDiagnostic({ level: 'info', category: 'controller', eventCode: 'CONTROLLER_COMMAND',
+      engine: this.state.engineId === 'mpv' ? 'mpv' : 'avplayer', state: 'opening',
+      controllerGeneration: this.state.generation });
+    return this.enqueue(async (): Promise<void> => {
+      this.ensureNotReleased();
+      const previous: PlayerState = this.state;
+      if (this.activeEngine === undefined || previous.media === undefined || previous.engineId === undefined ||
+        previous.phase === 'error' || previous.phase === 'ended' || previous.phase === 'idle') {
+        return;
+      }
+      const resume: SwitchResumeState = {
+        positionMs: previous.positionMs,
+        phase: previous.phase,
+        playbackRate: previous.playbackRate
+      };
+      await this.openResolvedMedia(previous.media, previous.engineId, resume);
+    });
+  }
+
   play(): Promise<void> {
     return this.runEngineCommand('play', async (engine: PlayerEngine): Promise<void> => {
       await engine.play();

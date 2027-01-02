@@ -62,6 +62,7 @@ const OP_SET_FULLSCREEN: number = 4;
 const OP_SET_SYSTEM_BARS: number = 5;
 const OP_RESTORE: number = 6;
 const OP_SET_VOLUME: number = 7;
+const OP_SET_DARK_SURFACE_BARS: number = 8;
 
 
 interface WindowStateBeforePlayer {
@@ -95,6 +96,16 @@ export function setTransferKeepScreenOn(enabled: boolean): void {
   if (installedControls !== undefined) installedControls.setTransferKeepScreenOn(enabled);
 }
 
+/** Switches system bars to light-on-dark while an always-dark immersive page is visible. */
+export function enterDarkSurfaceBars(): void {
+  if (installedControls !== undefined) installedControls.enterDarkSurfaceBars();
+}
+
+/** Releases one dark-surface bar claim and restores Home bar colours when none remain and PlayerPage is inactive. */
+export function leaveDarkSurfaceBars(): void {
+  if (installedControls !== undefined) installedControls.leaveDarkSurfaceBars();
+}
+
 /** The installed adapter, or an explicit unavailable stub when there is none. */
 export function systemControlsForPage(): SystemControls {
   return installedControls !== undefined ? installedControls : new UnavailableSystemControls();
@@ -118,8 +129,10 @@ export class WindowSystemControls implements SystemControls {
   private systemBarsVisible: boolean = true;
   private operationTail: Promise<void> = Promise.resolve();
   private homeDark: boolean = false;
-  // False while the player owns the bar colours, so a colour-mode change then leaves them alone.
+  // False while the player or a dark immersive detail page owns the bar colours, so a colour-mode change leaves them alone.
   private onHome: boolean = true;
+  private darkSurfaceDepth: number = 0;
+  private inPlayer: boolean = false;
 
   constructor(targetWindow: window.Window) {
     this.targetWindow = targetWindow;
@@ -242,6 +255,37 @@ export class WindowSystemControls implements SystemControls {
     if (this.onHome) void this.applyHomeWindowState();
   }
 
+  enterDarkSurfaceBars(): void {
+    this.darkSurfaceDepth += 1;
+    if (!this.inPlayer) {
+      this.onHome = false;
+      void this.applyDarkSurfaceBars();
+    }
+  }
+
+  leaveDarkSurfaceBars(): void {
+    this.darkSurfaceDepth = Math.max(0, this.darkSurfaceDepth - 1);
+    if (this.darkSurfaceDepth === 0 && !this.inPlayer) {
+      void this.applyHomeWindowState();
+    }
+  }
+
+  private applyDarkSurfaceBars(): Promise<SystemControlResult> {
+    return this.enqueue(OP_SET_DARK_SURFACE_BARS, async (): Promise<SystemControlResult> => {
+      try {
+        if (this.inPlayer || this.darkSurfaceDepth <= 0) {
+          return { available: true, status: '深色沉浸页系统栏状态已跳过。' };
+        }
+        await this.targetWindow.setWindowSystemBarProperties(HOME_SYSTEM_BAR_PROPERTIES_DARK);
+        this.onHome = false;
+        return { available: true, status: '已切换为深色沉浸页浅色系统栏文字。' };
+      } catch (error) {
+        this.recordFailure(error as Object);
+        return { available: false, status: '深色沉浸页系统栏设置失败。' };
+      }
+    });
+  }
+
   applyHomeWindowState(): Promise<SystemControlResult> {
     return this.enqueue(OP_HOME_WINDOW_STATE, async (): Promise<SystemControlResult> => {
       try {
@@ -261,6 +305,7 @@ export class WindowSystemControls implements SystemControls {
   }
 
   setFullscreen(enabled: boolean): Promise<SystemControlResult> {
+    this.inPlayer = enabled;
     return this.enqueue(OP_SET_FULLSCREEN, async (): Promise<SystemControlResult> => {
       try {
         if (enabled) {
@@ -280,6 +325,7 @@ export class WindowSystemControls implements SystemControls {
         return { available: true, status: '已退出播放器全屏并恢复首页沉浸布局。' };
       } catch (error) {
         this.recordFailure(error as Object);
+        this.inPlayer = false;
         let recovered: boolean = false;
         try {
           await this.applyHomeWindowStateInternal();
@@ -362,6 +408,7 @@ export class WindowSystemControls implements SystemControls {
 
   restore(): Promise<SystemControlResult> {
     this.setKeepScreenOn(false);
+    this.inPlayer = false;
     return this.enqueue(OP_RESTORE, async (): Promise<SystemControlResult> => {
       try {
         await this.targetWindow.setWindowBrightness(this.initialState.brightness);
@@ -388,8 +435,12 @@ export class WindowSystemControls implements SystemControls {
     // Keep the aggregate call for devices whose status/navigation policy still
     // follows the legacy API. The individual calls are required for 2-in-1.
     await this.targetWindow.setWindowSystemBarEnable(['status', 'navigation']);
-    await this.targetWindow.setWindowSystemBarProperties(this.homeDark ? HOME_SYSTEM_BAR_PROPERTIES_DARK : HOME_SYSTEM_BAR_PROPERTIES);
-    this.onHome = true;
+    if (this.darkSurfaceDepth > 0) {
+      await this.targetWindow.setWindowSystemBarProperties(HOME_SYSTEM_BAR_PROPERTIES_DARK);
+    } else {
+      await this.targetWindow.setWindowSystemBarProperties(this.homeDark ? HOME_SYSTEM_BAR_PROPERTIES_DARK : HOME_SYSTEM_BAR_PROPERTIES);
+    }
+    this.onHome = this.darkSurfaceDepth === 0;
     // The Home shell always shows both bars; leaving the player must restore that
     // state so the control layer's next show/hide cycle starts from a known value.
     this.systemBarsVisible = true;

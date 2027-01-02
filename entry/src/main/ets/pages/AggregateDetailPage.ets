@@ -127,15 +127,16 @@ import {
 } from '../media/TmdbModel';
 import { DEFAULT_DMHY_BASE_URL, DEFAULT_MIKAN_BASE_URL, DEFAULT_TRACKER_LIST_URL } from '../media/TrackerListModel';
 import { WATCH_MARK_STORAGE_VERSION_KEY, WatchMarkRecord, WatchMarkStatus } from '../media/WatchMarkModel';
+import { enterDarkSurfaceBars, leaveDarkSurfaceBars } from '../player/WindowSystemControls';
 import { Motion } from '../theme/Motion';
 import { Tokens } from '../theme/Tokens';
 
 const DETAIL_BG: string = '#0B0F17';
 const DETAIL_CARD_BG: string = 'rgba(255,255,255,0.08)';
-const DETAIL_ACCENT_SOFT: string = '#2E4F8CFF';
+const DETAIL_ACCENT_SOFT: string = '#524F8CFF';
 const HERO_TEXT: string = '#F3F5F9';
 const HERO_TEXT_SECONDARY: string = '#A3AEC2';
-const HERO_CHIP_BG: string = '#26FFFFFF';
+const HERO_CHIP_BG: string = '#7A10141C';
 const ACTION_PILL_HEIGHT: number = 36;
 const OVERVIEW_LINE_HEIGHT_VP: number = 22;
 const OVERVIEW_TOGGLE_HEIGHT_VP: number = 28;
@@ -1577,7 +1578,22 @@ struct AggregateDetailPage {
   private cachedTagCountRef: Array<BtMergedResourceItem> | undefined = undefined;
   private cachedTagCountSeeded: boolean = false;
   private cachedTagCounts: Map<string, number> = new Map<string, number>();
+  private darkBarsActive: boolean = false;
   private readonly localFolders: LocalFolderRepository = new LocalFolderRepository();
+
+  private acquireDarkBars(): void {
+    if (!this.darkBarsActive) {
+      this.darkBarsActive = true;
+      enterDarkSurfaceBars();
+    }
+  }
+
+  private releaseDarkBars(): void {
+    if (this.darkBarsActive) {
+      this.darkBarsActive = false;
+      leaveDarkSurfaceBars();
+    }
+  }
 
   private scheduleHeroMeasureCommit(): void {
     if (this.heroMeasureTimer >= 0) return;
@@ -1662,12 +1678,18 @@ struct AggregateDetailPage {
     }, 160);
   }
 
+  onPageShow(): void {
+    this.acquireDarkBars();
+  }
+
   onPageHide(): void {
     this.cancelActiveSniff();
+    this.releaseDarkBars();
   }
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.releaseDarkBars();
     if (this.initSessionTimer >= 0) {
       clearTimeout(this.initSessionTimer);
       this.initSessionTimer = -1;
@@ -3298,7 +3320,7 @@ struct AggregateDetailPage {
             .padding({ left: 0, right: Tokens.space3, top: 2, bottom: 2 })
             .margin({ top: OVERVIEW_TOGGLE_MARGIN_TOP_VP })
             .fontSize(Tokens.fontCaption)
-            .fontColor(Tokens.accentFill)
+            .fontColor(Tokens.accentOnDark)
             .backgroundColor(Color.Transparent)
             .onClick((): void => {
               this.getUIContext().animateTo({ curve: Motion.springList }, (): void => {
@@ -3608,7 +3630,7 @@ struct AggregateDetailPage {
       if (this.failures.length > 0 && !this.btLoading) {
         Row() {
           Row({ space: Tokens.space2 }) {
-            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor([Tokens.danger])
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor(['#FF9298'])
             Text(`${this.failures.join('、')}暂时无法连接`)
               .fontSize(Tokens.fontCaption)
               .fontColor(HERO_TEXT_SECONDARY)
@@ -3854,7 +3876,7 @@ struct AggregateDetailPage {
 
       if (this.failures.length > 0 && !this.btLoading) {
         Row({ space: Tokens.space2 }) {
-          SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor([Tokens.danger])
+          SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(13).fontColor(['#FF9298'])
           Text(`${this.failures.join('、')}暂时无法连接`)
             .fontSize(Tokens.fontCaption).fontColor(HERO_TEXT_SECONDARY).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)

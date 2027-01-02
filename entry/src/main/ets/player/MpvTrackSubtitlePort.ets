@@ -3,8 +3,8 @@ import { fileIo } from '@kit.CoreFileKit';
 import { AudioTrack, Player, SubtitleTrack, VideoTrack } from '@mpv-ohos/mpv-arkts';
 import {
   AppPreferences, AudioChannelMode, AudioEffectPreset, DebandMode, DecodeMode, DeinterlaceMode,
-  InterpolationMode, MpvGpuBackend, mpvHwdecValue, SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode,
-  withPreferences
+  InterpolationMode, MpvGpuBackend, mpvHwdecValue, resolveSdrToHdrProfile, SdrToHdrMode, SdrToHdrProfile,
+  SUBTITLE_FONT_SIZE_DEFAULT, ToneMappingMode, withPreferences
 } from '../data/PreferencesModel';
 import {
   audioDelaySeconds, clampAudioDelayMs, DEFAULT_MPV_VIDEO_COLOR, formatBitrate, formatMpvFps,
@@ -17,7 +17,7 @@ import {
   TrackSubtitleCommandPort,
   TrackSubtitleCommandResult
 } from './TrackSubtitleModel';
-import { mapMpvTracks, MpvTrackLike, MpvTrackMapping } from './MpvTrackSubtitleModel';
+import { mapMpvTracks, mpvOpaqueTrackId, MpvTrackLike, MpvTrackMapping } from './MpvTrackSubtitleModel';
 import { MpvExternalAudio } from './MpvExternalAudio';
 import { MediaItem } from '../media/MediaItem';
 import { SubtitleLanguagePreference } from '../data/PreferencesModel';
@@ -71,6 +71,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private subtitleById: Map<string, SubtitleTrack> = new Map<string, SubtitleTrack>();
   /** Held until mpv has been replaced or the owning PlayerPage releases. */
   private externalSubtitleFiles: Array<fileIo.File> = [];
+  private externalSubtitleFileByRawId: Map<string, fileIo.File> = new Map<string, fileIo.File>();
+  private externalSubtitleRawIds: Set<string> = new Set<string>();
+  private secondarySubtitleRawId: string = '';
   private videoName: string = '';
   private autoSubtitleFiles: Array<fileIo.File> = [];
   private preferredDecodeMode: DecodeMode = 'auto';
@@ -83,6 +86,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private pendingShaderPaths: Array<string> = [];
   private pendingInterpolation: InterpolationMode = 'off';
   private pendingDeband: DebandMode = 'off';
+  private pendingSdrToHdr: SdrToHdrMode = 'off';
+  private sourceIsHdr: boolean = false;
+  private sdrToHdrActiveInMpv: boolean = false;
   private pendingToneMapping: ToneMappingMode = 'auto';
   private pendingDeinterlace: DeinterlaceMode = 'auto';
   private videoColor: MpvVideoColor = DEFAULT_MPV_VIDEO_COLOR;
@@ -286,12 +292,79 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     }
   }
 
+  setSdrToHdr(mode: SdrToHdrMode, sourceIsHdr?: boolean): boolean {
+    this.pendingSdrToHdr = mode;
+    if (sourceIsHdr !== undefined) this.sourceIsHdr = sourceIsHdr;
+    return this.applySdrToHdr();
+  }
+
+  setSourceIsHdr(isHdr: boolean): void {
+    if (this.sourceIsHdr === isHdr) return;
+    this.sourceIsHdr = isHdr;
+    if (this.pendingSdrToHdr !== 'off' || this.sdrToHdrActiveInMpv) {
+      this.applySdrToHdr();
+    }
+  }
+
+  refreshPausedSdrToHdrFrame(): void {
+    if (this.player !== undefined && this.player.state.playing === false) {
+      this.applyVideoColor();
+    }
+  }
+
+  private applySdrToHdr(): boolean {
+    const player: Player | undefined = this.player;
+    if (player === undefined) return false;
+    const profile: SdrToHdrProfile | undefined = !this.sourceIsHdr
+      ? resolveSdrToHdrProfile(this.pendingSdrToHdr)
+      : undefined;
+    try {
+      if (profile !== undefined) {
+        if (!this.sdrToHdrActiveInMpv) {
+          player.native.setProperty('hdr-compute-peak', 'no');
+          player.native.setProperty('allow-delayed-peak-detect', 'no');
+          player.native.setProperty('tone-mapping', 'spline');
+          player.native.setProperty('gamut-mapping-mode', 'perceptual');
+          player.native.setProperty('hdr-contrast-smoothness', profile.contrastSmoothness);
+          player.native.setProperty('hdr-contrast-recovery', profile.contrastRecovery);
+          player.native.setProperty('inverse-tone-mapping', 'yes');
+          player.native.setProperty('target-peak', profile.targetPeakNits);
+          player.native.setProperty('target-prim', 'bt.2020');
+          player.native.setProperty('target-trc', 'pq');
+          player.native.setProperty('target-colorspace-hint', 'yes');
+        } else {
+          player.native.setProperty('hdr-contrast-recovery', profile.contrastRecovery);
+          player.native.setProperty('target-peak', profile.targetPeakNits);
+        }
+        this.sdrToHdrActiveInMpv = true;
+        this.applyVideoColor();
+      } else if (this.sdrToHdrActiveInMpv) {
+        player.native.setProperty('target-colorspace-hint', 'no');
+        player.native.setProperty('inverse-tone-mapping', 'no');
+        player.native.setProperty('hdr-contrast-recovery', 0);
+        player.native.setProperty('gamut-mapping-mode', 'auto');
+        player.native.setProperty('hdr-compute-peak', 'auto');
+        player.native.setProperty('allow-delayed-peak-detect', 'yes');
+        player.native.setProperty('target-prim', 'auto');
+        player.native.setProperty('target-trc', 'auto');
+        player.native.setProperty('target-peak', 'auto');
+        this.sdrToHdrActiveInMpv = false;
+        this.applyToneMapping();
+        this.applyVideoColor();
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   setToneMapping(mode: ToneMappingMode): void {
     this.pendingToneMapping = mode;
     this.applyToneMapping();
   }
 
   private applyToneMapping(): void {
+    if (this.sdrToHdrActiveInMpv) return;
     try {
       this.player?.native.setProperty('tone-mapping', this.pendingToneMapping);
     } catch (_) {
@@ -331,11 +404,14 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   private applyVideoColor(): void {
     const player: Player | undefined = this.player;
     if (player === undefined) return;
+    const profile: SdrToHdrProfile | undefined = this.sdrToHdrActiveInMpv
+      ? resolveSdrToHdrProfile(this.pendingSdrToHdr)
+      : undefined;
     try {
       player.native.setProperty('brightness', this.videoColor.brightness);
-      player.native.setProperty('contrast', this.videoColor.contrast);
-      player.native.setProperty('saturation', this.videoColor.saturation);
-      player.native.setProperty('gamma', this.videoColor.gamma);
+      player.native.setProperty('contrast', Math.max(-100, Math.min(100, Math.round(this.videoColor.contrast + (profile?.contrastOffset ?? 0)))));
+      player.native.setProperty('saturation', Math.max(-100, Math.min(100, Math.round(this.videoColor.saturation + (profile?.saturationOffset ?? 0)))));
+      player.native.setProperty('gamma', Math.max(-100, Math.min(100, Math.round(this.videoColor.gamma + (profile?.gammaOffset ?? 0)))));
     } catch (_) {
       // MPV can reject writes during attachment; file-ready reapplies these settings.
     }
@@ -443,6 +519,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     if (this.pendingInterpolation !== 'off') this.setInterpolation(this.pendingInterpolation);
     this.applyDeband();
     this.applyToneMapping();
+    if (this.pendingSdrToHdr !== 'off' || this.sdrToHdrActiveInMpv) {
+      this.applySdrToHdr();
+    }
     this.applyDeinterlace();
     this.applyVideoTransforms();
   }
@@ -721,11 +800,13 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     try {
       if (trackId === null) {
         this.player.native.setProperty('secondary-sid', 'no');
+        this.secondarySubtitleRawId = '';
         return true;
       }
       const track: SubtitleTrack | undefined = this.subtitleById.get(trackId);
       if (track === undefined) return false;
       this.player.native.setProperty('secondary-sid', track.id);
+      this.secondarySubtitleRawId = track.id;
       return true;
     } catch (_) {
       return false;
@@ -795,6 +876,13 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     if (player !== undefined && this.player !== player) {
       this.closeExternalSubtitleFiles();
       this.closeAutoSubtitleFiles();
+      this.secondarySubtitleRawId = '';
+      this.sdrToHdrActiveInMpv = false;
+      this.sourceIsHdr = false;
+    } else if (this.player !== player) {
+      this.secondarySubtitleRawId = '';
+      this.sdrToHdrActiveInMpv = false;
+      this.sourceIsHdr = false;
     }
     this.player = player;
     this.audioById.clear();
@@ -828,6 +916,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       this.setInterpolation(this.pendingInterpolation);
     }
     this.applyDeband();
+    if (this.pendingSdrToHdr !== 'off') {
+      this.applySdrToHdr();
+    }
     this.applyDeinterlace();
     this.applyVideoTransforms();
     this.applyPlaybackAudio();
@@ -910,14 +1001,22 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
   async requestAddExternalSubtitle(context: TrackSubtitleCommandContext,
     temporaryUri: string, fileName: string = ''): Promise<TrackSubtitleCommandResult> {
     if (!this.isMpvContext(context)) return { status: 'failed' };
+    const player: Player | undefined = this.player;
     let opened: fileIo.File | undefined = undefined;
     try {
       opened = fileIo.openSync(temporaryUri, fileIo.OpenMode.READ_ONLY);
       recordDiagnostic({ level: 'debug', category: 'fd', eventCode: 'FD_OPEN', protocol: 'local' });
       const fdUri: string = `fd://${opened.fd}`;
+      const beforeIds: Set<string> = player !== undefined ? this.readSubtitleRawIds(player) : new Set<string>();
       this.player?.loadExternalSubtitleTrack(fdUri, fileName, subtitleLangCode(fileName));
+      const rawId: string | undefined = player !== undefined ? this.findAddedSubtitleRawId(player, beforeIds, fdUri) : undefined;
       this.externalSubtitleFiles.push(opened);
+      if (rawId !== undefined) {
+        this.externalSubtitleFileByRawId.set(rawId, opened);
+        this.externalSubtitleRawIds.add(rawId);
+      }
       opened = undefined;
+      this.refresh();
       return { status: 'applied' };
     } catch (_) {
       recordDiagnostic({ level: 'warn', category: 'fd', eventCode: 'FD_ERROR', protocol: 'local' });
@@ -928,33 +1027,85 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
 
   /**
    * Mounts a local subtitle file (e.g. from online subtitle cache) and selects it.
-   * Keeps previously opened external subtitle FDs alive for switching and secondary dual subtitles.
+   * Returns its opaque track id when detectable, '' if mounted without a resolved raw id,
+   * or undefined on failure.
    */
-  addLocalSubtitleFile(filePath: string, displayName: string, lang?: string): boolean {
+  addLocalSubtitleTrack(filePath: string, displayName: string, lang?: string): string | undefined {
     const player: Player | undefined = this.player;
-    if (player === undefined || filePath.trim().length === 0) return false;
+    if (player === undefined || filePath.trim().length === 0) return undefined;
     let opened: fileIo.File | undefined = undefined;
     try {
       opened = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
       recordDiagnostic({ level: 'debug', category: 'fd', eventCode: 'FD_OPEN', protocol: 'local' });
       const safeName: string = displayName.trim().length > 0 ? displayName.trim() : '在线字幕';
       const safeLang: string = lang !== undefined && lang.trim().length > 0 ? lang.trim() : 'und';
-      player.native.command(['sub-add', `fd://${opened.fd}`, 'select', safeName, safeLang]);
+      const fdUri: string = `fd://${opened.fd}`;
+      const beforeIds: Set<string> = this.readSubtitleRawIds(player);
+      player.native.command(['sub-add', fdUri, 'select', safeName, safeLang]);
+      const rawId: string | undefined = this.findAddedSubtitleRawId(player, beforeIds, fdUri);
       this.externalSubtitleFiles.push(opened);
+      if (rawId !== undefined) {
+        this.externalSubtitleFileByRawId.set(rawId, opened);
+        this.externalSubtitleRawIds.add(rawId);
+      }
       opened = undefined;
       this.refresh();
-      return true;
+      return rawId !== undefined ? mpvOpaqueTrackId('subtitle', rawId) : '';
     } catch (_) {
       recordDiagnostic({ level: 'warn', category: 'fd', eventCode: 'FD_ERROR', protocol: 'local' });
       this.closeSingleExternalSubtitleFile(opened);
-      return false;
+      return undefined;
     }
+  }
+
+  /**
+   * Mounts a local subtitle file (e.g. from online subtitle cache) and selects it.
+   * Keeps previously opened external subtitle FDs alive for switching and secondary dual subtitles.
+   */
+  addLocalSubtitleFile(filePath: string, displayName: string, lang?: string): boolean {
+    return this.addLocalSubtitleTrack(filePath, displayName, lang) !== undefined;
+  }
+
+  /** Checks whether the given opaque track id or raw id belongs to session-loaded external subtitles. */
+  hasExternalSubtitleTrack(trackIdOrRawId: string): boolean {
+    const rawId: string | undefined = this.resolveSubtitleRawId(trackIdOrRawId);
+    return rawId !== undefined && this.externalSubtitleRawIds.has(rawId);
+  }
+
+  /** Removes a single external subtitle track from MPV and closes its owning FD. */
+  removeExternalSubtitleTrack(trackIdOrRawId: string): boolean {
+    const removed: boolean = this.removeExternalSubtitleTrackInternal(trackIdOrRawId);
+    if (removed) this.refresh();
+    return removed;
+  }
+
+  /** Removes multiple external subtitle tracks and publishes a single refresh if any changed. */
+  removeExternalSubtitleTracks(ids: ReadonlyArray<string>): number {
+    let removed: number = 0;
+    for (const id of ids) {
+      if (this.removeExternalSubtitleTrackInternal(id)) removed += 1;
+    }
+    if (removed > 0) this.refresh();
+    return removed;
+  }
+
+  /** Removes all session-loaded external subtitle tracks and cleans up any unbound residual FDs. */
+  removeAllExternalSubtitleTracks(): number {
+    const ids: Array<string> = Array.from(this.externalSubtitleRawIds);
+    let removed: number = 0;
+    for (const id of ids) {
+      if (this.removeExternalSubtitleTrackInternal(id)) removed += 1;
+    }
+    this.closeUnboundExternalSubtitleFiles();
+    if (removed > 0) this.refresh();
+    return removed;
   }
 
   /** Closes external and auto-loaded sidecar subtitle FDs for the current session. */
   clearSessionExternalSubtitles(): void {
     this.closeExternalSubtitleFiles();
     this.closeAutoSubtitleFiles();
+    this.secondarySubtitleRawId = '';
   }
 
   /** Called after PlayerController.release() has destroyed the native Player. */
@@ -963,6 +1114,9 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     this.setDisplayListener(false);
     this.closeExternalSubtitleFiles();
     this.closeAutoSubtitleFiles();
+    this.secondarySubtitleRawId = '';
+    this.sdrToHdrActiveInMpv = false;
+    this.sourceIsHdr = false;
     this.player = undefined;
     this.audioById.clear();
     this.subtitleById.clear();
@@ -1056,6 +1210,153 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       this.commandContext?.engineId === context.engineId;
   }
 
+  private readSubtitleRawIds(player: Player): Set<string> {
+    const ids: Set<string> = new Set<string>();
+    try {
+      const count: number = player.native.getProperty('track-list/count');
+      if (Number.isFinite(count) && count > 0) {
+        for (let index: number = 0; index < count; index++) {
+          const track: string = `track-list/${index}`;
+          if (player.native.getPropertyString(`${track}/type`) !== 'sub') continue;
+          const idVal: string = `${player.native.getProperty(`${track}/id`)}`.trim();
+          if (/^\d+$/.test(idVal)) ids.add(idVal);
+        }
+        return ids;
+      }
+    } catch (_) {
+      // Fallback to cached player track state below.
+    }
+    for (const track of player.state.tracks.subs) {
+      if (/^\d+$/.test(track.id)) ids.add(track.id);
+    }
+    return ids;
+  }
+
+  private readActiveSid(player: Player): string | undefined {
+    try {
+      const sidStr: string = player.native.getPropertyString('sid').trim();
+      if (/^\d+$/.test(sidStr)) return sidStr;
+    } catch (_) {
+      // Fallback to numeric getProperty or cached state below.
+    }
+    try {
+      const sidNum: number = player.native.getProperty('sid');
+      if (Number.isInteger(sidNum) && sidNum > 0) return `${sidNum}`;
+    } catch (_) {
+      // Ignore if sid is 'no' or unavailable.
+    }
+    const cached: string = player.state.track.subs.id.trim();
+    return /^\d+$/.test(cached) ? cached : undefined;
+  }
+
+  private findAddedSubtitleRawId(
+    player: Player,
+    beforeIds: ReadonlySet<string>,
+    fdUri?: string
+  ): string | undefined {
+    const activeSid: string | undefined = this.readActiveSid(player);
+    const addedFromNative: Array<string> = [];
+    try {
+      const count: number = player.native.getProperty('track-list/count');
+      if (Number.isFinite(count) && count > 0) {
+        for (let index: number = 0; index < count; index++) {
+          const track: string = `track-list/${index}`;
+          if (player.native.getPropertyString(`${track}/type`) !== 'sub') continue;
+          const idVal: string = `${player.native.getProperty(`${track}/id`)}`.trim();
+          if (!/^\d+$/.test(idVal)) continue;
+          if (
+            fdUri !== undefined &&
+            player.native.getPropertyBool(`${track}/external`) &&
+            player.native.getPropertyString(`${track}/external-filename`) === fdUri
+          ) {
+            return idVal;
+          }
+          if (!beforeIds.has(idVal)) addedFromNative.push(idVal);
+        }
+      }
+    } catch (_) {
+      // Fallback to cached tracks and sid below.
+    }
+
+    if (addedFromNative.length > 0) {
+      if (activeSid !== undefined && addedFromNative.includes(activeSid)) return activeSid;
+      let maxId: number = -1;
+      let maxRaw: string | undefined = undefined;
+      for (const candidate of addedFromNative) {
+        const parsed: number = Number(candidate);
+        if (parsed > maxId) {
+          maxId = parsed;
+          maxRaw = candidate;
+        }
+      }
+      return maxRaw;
+    }
+
+    const addedFromState: Array<string> = [];
+    for (const track of player.state.tracks.subs) {
+      if (/^\d+$/.test(track.id) && !beforeIds.has(track.id)) {
+        addedFromState.push(track.id);
+      }
+    }
+    if (addedFromState.length > 0) {
+      if (activeSid !== undefined && addedFromState.includes(activeSid)) return activeSid;
+      let maxId: number = -1;
+      let maxRaw: string | undefined = undefined;
+      for (const candidate of addedFromState) {
+        const parsed: number = Number(candidate);
+        if (parsed > maxId) {
+          maxId = parsed;
+          maxRaw = candidate;
+        }
+      }
+      return maxRaw;
+    }
+
+    if (activeSid !== undefined && !beforeIds.has(activeSid)) return activeSid;
+    return undefined;
+  }
+
+  private resolveSubtitleRawId(trackIdOrRawId: string): string | undefined {
+    const trimmed: string = trackIdOrRawId.trim();
+    if (trimmed.length === 0) return undefined;
+    const mapped: SubtitleTrack | undefined = this.subtitleById.get(trimmed);
+    if (mapped !== undefined && /^\d+$/.test(mapped.id)) return mapped.id;
+    const fullPrefixMatch: RegExpExecArray | null = /^mpv:subtitle:(\d+)$/.exec(trimmed);
+    if (fullPrefixMatch !== null) return fullPrefixMatch[1];
+    const shortPrefixMatch: RegExpExecArray | null = /^mpv:sub:(\d+)$/.exec(trimmed);
+    if (shortPrefixMatch !== null) return shortPrefixMatch[1];
+    if (/^\d+$/.test(trimmed)) return trimmed;
+    return undefined;
+  }
+
+  private removeExternalSubtitleTrackInternal(trackIdOrRawId: string): boolean {
+    const player: Player | undefined = this.player;
+    const rawId: string | undefined = this.resolveSubtitleRawId(trackIdOrRawId);
+    if (player === undefined || rawId === undefined) return false;
+    try {
+      if (this.secondarySubtitleRawId === rawId) {
+        try {
+          player.native.setProperty('secondary-sid', 'no');
+        } catch (_) {
+          // Best-effort clear before removing the track.
+        }
+        this.secondarySubtitleRawId = '';
+      }
+      player.native.command(['sub-remove', rawId]);
+    } catch (_) {
+      return false;
+    }
+    const file: fileIo.File | undefined = this.externalSubtitleFileByRawId.get(rawId);
+    if (file !== undefined) {
+      this.externalSubtitleFileByRawId.delete(rawId);
+      const idx: number = this.externalSubtitleFiles.indexOf(file);
+      if (idx >= 0) this.externalSubtitleFiles.splice(idx, 1);
+      this.closeSingleExternalSubtitleFile(file);
+    }
+    this.externalSubtitleRawIds.delete(rawId);
+    return true;
+  }
+
   private closeSingleExternalSubtitleFile(file: fileIo.File | undefined): void {
     if (file === undefined) return;
     try {
@@ -1066,9 +1367,30 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
     }
   }
 
+  private closeUnboundExternalSubtitleFiles(): void {
+    const bound: Set<fileIo.File> = new Set<fileIo.File>();
+    for (const file of this.externalSubtitleFileByRawId.values()) {
+      bound.add(file);
+    }
+    const kept: Array<fileIo.File> = [];
+    for (const file of this.externalSubtitleFiles) {
+      if (bound.has(file)) {
+        kept.push(file);
+      } else {
+        this.closeSingleExternalSubtitleFile(file);
+      }
+    }
+    this.externalSubtitleFiles = kept;
+  }
+
   private closeExternalSubtitleFiles(): void {
     const files: Array<fileIo.File> = this.externalSubtitleFiles;
     this.externalSubtitleFiles = [];
+    if (this.externalSubtitleRawIds.has(this.secondarySubtitleRawId)) {
+      this.secondarySubtitleRawId = '';
+    }
+    this.externalSubtitleFileByRawId.clear();
+    this.externalSubtitleRawIds.clear();
     for (const file of files) {
       this.closeSingleExternalSubtitleFile(file);
     }
@@ -1081,7 +1403,7 @@ export class MpvTrackSubtitlePort implements TrackSubtitleCommandPort {
       this.externalAudio.externalRawIds(player) : [];
     const audioMappings: MpvTrackMapping[] = mapMpvTracks('audio', tracks.audio as ReadonlyArray<MpvTrackLike>, selected.audio.id, this.videoName)
       .filter((mapping: MpvTrackMapping): boolean => !externalIds.includes(mapping.rawId));
-    const subtitleMappings: MpvTrackMapping[] = mapMpvTracks('subtitle', tracks.subs as ReadonlyArray<MpvTrackLike>, selected.subs.id, this.videoName);
+    const subtitleMappings: MpvTrackMapping[] = mapMpvTracks('subtitle', tracks.subs as ReadonlyArray<MpvTrackLike>, selected.subs.id, this.videoName, this.externalSubtitleRawIds);
     this.audioById.clear();
     this.subtitleById.clear();
     for (const mapping of audioMappings) {

@@ -83,6 +83,11 @@ export function peekWatchMarkRecord(key: string): WatchMarkRecord | undefined {
   return recordsCache.get(key);
 }
 
+/** Synchronously returns all cached watch-mark snapshot records. */
+export function peekAllWatchMarkRecords(): Array<WatchMarkRecord> {
+  return Array.from(recordsCache.values());
+}
+
 /** Synchronously returns the current watch-mark store revision number. */
 export function peekWatchMarkVersion(): number {
   return version;

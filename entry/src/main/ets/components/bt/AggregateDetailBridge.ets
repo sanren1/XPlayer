@@ -17,6 +17,7 @@ import { MediaServerBrowser, MediaServerOpenResult } from '../../media/MediaServ
 import { MediaServerClient } from '../../media/MediaServerClient';
 import { MediaServerItem, pickMediaServerPrimaryEpisodeIndex } from '../../media/MediaServerCore';
 import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from '../../media/MediaServerPlaybackLease';
+import type { MediaServerWatchWorkRef } from '../../data/WatchMarkSync';
 import { CredentialVault } from '../../data/CredentialVault';
 import { MediaItem } from '../../media/MediaItem';
 import { relativeServerView, toServerAbsolute } from '../../data/HomePageModel';
@@ -236,14 +237,42 @@ export async function playOwnedMediaMatch(
         showToast(ui, '未找到可播放剧集');
         return;
       }
-      const leaseItems: Array<MediaServerLeaseItem> = queue.map((entry: MediaServerItem): MediaServerLeaseItem => ({
-        itemId: entry.id,
-        title: entry.name,
-        displayTitle: entry.type === 'Episode'
-          ? formatEpisodeDisplayTitle(entry, detail.type === 'Series' ? detail.name : undefined)
-          : entry.name,
-        durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined
-      }));
+      const leaseItems: Array<MediaServerLeaseItem> = queue.map((entry: MediaServerItem): MediaServerLeaseItem => {
+        let watchWork: MediaServerWatchWorkRef | undefined = undefined;
+        if (detail.type === 'Series') {
+          watchWork = {
+            tmdbId: detail.tmdbId,
+            itemType: 'Episode',
+            seriesId: detail.id,
+            title: detail.name,
+            originalTitle: detail.originalTitle,
+            year: detail.productionYear
+          };
+        } else if (entry.type === 'Movie') {
+          watchWork = {
+            tmdbId: entry.tmdbId,
+            itemType: 'Movie',
+            title: entry.name,
+            originalTitle: entry.originalTitle,
+            year: entry.productionYear
+          };
+        } else if (entry.type === 'Episode' && entry.seriesId !== undefined && entry.seriesId.trim().length > 0) {
+          watchWork = {
+            itemType: 'Episode',
+            seriesId: entry.seriesId,
+            title: entry.seriesName ?? entry.name
+          };
+        }
+        return {
+          itemId: entry.id,
+          title: entry.name,
+          displayTitle: entry.type === 'Episode'
+            ? formatEpisodeDisplayTitle(entry, detail.type === 'Series' ? detail.name : undefined)
+            : entry.name,
+          durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined,
+          watchWork
+        };
+      });
       const leaseId: string = MediaServerPlaybackLeaseRegistry.create(server, token, leaseItems, settings.networkBufferMb);
       const playlist: Array<MediaItem> = MediaServerPlaybackLeaseRegistry.playlistFor(leaseId, leaseItems);
       const route: PlayerRouteParams = networkRoute(playlist, startIndex, settings.defaultEngine);

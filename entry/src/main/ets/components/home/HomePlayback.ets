@@ -8,6 +8,7 @@ import { MediaServerClient } from '../../media/MediaServerClient';
 import { MediaServerError, MediaServerItem } from '../../media/MediaServerCore';
 import { formatMediaServerContinueTitle } from '../../media/MediaServerBrowser';
 import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from '../../media/MediaServerPlaybackLease';
+import type { MediaServerWatchWorkRef } from '../../data/WatchMarkSync';
 import { VodLeaseHandle, VodPlaybackLeaseRegistry } from '../../media/VodPlaybackLease';
 import { VodEpisodeEntry, VodPlayRoute, VodStreamCandidate, sanitizeVodStreamUrl } from '../../media/VodModel';
 import { BtSourceService, StremioVodQueryResult } from '../../media/BtSourceService';
@@ -573,12 +574,31 @@ async function openMediaServerContinue(ui: UIContext, item: UnifiedContinueItem,
         startIndex = foundIndex;
       }
     }
-    const leaseItems: Array<MediaServerLeaseItem> = queue.map((entry: MediaServerItem): MediaServerLeaseItem => ({
-      itemId: entry.id,
-      title: entry.name,
-      displayTitle: formatMediaServerContinueTitle(entry),
-      durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined
-    }));
+    const leaseItems: Array<MediaServerLeaseItem> = queue.map((entry: MediaServerItem): MediaServerLeaseItem => {
+      let watchWork: MediaServerWatchWorkRef | undefined = undefined;
+      if (entry.type === 'Movie') {
+        watchWork = {
+          tmdbId: entry.tmdbId,
+          itemType: 'Movie',
+          title: entry.name,
+          originalTitle: entry.originalTitle,
+          year: entry.productionYear
+        };
+      } else if (entry.type === 'Episode' && entry.seriesId !== undefined && entry.seriesId.trim().length > 0) {
+        watchWork = {
+          itemType: 'Episode',
+          seriesId: entry.seriesId,
+          title: entry.seriesName ?? entry.name
+        };
+      }
+      return {
+        itemId: entry.id,
+        title: entry.name,
+        displayTitle: formatMediaServerContinueTitle(entry),
+        durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined,
+        watchWork
+      };
+    });
     const leaseId: string = MediaServerPlaybackLeaseRegistry.create(server, token, leaseItems, settings.networkBufferMb);
     const playlist: Array<MediaItem> = MediaServerPlaybackLeaseRegistry.playlistFor(leaseId, leaseItems);
     const route: PlayerRouteParams = networkRoute(playlist, startIndex, settings.defaultEngine);

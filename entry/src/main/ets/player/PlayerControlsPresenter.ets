@@ -138,6 +138,7 @@ export interface PlayerControlsPresenter {
   setControlsVisible(visible: boolean): void;
   retryWithMpv(): Promise<void>;
   switchEngineTo(engineId: PlayerEngineId): Promise<void>;
+  reloadEngine(): Promise<void>;
   dispose(): void;
 }
 
@@ -346,6 +347,10 @@ export class PreviewPlayerPresenter implements PlayerControlsPresenter {
     return;
   }
 
+  async reloadEngine(): Promise<void> {
+    return;
+  }
+
   dispose(): void {
   }
 
@@ -514,6 +519,16 @@ export class ControllerPlayerPresenter implements PlayerControlsPresenter {
     if (!this.commandGate.allows('playback') || current === undefined || current === engineId) return;
     if (this.snapshot.phase === 'error' || this.snapshot.phase === 'ended') return;
     await this.controller.switchEngine(engineId);
+  }
+
+  async reloadEngine(): Promise<void> {
+    if (!this.commandGate.allows('playback')) return;
+    const state: PlayerState = this.controller.getState();
+    if (state.media === undefined || state.engineId === undefined ||
+      state.phase === 'error' || state.phase === 'ended' || state.phase === 'idle') {
+      return;
+    }
+    await this.controller.reloadActiveEngine();
   }
 
   dispose(): void {

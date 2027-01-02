@@ -42,6 +42,7 @@ import {
   AUDIO_EFFECT_PRESETS,
   AUDIO_LANGUAGES,
   DEBAND_MODES,
+  SDR_TO_HDR_MODES,
   DEFAULT_PREFERENCES,
   DEINTERLACE_MODES,
   POSTER_DETAIL_BACKDROPS,
@@ -67,6 +68,7 @@ import type {
   AudioEffectPreset,
   AudioLanguagePreference,
   DebandMode,
+  SdrToHdrMode,
   DecodeMode,
   DefaultEngine,
   DeinterlaceMode,
@@ -145,6 +147,7 @@ export struct SettingsContent {
   @State @Watch('emit') anime4kIndex: number = 0;
   @State @Watch('emit') interpolationOn: boolean = false;
   @State @Watch('emit') debandIndex: number = 0;
+  @State @Watch('emit') sdrToHdrIndex: number = 0;
   @State @Watch('emit') toneMappingIndex: number = 0;
   @State @Watch('emit') deinterlaceIndex: number = 0;
   @State @Watch('emit') enhanceSessionOnly: boolean = true;
@@ -493,6 +496,8 @@ export struct SettingsContent {
     this.interpolationOn = (this.settings.interpolationMode ?? 'off') === 'on';
     const dbIdx: number = DEBAND_MODES.indexOf(this.settings.debandMode ?? 'off');
     this.debandIndex = dbIdx >= 0 ? dbIdx : 0;
+    const s2hIdx: number = SDR_TO_HDR_MODES.indexOf(this.settings.sdrToHdrMode ?? 'off');
+    this.sdrToHdrIndex = s2hIdx >= 0 ? s2hIdx : 0;
     const tmIdx: number = TONE_MAPPING_MODES.indexOf(this.settings.toneMappingMode ?? 'auto');
     this.toneMappingIndex = tmIdx >= 0 ? tmIdx : 0;
     const diIdx: number = DEINTERLACE_MODES.indexOf(this.settings.deinterlaceMode ?? 'auto');
@@ -586,6 +591,7 @@ export struct SettingsContent {
     const mpvGpuBackend: MpvGpuBackend = MPV_GPU_BACKENDS[this.mpvGpuBackendIndex] ?? 'opengl';
     const anime4kPreset: Anime4kPreset = ANIME4K_PRESETS[this.anime4kIndex] ?? 'off';
     const debandMode: DebandMode = DEBAND_MODES[this.debandIndex] ?? 'off';
+    const sdrToHdrMode: SdrToHdrMode = SDR_TO_HDR_MODES[this.sdrToHdrIndex] ?? 'off';
     const toneMappingMode: ToneMappingMode = TONE_MAPPING_MODES[this.toneMappingIndex] ?? 'auto';
     const deinterlaceMode: DeinterlaceMode = DEINTERLACE_MODES[this.deinterlaceIndex] ?? 'auto';
     const audioEffectPreset: AudioEffectPreset = AUDIO_EFFECT_PRESETS[this.audioEffectIndex] ?? 'off';
@@ -606,6 +612,7 @@ export struct SettingsContent {
       anime4kPreset === (this.settings.anime4kPreset ?? 'off') &&
       this.interpolationOn === ((this.settings.interpolationMode ?? 'off') === 'on') &&
       debandMode === (this.settings.debandMode ?? 'off') &&
+      sdrToHdrMode === (this.settings.sdrToHdrMode ?? 'off') &&
       toneMappingMode === (this.settings.toneMappingMode ?? 'auto') &&
       deinterlaceMode === (this.settings.deinterlaceMode ?? 'auto') &&
       this.enhanceSessionOnly === (this.settings.enhanceSessionOnly ?? true) &&
@@ -649,6 +656,7 @@ export struct SettingsContent {
       anime4kPreset,
       interpolationMode: this.interpolationOn ? 'on' : 'off',
       debandMode,
+      sdrToHdrMode,
       toneMappingMode,
       deinterlaceMode,
       enhanceSessionOnly: this.enhanceSessionOnly,
@@ -850,6 +858,7 @@ export struct SettingsContent {
         anime4kIndex: this.anime4kIndex,
         interpolationOn: this.interpolationOn,
         debandIndex: this.debandIndex,
+        sdrToHdrIndex: this.sdrToHdrIndex,
         toneMappingIndex: this.toneMappingIndex,
         deinterlaceIndex: this.deinterlaceIndex,
         enhanceSessionOnly: this.enhanceSessionOnly,

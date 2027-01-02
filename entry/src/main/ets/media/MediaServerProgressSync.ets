@@ -129,6 +129,23 @@ export class MediaServerProgressSync {
       this.client.reportStopped(targetCtx.server, targetCtx.token, payload));
   }
 
+  async markPlayed(ctx: MediaServerSyncContext): Promise<boolean> {
+    if (!this.enabled) return false;
+    try {
+      await this.client.setPlayed(ctx.server, ctx.token, ctx.itemId, true);
+      return true;
+    } catch (_) {
+      recordDiagnostic({
+        level: 'warn',
+        category: 'network',
+        eventCode: 'NETWORK_ERROR',
+        protocol: diagnosticProtocol(ctx.server),
+        state: 'error'
+      });
+      return false;
+    }
+  }
+
   reset(): void {
     this.cancelDebounce();
     this.started = false;

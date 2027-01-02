@@ -127,25 +127,27 @@ export function formatTrackLabel(kind: TrackKind, input: TrackLabelInput): strin
 }
 
 export function mapMpvTracks(kind: TrackKind, tracks: ReadonlyArray<MpvTrackLike>, selectedRawId: string,
-  videoName?: string): MpvTrackMapping[] {
+  videoName?: string, externalRawIds?: ReadonlySet<string>): MpvTrackMapping[] {
   const result: MpvTrackMapping[] = [];
   for (const track of tracks) {
     if (track.id.length === 0 || track.isUri === true) continue;
     const id: string = mpvOpaqueTrackId(kind, track.id);
+    const isUserExternal: boolean = kind === 'subtitle' &&
+      externalRawIds !== undefined && externalRawIds.has(track.id);
     result.push({
       rawId: track.id,
       descriptor: {
         id,
         kind,
         displayLabel: formatTrackLabel(kind, { id: track.id, title: track.title, lang: track.lang, codec: track.codec,
-          external: isSidecarTitle(track.title), videoName }),
+          external: isUserExternal || isSidecarTitle(track.title), videoName }),
         language: fact(track.lang),
         codec: fact(track.codec),
         profile: UNKNOWN_FACT,
         isDefault: false,
         isForced: false,
         isSelected: track.id === selectedRawId,
-        source: 'embedded',
+        source: isUserExternal ? 'external' : 'embedded',
         capability: 'available'
       }
     });

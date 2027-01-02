@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import type { SavedServer } from '../data/ServerModel';
+import type { MediaServerWatchWorkRef } from '../data/WatchMarkSync';
 import type { MediaItem } from './MediaItem';
 import type { OpenedMediaSource } from './OpenedMediaSourceContract';
 import type { ReadOnlyNetworkRange } from './ReadOnlyNetworkSource';
@@ -33,6 +34,7 @@ export interface MediaServerLeaseItem {
   readonly title: string;
   readonly displayTitle?: string;
   readonly durationMs?: number;
+  readonly watchWork?: MediaServerWatchWorkRef;
 }
 
 export interface MediaServerSyncContext {
@@ -42,6 +44,7 @@ export interface MediaServerSyncContext {
   readonly mediaSourceId: string;
   readonly playSessionId: string;
   readonly playMethod: 'DirectPlay' | 'Transcode';
+  readonly watchWork?: MediaServerWatchWorkRef;
 }
 
 interface ParsedLeaseUri {
@@ -187,7 +190,8 @@ class MediaServerPlaybackLease {
         itemId: item.itemId,
         mediaSourceId: source.id,
         playSessionId: info.playSessionId,
-        playMethod: 'Transcode'
+        playMethod: 'Transcode',
+        watchWork: item.watchWork
       };
       this.resolvedByIndex.set(index, {
         syncContext,
@@ -250,7 +254,8 @@ class MediaServerPlaybackLease {
       itemId: item.itemId,
       mediaSourceId: source.id,
       playSessionId: info.playSessionId,
-      playMethod: 'DirectPlay'
+      playMethod: 'DirectPlay',
+      watchWork: item.watchWork
     };
     this.resolvedByIndex.set(index, {
       syncContext,

@@ -214,33 +214,44 @@ export function formatGamutName(primaries: string | undefined): string {
   return primaries.toUpperCase();
 }
 
+function resolveDynamicRangeTag(state: PlayerInfoStateLike): string {
+  const input = state.mediaPlaybackInfo;
+  const output = state.outputInfo;
+  const inputTransfer: string = (input.videoTransfer ?? 'unknown').toLowerCase();
+  const outputTransfer: string = (output.videoOutputTransfer ?? 'unknown').toLowerCase();
+  const transfer: string = inputTransfer.length > 0 && inputTransfer !== 'unknown'
+    ? inputTransfer
+    : outputTransfer;
+  if (input.hdrType === 'dolby-vision' ||
+    input.videoMatrix?.toLowerCase() === 'dolbyvision' ||
+    output.videoOutputMatrix?.toLowerCase() === 'dolbyvision' ||
+    (input.dolbyVisionProfile !== undefined && input.dolbyVisionProfile !== '' && input.dolbyVisionProfile !== 'unknown')) {
+    return 'Dolby Vision';
+  }
+  if (input.hdrType === 'hdr-vivid') return 'HDR Vivid';
+  if (transfer === 'pq' || transfer === 'smpte2084') return 'HDR10';
+  if (transfer === 'hlg' || transfer === 'arib-std-b67') return 'HLG';
+  if (transfer === 'bt.1886' || transfer === 'srgb' || transfer === 'gamma2.2' ||
+    transfer === 'gamma2.4' || transfer === 'linear') {
+    return 'SDR';
+  }
+  return '';
+}
+
+/** True when the video source is confirmed as HDR (Dolby Vision / HDR Vivid / PQ / HLG). */
+export function isHdrVideoSource(state?: PlayerInfoStateLike): boolean {
+  if (state === undefined) return false;
+  const range: string = resolveDynamicRangeTag(state);
+  return range === 'Dolby Vision' || range === 'HDR Vivid' || range === 'HDR10' || range === 'HLG';
+}
+
 /** Derives a verified dynamic-range & color-gamut tag (e.g. "HDR10 · BT.2020", "HLG · BT.2020", "SDR · BT.709"). */
 export function formatColorGamutTag(state: PlayerInfoStateLike): string {
   const input = state.mediaPlaybackInfo;
   const output = state.outputInfo;
   const inputGamut: string = formatGamutName(input.videoPrimaries);
   const gamut: string = inputGamut.length > 0 ? inputGamut : formatGamutName(output.videoOutputPrimaries);
-  const inputTransfer: string = (input.videoTransfer ?? 'unknown').toLowerCase();
-  const outputTransfer: string = (output.videoOutputTransfer ?? 'unknown').toLowerCase();
-  const transfer: string = inputTransfer.length > 0 && inputTransfer !== 'unknown'
-    ? inputTransfer
-    : outputTransfer;
-  let range: string = '';
-  if (input.hdrType === 'dolby-vision' ||
-    input.videoMatrix?.toLowerCase() === 'dolbyvision' ||
-    output.videoOutputMatrix?.toLowerCase() === 'dolbyvision' ||
-    (input.dolbyVisionProfile !== undefined && input.dolbyVisionProfile !== '' && input.dolbyVisionProfile !== 'unknown')) {
-    range = 'Dolby Vision';
-  } else if (input.hdrType === 'hdr-vivid') {
-    range = 'HDR Vivid';
-  } else if (transfer === 'pq' || transfer === 'smpte2084') {
-    range = 'HDR10';
-  } else if (transfer === 'hlg' || transfer === 'arib-std-b67') {
-    range = 'HLG';
-  } else if (transfer === 'bt.1886' || transfer === 'srgb' || transfer === 'gamma2.2' ||
-    transfer === 'gamma2.4' || transfer === 'linear') {
-    range = 'SDR';
-  }
+  const range: string = resolveDynamicRangeTag(state);
   const parts: Array<string> = [];
   if (range.length > 0) parts.push(range);
   if (gamut.length > 0) parts.push(gamut);

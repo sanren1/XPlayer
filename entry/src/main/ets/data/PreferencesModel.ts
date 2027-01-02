@@ -27,6 +27,51 @@ export type InterpolationMode = 'off' | 'on';
 export const INTERPOLATION_MODES: ReadonlyArray<InterpolationMode> = ['off', 'on'];
 export type DebandMode = 'off' | 'low' | 'high';
 export const DEBAND_MODES: ReadonlyArray<DebandMode> = ['off', 'low', 'high'];
+export type SdrToHdrMode = 'off' | 'low' | 'medium' | 'high';
+export const SDR_TO_HDR_MODES: ReadonlyArray<SdrToHdrMode> = ['off', 'low', 'medium', 'high'];
+
+export interface SdrToHdrProfile {
+  readonly targetPeakNits: number;
+  readonly contrastRecovery: number;
+  readonly contrastSmoothness: number;
+  readonly gammaOffset: number;
+  readonly contrastOffset: number;
+  readonly saturationOffset: number;
+}
+
+export function resolveSdrToHdrProfile(mode: SdrToHdrMode): SdrToHdrProfile | undefined {
+  if (mode === 'high') {
+    return {
+      targetPeakNits: 1100,
+      contrastRecovery: 0.55,
+      contrastSmoothness: 3.5,
+      gammaOffset: 0,
+      contrastOffset: 7,
+      saturationOffset: 9
+    };
+  }
+  if (mode === 'medium') {
+    return {
+      targetPeakNits: 800,
+      contrastRecovery: 0.4,
+      contrastSmoothness: 3.5,
+      gammaOffset: 0,
+      contrastOffset: 5,
+      saturationOffset: 6
+    };
+  }
+  if (mode === 'low') {
+    return {
+      targetPeakNits: 550,
+      contrastRecovery: 0.25,
+      contrastSmoothness: 3.5,
+      gammaOffset: 0,
+      contrastOffset: 3,
+      saturationOffset: 3
+    };
+  }
+  return undefined;
+}
 export type ToneMappingMode = 'auto' | 'spline' | 'bt.2446a' | 'bt.2390' | 'reinhard';
 export const TONE_MAPPING_MODES: ReadonlyArray<ToneMappingMode> = ['auto', 'spline', 'bt.2446a', 'bt.2390', 'reinhard'];
 export type DeinterlaceMode = 'auto' | 'yes' | 'no';
@@ -99,6 +144,7 @@ export interface AppPreferences {
   readonly anime4kPreset?: Anime4kPreset;
   readonly interpolationMode?: InterpolationMode;
   readonly debandMode?: DebandMode;
+  readonly sdrToHdrMode?: SdrToHdrMode;
   readonly toneMappingMode?: ToneMappingMode;
   readonly deinterlaceMode?: DeinterlaceMode;
   readonly enhanceSessionOnly?: boolean;
@@ -189,6 +235,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   anime4kPreset: 'off',
   interpolationMode: 'off',
   debandMode: 'off',
+  sdrToHdrMode: 'off',
   toneMappingMode: 'auto',
   deinterlaceMode: 'auto',
   enhanceSessionOnly: true,
@@ -283,6 +330,7 @@ export function isValidPreferences(settings: AppPreferences): boolean {
     (settings.anime4kPreset === undefined || ANIME4K_PRESETS.includes(settings.anime4kPreset)) &&
     (settings.interpolationMode === undefined || INTERPOLATION_MODES.includes(settings.interpolationMode)) &&
     (settings.debandMode === undefined || DEBAND_MODES.includes(settings.debandMode)) &&
+    (settings.sdrToHdrMode === undefined || SDR_TO_HDR_MODES.includes(settings.sdrToHdrMode)) &&
     (settings.toneMappingMode === undefined || TONE_MAPPING_MODES.includes(settings.toneMappingMode)) &&
     (settings.deinterlaceMode === undefined || DEINTERLACE_MODES.includes(settings.deinterlaceMode)) &&
     (settings.enhanceSessionOnly === undefined || typeof settings.enhanceSessionOnly === 'boolean') &&
@@ -377,6 +425,7 @@ export function encodePreferences(settings: AppPreferences): string | undefined 
     anime4kPreset: settings.anime4kPreset ?? 'off',
     interpolationMode: settings.interpolationMode ?? 'off',
     debandMode: settings.debandMode ?? 'off',
+    sdrToHdrMode: settings.sdrToHdrMode ?? 'off',
     toneMappingMode: settings.toneMappingMode ?? 'auto',
     deinterlaceMode: settings.deinterlaceMode ?? 'auto',
     enhanceSessionOnly: settings.enhanceSessionOnly ?? true,
@@ -475,6 +524,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
       : (rawAnime4k === 'artcnn' ? 'soft' : 'off');
     const interpolationMode: string | undefined = data['interpolationMode'] as string | undefined;
     const debandMode: DebandMode = data['debandMode'] as DebandMode;
+    const sdrToHdrMode: SdrToHdrMode = data['sdrToHdrMode'] as SdrToHdrMode;
     const toneMappingMode: ToneMappingMode = data['toneMappingMode'] as ToneMappingMode;
     const deinterlaceMode: DeinterlaceMode = data['deinterlaceMode'] as DeinterlaceMode;
     const subtitleCodepage: SubtitleCodepage = data['subtitleCodepage'] as SubtitleCodepage;
@@ -490,6 +540,7 @@ export function decodePreferences(raw: string): PreferencesDecodeResult {
         // Old tiers (x2/x4/unlimited) all mean on.
         (['on', 'x2', 'x4', 'unlimited'].includes(interpolationMode) ? 'on' : 'off'),
       debandMode: DEBAND_MODES.includes(debandMode) ? debandMode : 'off',
+      sdrToHdrMode: SDR_TO_HDR_MODES.includes(sdrToHdrMode) ? sdrToHdrMode : 'off',
       toneMappingMode: TONE_MAPPING_MODES.includes(toneMappingMode) ? toneMappingMode : 'auto',
       deinterlaceMode: DEINTERLACE_MODES.includes(deinterlaceMode) ? deinterlaceMode : 'auto',
       enhanceSessionOnly: typeof data['enhanceSessionOnly'] === 'boolean' ? data['enhanceSessionOnly'] as boolean : true,
@@ -628,6 +679,7 @@ export interface PreferencesPatch {
   readonly anime4kPreset?: Anime4kPreset;
   readonly interpolationMode?: InterpolationMode;
   readonly debandMode?: DebandMode;
+  readonly sdrToHdrMode?: SdrToHdrMode;
   readonly toneMappingMode?: ToneMappingMode;
   readonly deinterlaceMode?: DeinterlaceMode;
   readonly enhanceSessionOnly?: boolean;
@@ -704,6 +756,7 @@ export function withPreferences(s: AppPreferences, patch: PreferencesPatch): App
     anime4kPreset: patch.anime4kPreset ?? s.anime4kPreset,
     interpolationMode: patch.interpolationMode ?? s.interpolationMode,
     debandMode: patch.debandMode ?? s.debandMode,
+    sdrToHdrMode: patch.sdrToHdrMode ?? s.sdrToHdrMode,
     toneMappingMode: patch.toneMappingMode ?? s.toneMappingMode,
     deinterlaceMode: patch.deinterlaceMode ?? s.deinterlaceMode,
     enhanceSessionOnly: patch.enhanceSessionOnly !== undefined ? patch.enhanceSessionOnly : s.enhanceSessionOnly,

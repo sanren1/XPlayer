@@ -15,8 +15,8 @@ const SLIDER_PAD_H: number = 4;
 const SLIDER_PAD_V: number = 4;
 const MIN_SLOT_WIDTH: number = 44;
 const SLIDER_ANIM_MS: number = 240;
-const DARK_SLIDER_BG: string = '#2E4F8CFF';
-const DARK_TEXT_SECONDARY: string = '#A3AEC2';
+const DARK_SLIDER_BG: string = '#664F8CFF';
+const DARK_TEXT_SECONDARY: string = '#D0D8E6';
 
 const floatingStyleCache: Map<MaterialLevelOption, HdsTabsFloatingStyle> = new Map<MaterialLevelOption, HdsTabsFloatingStyle>();
 
@@ -116,7 +116,7 @@ export struct InteractiveSegmentBar {
   }
 
   private useNativeBar(): boolean {
-    return canUseMaterial(this.materialEnabled, this.materialLevel) && this.translucent;
+    return canUseMaterial(this.materialEnabled, this.materialLevel) && this.translucent && !this.darkGlass;
   }
 
   private barHeight(): number {
@@ -155,7 +155,7 @@ export struct InteractiveSegmentBar {
 
   private itemTextColor(index: number): ResourceColor {
     if (this.activeIndex === index) {
-      return this.darkGlass ? Tokens.accentOnDark : Tokens.accent;
+      return this.darkGlass ? Color.White : Tokens.accent;
     }
     return this.darkGlass ? DARK_TEXT_SECONDARY : Tokens.textSecondary;
   }

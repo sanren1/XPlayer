@@ -368,3 +368,79 @@ console.log('verify-online-subtitles hints ok');
 }
 
 console.log('verify-online-subtitles contracts ok');
+
+// 10. Query suggestions, duration close helper, mapMpvTracks external tagging & new source contracts
+{
+  const mpvModel = await import('../entry/src/main/ets/player/MpvTrackSubtitleModel.ts');
+
+  // buildOnlineSubtitleQuerySuggestions
+  const animeSuggestions = model.buildOnlineSubtitleQuerySuggestions(
+    '[Nekomoe] Frieren - 01 [1080p][HEVC].mkv',
+    '葬送的芙莉莲',
+    'Frieren: Beyond Journey\'s End'
+  );
+  assert.ok(animeSuggestions.length >= 2 && animeSuggestions.length <= 3, `expected 2-3 suggestions, got ${animeSuggestions.length}`);
+  assert.equal(animeSuggestions[0], "Frieren: Beyond Journey's End E01");
+  assert.ok(animeSuggestions.some((s) => s.includes('葬送的芙莉莲')), 'should include Chinese display title suggestion');
+
+  const movieSuggestions = model.buildOnlineSubtitleQuerySuggestions(
+    'Dune.Part.Two.2024.2160p.WEB-DL.mkv',
+    'Dune Part Two 2024',
+    'Dune Part Two 2024'
+  );
+  assert.ok(movieSuggestions.length >= 1 && movieSuggestions.length <= 3, 'movie suggestions capped at 3');
+  assert.equal(new Set(movieSuggestions.map((s) => s.toLowerCase())).size, movieSuggestions.length, 'suggestions must be deduplicated');
+  assert.ok(movieSuggestions.includes('Dune Part Two'), 'should include year-stripped core title');
+
+  const cappedSuggestions = model.buildOnlineSubtitleQuerySuggestions(
+    'Show.A.S01E02.1080p.mkv',
+    'Show B 2023',
+    'Show C S01E02'
+  );
+  assert.equal(cappedSuggestions.length, 3, 'suggestions must not exceed 3');
+
+  // isOnlineSubtitleDurationClose
+  assert.equal(model.isOnlineSubtitleDurationClose(1440000, 1440000), true);
+  assert.equal(model.isOnlineSubtitleDurationClose(1440000, 1500000), true, 'exact 60s boundary should match');
+  assert.equal(model.isOnlineSubtitleDurationClose(1440000, 1500001), false, 'over 60s should not match');
+  assert.equal(model.isOnlineSubtitleDurationClose(undefined, 1440000), false);
+  assert.equal(model.isOnlineSubtitleDurationClose(1440000, 0), false);
+
+  // mapMpvTracks with externalRawIds
+  const mapped = mpvModel.mapMpvTracks(
+    'subtitle',
+    [
+      { id: '1', lang: 'eng', codec: 'subrip', title: 'English' },
+      { id: '2', lang: 'chs', codec: 'ass', title: 'Online Sub' }
+    ],
+    '2',
+    'Demo.mkv',
+    new Set(['2'])
+  );
+  assert.equal(mapped.length, 2);
+  assert.equal(mapped[0].descriptor.source, 'embedded');
+  assert.equal(mapped[1].descriptor.source, 'external');
+  assert.ok(mapped[1].descriptor.displayLabel.includes('外挂'), 'external subtitle label should contain 外挂');
+
+  // Additional source contracts
+  const mpvPortSrc = rd('player/MpvTrackSubtitlePort.ets');
+  for (const token of [
+    'addLocalSubtitleTrack',
+    'removeExternalSubtitleTrack',
+    'removeAllExternalSubtitleTracks',
+    'sub-remove'
+  ]) {
+    assert.ok(mpvPortSrc.includes(token), `MpvTrackSubtitlePort must contain ${token}`);
+  }
+
+  const menusSrc = rd('components/player/PlayerAnchorMenus.ets');
+  for (const token of [
+    'onClearOnlineSubs',
+    'onRemoveExternalSubtitle',
+    'popupCardBackgroundEffect'
+  ]) {
+    assert.ok(menusSrc.includes(token), `PlayerAnchorMenus must contain ${token}`);
+  }
+}
+
+console.log('verify-online-subtitles step2 ok');

@@ -45,6 +45,7 @@ import {
 import { TmdbClient } from '../media/TmdbClient';
 import { loadTmdbKey } from '../data/TmdbKey';
 import { formatPlaybackTime } from '../player/PlayerControlsModel';
+import { enterDarkSurfaceBars, leaveDarkSurfaceBars } from '../player/WindowSystemControls';
 import {
   MEDIA_SERVER_QUALITY_PRESETS,
   MediaServerItem,
@@ -69,7 +70,7 @@ const DETAIL_SURFACE: string = '#151B26';
 const DETAIL_CARD_BG: string = '#1AFFFFFF';
 const DETAIL_TEXT: string = '#F3F5F9';
 const DETAIL_TEXT_SECONDARY: string = '#A3AEC2';
-const DETAIL_CHIP_BG: string = '#24FFFFFF';
+const DETAIL_CHIP_BG: string = '#6E10141C';
 const DETAIL_PROGRESS_TRACK: string = '#4DFFFFFF';
 const SHEET_CARD_HEIGHT: number = 88;
 const EPISODE_CARD_WIDTH: number = 220;
@@ -374,10 +375,25 @@ struct PosterDetailPage {
     }
   }
 
+  private darkBarsActive: boolean = false;
   private firstShow: boolean = true;
   private readonly episodeScroller: Scroller = new Scroller();
   private pendingEpisodePath: string = '';
   private returnFromPlayback: boolean = false;
+
+  private acquireDarkBars(): void {
+    if (!this.darkBarsActive) {
+      this.darkBarsActive = true;
+      enterDarkSurfaceBars();
+    }
+  }
+
+  private releaseDarkBars(): void {
+    if (this.darkBarsActive) {
+      this.darkBarsActive = false;
+      leaveDarkSurfaceBars();
+    }
+  }
 
   private scrollToEpisode(index: number): void {
     this.pendingEpisodePath = '';
@@ -398,6 +414,7 @@ struct PosterDetailPage {
   }
 
   onPageShow(): void {
+    this.acquireDarkBars();
     if (this.firstShow) {
       this.firstShow = false;
       return;
@@ -436,8 +453,13 @@ struct PosterDetailPage {
     return false;
   }
 
+  onPageHide(): void {
+    this.releaseDarkBars();
+  }
+
   aboutToDisappear(): void {
     this.alive = false;
+    this.releaseDarkBars();
     if (this.heroMeasureTimer >= 0) {
       clearTimeout(this.heroMeasureTimer);
       this.heroMeasureTimer = -1;
@@ -2294,7 +2316,7 @@ struct PosterDetailPage {
                 .padding({ left: 0, right: Tokens.space3, top: 2, bottom: 2 })
                 .margin({ top: OVERVIEW_TOGGLE_MARGIN_TOP_VP })
                 .fontSize(Tokens.fontCaption)
-                .fontColor(Tokens.accentFill)
+                .fontColor(Tokens.accentOnDark)
                 .backgroundColor(Color.Transparent)
                 .onClick((): void => {
                   this.getUIContext().animateTo({ curve: Motion.springList }, () => { this.overviewExpanded = !this.overviewExpanded; });

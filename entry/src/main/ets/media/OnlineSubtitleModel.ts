@@ -442,6 +442,41 @@ function padTwo(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
 }
 
+function normalizeQuerySpaces(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function appendUniqueSuggestion(target: Array<string>, seen: Set<string>, candidate: string): void {
+  if (target.length >= 3) return;
+  const cleaned: string = normalizeQuerySpaces(candidate);
+  if (cleaned.length === 0) return;
+  const key: string = cleaned.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  target.push(cleaned);
+}
+
+function appendEpisodeTagIfNeeded(base: string, season?: number, episode?: number): string {
+  const cleaned: string = normalizeQuerySpaces(base);
+  if (cleaned.length === 0) return '';
+  const hasEpisodeTag: boolean = /\bs\d{1,2}\s*e\d{1,3}\b|\be\d{1,3}\b/i.test(cleaned);
+  if (!hasEpisodeTag && episode !== undefined && Number.isInteger(episode) && episode > 0) {
+    if (season !== undefined && Number.isInteger(season) && season > 0) {
+      return `${cleaned} S${padTwo(season)}E${padTwo(episode)}`;
+    }
+    return `${cleaned} E${padTwo(episode)}`;
+  }
+  return cleaned;
+}
+
+function stripEpisodeAndYear(query: string): string {
+  const withoutEpisode: string = query
+    .replace(/(?:^|\s)s\d{1,2}\s*e\d{1,3}(?=\s|$)/gi, ' ')
+    .replace(/(?:^|\s)e\d{1,3}(?=\s|$)/gi, ' ');
+  const withoutYear: string = withoutEpisode.replace(/(?:^|\s)[\(\[]?(?:19|20)\d{2}[\)\]]?(?=\s|$)/g, ' ');
+  return normalizeQuerySpaces(withoutYear).replace(/[-–—_]+$/g, '').trim();
+}
+
 export function buildDefaultOnlineSubtitleQuery(
   fileTitle: string,
   displayTitle?: string,
@@ -468,19 +503,79 @@ export function buildDefaultOnlineSubtitleQuery(
     base = cleanedFile.replace(VIDEO_EXT_RE, '').trim();
   }
 
-  base = base.replace(/\s+/g, ' ').trim();
+  base = normalizeQuerySpaces(base);
   if (base.length === 0) return '';
 
   const season: number | undefined = parsedFile.season ?? parsedDisplay.season;
   const episode: number | undefined = parsedFile.episode ?? parsedDisplay.episode;
-  const hasEpisodeTag: boolean = /\bs\d{1,2}\s*e\d{1,3}\b|\be\d{1,3}\b/i.test(base);
-  if (!hasEpisodeTag && episode !== undefined && Number.isInteger(episode) && episode > 0) {
-    if (season !== undefined && Number.isInteger(season) && season > 0) {
-      return `${base} S${padTwo(season)}E${padTwo(episode)}`;
+  return appendEpisodeTagIfNeeded(base, season, episode);
+}
+
+export function buildOnlineSubtitleQuerySuggestions(
+  fileTitle: string,
+  displayTitle?: string,
+  hintTitle?: string
+): Array<string> {
+  const suggestions: Array<string> = [];
+  const seen: Set<string> = new Set<string>();
+
+  const defaultQuery: string = buildDefaultOnlineSubtitleQuery(fileTitle, displayTitle, hintTitle);
+  appendUniqueSuggestion(suggestions, seen, defaultQuery);
+
+  const cleanedFile: string = fileTitle.trim();
+  const parsedFile: AnitomyElements = parseAnitomy(cleanedFile);
+  const cleanedDisplay: string = (displayTitle ?? '').trim();
+  const parsedDisplay: AnitomyElements = cleanedDisplay.length > 0
+    ? parseAnitomy(cleanedDisplay)
+    : { title: '', isSpecial: false, isCreditBonus: false };
+  const cleanedHint: string = (hintTitle ?? '').trim();
+
+  const season: number | undefined = parsedFile.season ?? parsedDisplay.season;
+  const episode: number | undefined = parsedFile.episode ?? parsedDisplay.episode;
+
+  const altBases: Array<string> = [
+    parsedDisplay.title,
+    cleanedDisplay.replace(VIDEO_EXT_RE, ''),
+    parsedFile.title,
+    cleanedHint.replace(VIDEO_EXT_RE, '')
+  ];
+  for (let i: number = 0; i < altBases.length && suggestions.length < 2; i++) {
+    const base: string = normalizeQuerySpaces(altBases[i]);
+    if (base.length === 0) continue;
+    const withEp: string = appendEpisodeTagIfNeeded(base, season, episode);
+    if (withEp.length > 0 && !seen.has(withEp.toLowerCase())) {
+      appendUniqueSuggestion(suggestions, seen, withEp);
+    } else if (!seen.has(base.toLowerCase())) {
+      appendUniqueSuggestion(suggestions, seen, base);
     }
-    return `${base} E${padTwo(episode)}`;
   }
-  return base;
+
+  for (let i: number = 0; i < suggestions.length && suggestions.length < 3; i++) {
+    const core: string = stripEpisodeAndYear(suggestions[i]);
+    if (core.length > 0 && core.toLowerCase() !== suggestions[i].toLowerCase()) {
+      appendUniqueSuggestion(suggestions, seen, core);
+    }
+  }
+
+  if (suggestions.length < 3) {
+    for (let i: number = 0; i < altBases.length && suggestions.length < 3; i++) {
+      const base: string = normalizeQuerySpaces(altBases[i]);
+      if (base.length === 0) continue;
+      appendUniqueSuggestion(suggestions, seen, base);
+    }
+  }
+
+  return suggestions;
+}
+
+export function isOnlineSubtitleDurationClose(
+  itemDurationMs: number | undefined,
+  videoDurationMs: number | undefined
+): boolean {
+  if (itemDurationMs === undefined || videoDurationMs === undefined) return false;
+  if (!Number.isFinite(itemDurationMs) || !Number.isFinite(videoDurationMs)) return false;
+  if (itemDurationMs <= 0 || videoDurationMs <= 0) return false;
+  return Math.abs(itemDurationMs - videoDurationMs) <= 60000;
 }
 
 export function looksLikeHtmlErrorPage(text: string): boolean {

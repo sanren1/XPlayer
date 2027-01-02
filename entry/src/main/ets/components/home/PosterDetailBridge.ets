@@ -9,6 +9,7 @@ import { MediaItem } from '../../media/MediaItem';
 import { MediaServerItem, MediaServerQuality } from '../../media/MediaServerCore';
 import { MediaServerBrowser } from '../../media/MediaServerBrowser';
 import { MediaServerLeaseItem, MediaServerPlaybackLeaseRegistry } from '../../media/MediaServerPlaybackLease';
+import type { MediaServerWatchWorkRef } from '../../data/WatchMarkSync';
 import { ServerBrowser } from '../../media/ServerBrowser';
 import { AppPreferences, BrowseLocation } from '../../data/PreferencesModel';
 import { MediaFacts } from '../../data/MediaInfoModel';
@@ -343,12 +344,35 @@ export function openMediaServerDetail(opts: MediaServerDetailOpenOptions): void 
       quality?: MediaServerQuality
     ): Promise<void> => {
       if (items.length === 0 || index < 0 || index >= items.length) return;
-      const leaseItems: Array<MediaServerLeaseItem> = items.map((entry: MediaServerItem): MediaServerLeaseItem => ({
-        itemId: entry.id,
-        title: entry.name,
-        displayTitle: formatEpisodeDisplayTitle(entry, opts.item.name),
-        durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined
-      }));
+      const leaseItems: Array<MediaServerLeaseItem> = items.map((entry: MediaServerItem): MediaServerLeaseItem => {
+        let watchWork: MediaServerWatchWorkRef | undefined = undefined;
+        if (entry.type === 'Movie' || opts.item.type === 'Movie') {
+          watchWork = {
+            tmdbId: entry.tmdbId ?? opts.item.tmdbId,
+            itemType: 'Movie',
+            title: entry.name.trim().length > 0 ? entry.name : opts.item.name,
+            originalTitle: entry.originalTitle ?? opts.item.originalTitle,
+            year: entry.productionYear ?? opts.item.productionYear
+          };
+        } else if (entry.type === 'Episode') {
+          const isSeriesRoot: boolean = opts.item.type === 'Series';
+          watchWork = {
+            tmdbId: isSeriesRoot ? opts.item.tmdbId : undefined,
+            itemType: 'Episode',
+            seriesId: entry.seriesId ?? (isSeriesRoot ? opts.item.id : undefined),
+            title: isSeriesRoot ? opts.item.name : (entry.seriesName ?? entry.name),
+            originalTitle: isSeriesRoot ? opts.item.originalTitle : undefined,
+            year: isSeriesRoot ? opts.item.productionYear : undefined
+          };
+        }
+        return {
+          itemId: entry.id,
+          title: entry.name,
+          displayTitle: formatEpisodeDisplayTitle(entry, opts.item.name),
+          durationMs: entry.runTimeMs > 0 ? entry.runTimeMs : undefined,
+          watchWork
+        };
+      });
       const leaseId: string = opts.browser.createLease(leaseItems, opts.bufferMb, quality);
       const playlist: Array<MediaItem> = MediaServerPlaybackLeaseRegistry.playlistFor(leaseId, leaseItems);
       const route: PlayerRouteParams = networkRoute(playlist, index, engine);

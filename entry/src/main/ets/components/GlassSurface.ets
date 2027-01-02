@@ -208,7 +208,27 @@ export struct TouchLightButton {
   }
 
   build() {
-    if (canUseMaterial(this.materialEnabled, this.materialLevel)) {
+    if (canUseMaterial(this.materialEnabled, this.materialLevel) && this.darkGlass) {
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        this.content()
+      }
+      .width(this.fixedWidth)
+      .height(this.fixedHeight)
+      .constraintSize({ minWidth: this.fixedWidth ?? this.fixedHeight })
+      .padding(this.horizontalPadding > 0 ? { left: this.horizontalPadding, right: this.horizontalPadding, top: 0, bottom: 0 } : 0)
+      .backgroundColor(DARK_GLASS_TINT)
+      .border({ width: 0.8, color: '#38FFFFFF' })
+      .systemMaterial(immersiveMaterial(
+        mapImmersiveStyle(this.materialLevel, uiMaterial.ImmersiveStyle.REGULAR),
+        DARK_GLASS_TINT,
+        this.materialLevel,
+        true
+      ))
+      .enabled(this.isEnabled)
+      .hitTestBehavior(this.interactive ? HitTestMode.Default : HitTestMode.None)
+      .accessibilityText(this.a11yLabel)
+      .onClick((): void => { if (this.interactive) this.onTap(); })
+    } else if (canUseMaterial(this.materialEnabled, this.materialLevel)) {
       // Only the bar owns layout and input. The inset lets the native press animation extend beyond it.
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.fixedWidth === undefined) {
@@ -391,7 +411,7 @@ export struct GlassSurface {
       .border(this.dialogFrosted() ? { width: 0.8, color: $r('app.color.xp_glass_edge') } : undefined)
       .borderRadius(this.radius)
       .clip(true)
-    } else if (this.activeMaterial() !== undefined && this.translucent && this.interactive) {
+    } else if (this.activeMaterial() !== undefined && this.translucent && this.interactive && !this.darkGlass) {
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.fitWidth) {
           Column() {
